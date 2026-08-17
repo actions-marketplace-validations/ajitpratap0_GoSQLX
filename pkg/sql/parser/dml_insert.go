@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"strings"
 
+	goerrors "github.com/ajitpratap0/GoSQLX/pkg/errors"
 	"github.com/ajitpratap0/GoSQLX/pkg/models"
 	"github.com/ajitpratap0/GoSQLX/pkg/sql/ast"
 	"github.com/ajitpratap0/GoSQLX/pkg/sql/keywords"
@@ -68,9 +69,11 @@ func (p *Parser) parseInsertStatement() (ast.Statement, error) {
 		p.advance() // Consume )
 	}
 
-	// Parse SQL Server OUTPUT clause (between column list and VALUES)
+	// Parse SQL Server OUTPUT clause (between column list and VALUES).
+	// Accept OUTPUT regardless of dialect — the keyword is unambiguous here
+	// and allows dialect-agnostic parsing of T-SQL INSERT statements.
 	var outputCols []ast.Expression
-	if p.dialect == string(keywords.DialectSQLServer) && strings.ToUpper(p.currentToken.Token.Value) == "OUTPUT" {
+	if strings.ToUpper(p.currentToken.Token.Value) == "OUTPUT" {
 		p.advance() // Consume OUTPUT
 		var err error
 		outputCols, err = p.parseOutputColumns()
@@ -83,6 +86,21 @@ func (p *Parser) parseInsertStatement() (ast.Statement, error) {
 	var values [][]ast.Expression
 	var query ast.QueryExpression
 
+	// ClickHouse-only: INSERT INTO t [(cols)] FORMAT <name> with the data
+	// payload being external (network / file). Short-circuit here — there is
+	// no VALUES or SELECT to follow.
+	if p.dialect == string(keywords.DialectClickHouse) &&
+		strings.EqualFold(p.currentToken.Token.Value, "FORMAT") {
+		p.advance() // Consume FORMAT
+		if p.isIdentifier() || p.isType(models.TokenTypeKeyword) {
+			p.advance() // Consume format name
+		}
+		return &ast.InsertStatement{
+			TableName: tableName,
+			Columns:   columns,
+		}, nil
+	}
+
 	switch {
 	case p.isType(models.TokenTypeSelect):
 		// INSERT ... SELECT syntax
@@ -93,7 +111,11 @@ func (p *Parser) parseInsertStatement() (ast.Statement, error) {
 		}
 		qe, ok := stmt.(ast.QueryExpression)
 		if !ok {
-			return nil, fmt.Errorf("expected SELECT or set operation in INSERT ... SELECT, got %T: %w", stmt, ErrUnexpectedStatement)
+			return nil, goerrors.InvalidSyntaxError(
+				fmt.Sprintf("expected SELECT or set operation in INSERT ... SELECT, got %T", stmt),
+				p.currentLocation(),
+				"",
+			).WithCause(ErrUnexpectedStatement)
 		}
 		query = qe
 	case p.isType(models.TokenTypeValues):
@@ -117,7 +139,11 @@ func (p *Parser) parseInsertStatement() (ast.Statement, error) {
 				// including function calls like NOW(), UUID(), etc.
 				expr, err := p.parseExpression()
 				if err != nil {
-					return nil, fmt.Errorf("failed to parse value at position %d in VALUES row %d: %w", len(row)+1, len(values)+1, err)
+					return nil, goerrors.InvalidSyntaxError(
+						fmt.Sprintf("failed to parse value at position %d in VALUES row %d: %v", len(row)+1, len(values)+1, err),
+						p.currentLocation(),
+						"",
+					).WithCause(err)
 				}
 				row = append(row, expr)
 
@@ -190,6 +216,17 @@ func (p *Parser) parseInsertStatement() (ast.Statement, error) {
 		}
 	}
 
+	// ClickHouse INSERT ... VALUES (...) FORMAT <name> trailing format hint.
+	// Parse-only; the trailing payload is not consumed.
+	if p.dialect == string(keywords.DialectClickHouse) &&
+		strings.EqualFold(p.currentToken.Token.Value, "FORMAT") {
+		p.advance() // Consume FORMAT
+		if p.isIdentifier() || p.isType(models.TokenTypeKeyword) ||
+			p.isType(models.TokenTypeValues) {
+			p.advance() // Consume format name (may tokenize as VALUES keyword)
+		}
+	}
+
 	// Create INSERT statement
 	return &ast.InsertStatement{
 		TableName:      tableName,
@@ -217,7 +254,11 @@ func (p *Parser) parseReturningColumns() ([]ast.Expression, error) {
 			// Parse expression (can be column name, qualified name, or expression)
 			expr, err := p.parseExpression()
 			if err != nil {
-				return nil, fmt.Errorf("failed to parse RETURNING column: %w", err)
+				return nil, goerrors.InvalidSyntaxError(
+					fmt.Sprintf("failed to parse RETURNING column: %v", err),
+					p.currentLocation(),
+					"",
+				).WithCause(err)
 			}
 			columns = append(columns, expr)
 		}
@@ -307,7 +348,11 @@ func (p *Parser) parseOnConflictClause() (*ast.OnConflict, error) {
 			// Parse value expression (supports EXCLUDED.column references)
 			value, err := p.parseExpression()
 			if err != nil {
-				return nil, fmt.Errorf("failed to parse ON CONFLICT UPDATE value: %w", err)
+				return nil, goerrors.InvalidSyntaxError(
+					fmt.Sprintf("failed to parse ON CONFLICT UPDATE value: %v", err),
+					p.currentLocation(),
+					"",
+				).WithCause(err)
 			}
 
 			updates = append(updates, ast.UpdateExpression{
@@ -327,7 +372,11 @@ func (p *Parser) parseOnConflictClause() (*ast.OnConflict, error) {
 			p.advance() // Consume WHERE
 			where, err := p.parseExpression()
 			if err != nil {
-				return nil, fmt.Errorf("failed to parse ON CONFLICT WHERE clause: %w", err)
+				return nil, goerrors.InvalidSyntaxError(
+					fmt.Sprintf("failed to parse ON CONFLICT WHERE clause: %v", err),
+					p.currentLocation(),
+					"",
+				).WithCause(err)
 			}
 			onConflict.Action.Where = where
 		}
@@ -373,7 +422,11 @@ func (p *Parser) parseOnDuplicateKeyUpdateClause() (*ast.UpsertClause, error) {
 
 		value, err := p.parseExpression()
 		if err != nil {
-			return nil, fmt.Errorf("failed to parse ON DUPLICATE KEY UPDATE value: %w", err)
+			return nil, goerrors.InvalidSyntaxError(
+				fmt.Sprintf("failed to parse ON DUPLICATE KEY UPDATE value: %v", err),
+				p.currentLocation(),
+				"",
+			).WithCause(err)
 		}
 
 		upsert.Updates = append(upsert.Updates, ast.UpdateExpression{

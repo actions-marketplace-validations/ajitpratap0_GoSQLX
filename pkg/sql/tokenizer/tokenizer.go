@@ -223,6 +223,15 @@ var keywordTokenTypes = map[string]models.TokenType{
 	"EXPLAIN":   models.TokenTypeExplain,
 	"DATABASES": models.TokenTypeKeyword,
 	"TABLES":    models.TokenTypeKeyword,
+	// ClickHouse-specific clause keywords — must be in this map so the tokenizer
+	// emits TokenTypeKeyword (not TokenTypeIdentifier), enabling correct clause
+	// boundary detection. SETTINGS/FORMAT are common words and must NOT be here.
+	"PREWHERE": models.TokenTypeKeyword,
+	"FINAL":    models.TokenTypeKeyword,
+	// NOTE: PIVOT/UNPIVOT are intentionally NOT in this global map.
+	// They are non-reserved contextual keywords (legal identifiers in
+	// PostgreSQL/MySQL/SQLite/ClickHouse), so the parser matches them
+	// by value+dialect via isPivotKeyword/isUnpivotKeyword instead.
 }
 
 // Tokenizer provides high-performance SQL tokenization with zero-copy operations.
@@ -1032,14 +1041,25 @@ func (t *Tokenizer) readQuotedString(quote rune) (models.Token, error) {
 		}
 
 		if r == '\\' {
-			// Handle escape sequences
-			if err := t.handleEscapeSequence(&buf); err != nil {
-				return models.Token{}, errors.InvalidSyntaxError(
-					fmt.Sprintf("invalid escape sequence: %v", err),
-					models.Location{Line: t.pos.Line, Column: t.pos.Column},
-					string(t.input),
-				)
+			// Dialects that don't use C-style backslash escapes (Oracle,
+			// SQL Server, SQLite, Snowflake, ClickHouse) treat '\' as a
+			// literal character inside string literals. Only MySQL and
+			// PostgreSQL (and their derivatives) use backslash escaping.
+			if t.dialect == keywords.DialectMySQL || t.dialect == keywords.DialectMariaDB ||
+				t.dialect == keywords.DialectPostgreSQL || t.dialect == "" {
+				if err := t.handleEscapeSequence(&buf); err != nil {
+					return models.Token{}, errors.InvalidSyntaxError(
+						fmt.Sprintf("invalid escape sequence: %v", err),
+						models.Location{Line: t.pos.Line, Column: t.pos.Column},
+						string(t.input),
+					)
+				}
+				continue
 			}
+			// For other dialects, treat backslash as a literal character.
+			buf.WriteRune(r)
+			t.pos.Index += size
+			t.pos.Column++
 			continue
 		}
 
@@ -1274,7 +1294,7 @@ func (t *Tokenizer) readPunctuation() (models.Token, error) {
 				ch, chSize := utf8.DecodeRune(t.input[t.pos.Index:])
 				if ch == ']' {
 					t.pos.AdvanceRune(ch, chSize) // Consume ]
-					return models.Token{Type: models.TokenTypeIdentifier, Value: string(ident)}, nil
+					return models.Token{Type: models.TokenTypeIdentifier, Value: string(ident), Quote: '['}, nil
 				}
 				ident = append(ident, t.input[t.pos.Index:t.pos.Index+chSize]...)
 				t.pos.AdvanceRune(ch, chSize)

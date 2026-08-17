@@ -1,5 +1,3 @@
-'use client';
-
 import { FadeIn } from '@/components/ui/FadeIn';
 import { GlassCard } from '@/components/ui/GlassCard';
 import { Button } from '@/components/ui/Button';
@@ -8,14 +6,14 @@ export function VscodeSection() {
   return (
     <section className="py-20 border-t border-white/[0.06]">
       <div className="max-w-6xl mx-auto px-4">
-        <div className="flex flex-col md:flex-row items-center gap-10">
+        <div className="flex flex-col md:flex-row items-center gap-6 md:gap-10">
           {/* Left: Copy */}
           <div className="md:w-1/2">
-            <FadeIn>
+            <FadeIn viewport>
               <h2 className="text-3xl font-bold text-white mb-4">
                 IDE Integration
               </h2>
-              <p className="text-zinc-400 mb-6 max-w-md">
+              <p className="text-zinc-300 mb-6 max-w-md">
                 Real-time SQL validation, formatting, and linting in VS Code. Catch errors as you type with full multi-dialect support.
               </p>
               <Button
@@ -33,7 +31,7 @@ export function VscodeSection() {
 
           {/* Right: VS Code Mockup */}
           <div className="md:w-1/2 w-full">
-            <FadeIn delay={0.2}>
+            <FadeIn viewport delay={0.2}>
               <GlassCard hover={false} className="p-0 overflow-hidden">
                 {/* Title bar */}
                 <div className="flex items-center gap-2 px-4 py-3 border-b border-white/[0.06] bg-white/[0.02]">

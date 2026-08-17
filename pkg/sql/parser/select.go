@@ -53,9 +53,17 @@ func (p *Parser) parseSelectStatement() (ast.Statement, error) {
 	}
 	if nonTopDialects[p.dialect] && strings.ToUpper(p.currentToken.Token.Value) == "TOP" {
 		if p.dialect == string(keywords.DialectOracle) {
-			return nil, fmt.Errorf("TOP clause is not supported in Oracle; use ROWNUM or FETCH FIRST … ROWS ONLY instead")
+			return nil, goerrors.UnsupportedFeatureError(
+				"TOP clause is not supported in Oracle; use ROWNUM or FETCH FIRST … ROWS ONLY instead",
+				p.currentLocation(),
+				"",
+			)
 		}
-		return nil, fmt.Errorf("TOP clause is not supported in %s; use LIMIT/OFFSET instead", p.dialect)
+		return nil, goerrors.UnsupportedFeatureError(
+			fmt.Sprintf("TOP clause is not supported in %s; use LIMIT/OFFSET instead", p.dialect),
+			p.currentLocation(),
+			"",
+		)
 	}
 
 	// SQL Server TOP clause
@@ -87,6 +95,33 @@ func (p *Parser) parseSelectStatement() (ast.Statement, error) {
 		TableName:         tableName,
 	}
 
+	// ClickHouse ARRAY JOIN / LEFT ARRAY JOIN.
+	// Migrated from p.dialect == "clickhouse" to Capabilities in Sprint 2.
+	// SupportsArrayJoin is true only for ClickHouse in dialect.Capabilities,
+	// preserving the exact previous behaviour.
+	if p.Capabilities().SupportsArrayJoin {
+		if selectStmt.ArrayJoin, err = p.parseArrayJoinClause(); err != nil {
+			return nil, err
+		}
+	}
+
+	// SAMPLE (ClickHouse-specific, specifies sampling rate/size; comes after FROM/FINAL)
+	if p.dialect == string(keywords.DialectClickHouse) && p.isTokenMatch("SAMPLE") {
+		if selectStmt.Sample, err = p.parseSampleClause(); err != nil {
+			return nil, err
+		}
+	}
+
+	// PREWHERE (ClickHouse-specific, applied before WHERE for early data filtering).
+	// Migrated from p.dialect == "clickhouse" to Capabilities in Sprint 2.
+	// SupportsPrewhere is true only for ClickHouse in dialect.Capabilities,
+	// preserving the exact previous behaviour.
+	if p.Capabilities().SupportsPrewhere {
+		if selectStmt.PrewhereClause, err = p.parsePrewhereClause(); err != nil {
+			return nil, err
+		}
+	}
+
 	// WHERE
 	if selectStmt.Where, err = p.parseWhereClause(); err != nil {
 		return nil, err
@@ -102,6 +137,102 @@ func (p *Parser) parseSelectStatement() (ast.Statement, error) {
 		return nil, err
 	}
 
+	// Snowflake / BigQuery QUALIFY: filters rows after window functions.
+	// Appears between HAVING and ORDER BY. Tokenizes as identifier or
+	// keyword depending on dialect tables; detect by value.
+	// Migrated from p.dialect == "snowflake"/"bigquery" to Capabilities in
+	// Sprint 2. SupportsQualify is true only for Snowflake and BigQuery in
+	// dialect.Capabilities, preserving the exact previous behaviour.
+	if p.Capabilities().SupportsQualify &&
+		strings.EqualFold(p.currentToken.Token.Value, "QUALIFY") {
+		p.advance() // Consume QUALIFY
+		qexpr, qerr := p.parseExpression()
+		if qerr != nil {
+			return nil, qerr
+		}
+		selectStmt.Qualify = qexpr
+	}
+
+	// Oracle/MariaDB: START WITH ... CONNECT BY hierarchical queries
+	if p.isMariaDB() || p.dialect == string(keywords.DialectOracle) {
+		if strings.EqualFold(p.currentToken.Token.Value, "START") {
+			p.advance() // Consume START
+			if !strings.EqualFold(p.currentToken.Token.Value, "WITH") {
+				return nil, goerrors.ExpectedTokenError(
+					"WITH after START",
+					p.currentToken.Token.Value,
+					p.currentLocation(),
+					"",
+				)
+			}
+			p.advance() // Consume WITH
+			startExpr, startErr := p.parseExpression()
+			if startErr != nil {
+				return nil, startErr
+			}
+			selectStmt.StartWith = startExpr
+		}
+		if strings.EqualFold(p.currentToken.Token.Value, "CONNECT") {
+			connectPos := p.currentLocation() // position of CONNECT keyword
+			p.advance()                       // Consume CONNECT
+			if !strings.EqualFold(p.currentToken.Token.Value, "BY") {
+				return nil, goerrors.ExpectedTokenError(
+					"BY after CONNECT",
+					p.currentToken.Token.Value,
+					p.currentLocation(),
+					"",
+				)
+			}
+			p.advance() // Consume BY
+			cb := &ast.ConnectByClause{}
+			cb.Pos = connectPos
+			if strings.EqualFold(p.currentToken.Token.Value, "NOCYCLE") {
+				cb.NoCycle = true
+				p.advance() // Consume NOCYCLE
+			}
+			cond, condErr := p.parseConnectByCondition()
+			if condErr != nil {
+				return nil, condErr
+			}
+			if cond == nil {
+				return nil, goerrors.InvalidSyntaxError(
+					"expected condition after CONNECT BY",
+					p.currentLocation(),
+					"",
+				)
+			}
+			cb.Condition = cond
+			selectStmt.ConnectBy = cb
+		}
+	}
+
+	// SQL:2003 WINDOW clause: WINDOW w AS (spec), w2 AS (spec2), ...
+	// Named window definitions that can be referenced by OVER w.
+	if strings.EqualFold(p.currentToken.Token.Value, "WINDOW") {
+		p.advance() // Consume WINDOW
+		for {
+			if !p.isIdentifier() {
+				return nil, p.expectedError("window name after WINDOW")
+			}
+			winName := p.currentToken.Token.Value
+			p.advance()
+			if !p.isType(models.TokenTypeAs) {
+				return nil, p.expectedError("AS after window name")
+			}
+			p.advance() // Consume AS
+			winSpec, winErr := p.parseWindowSpec()
+			if winErr != nil {
+				return nil, winErr
+			}
+			winSpec.Name = winName
+			selectStmt.Windows = append(selectStmt.Windows, *winSpec)
+			if !p.isType(models.TokenTypeComma) {
+				break
+			}
+			p.advance() // Consume comma
+		}
+	}
+
 	// ORDER BY
 	if selectStmt.OrderBy, err = p.parseOrderByClause(); err != nil {
 		return nil, err
@@ -110,6 +241,22 @@ func (p *Parser) parseSelectStatement() (ast.Statement, error) {
 	// LIMIT / OFFSET
 	if selectStmt.Limit, selectStmt.Offset, err = p.parseLimitOffsetClause(); err != nil {
 		return nil, err
+	}
+
+	// ClickHouse LIMIT BY: `LIMIT N [OFFSET M] BY expr [, expr]...`
+	// The LIMIT and OFFSET values were already consumed above; if the next
+	// token is BY, consume the BY-expression list (permissive, not modeled).
+	if p.dialect == string(keywords.DialectClickHouse) && p.isType(models.TokenTypeBy) {
+		p.advance() // Consume BY
+		for {
+			if _, err := p.parseExpression(); err != nil {
+				return nil, err
+			}
+			if !p.isType(models.TokenTypeComma) {
+				break
+			}
+			p.advance()
+		}
 	}
 
 	// FETCH FIRST / NEXT
@@ -188,7 +335,11 @@ func (p *Parser) parseTopClause() (*ast.TopClause, error) {
 
 	countExpr, err := p.parsePrimaryExpression()
 	if err != nil {
-		return nil, fmt.Errorf("expected expression after TOP: %w", err)
+		return nil, goerrors.InvalidSyntaxError(
+			fmt.Sprintf("expected expression after TOP: %v", err),
+			p.currentLocation(),
+			"",
+		).WithCause(err)
 	}
 
 	if hasParen {
@@ -256,7 +407,13 @@ func (p *Parser) parseSelectColumnList() ([]ast.Expression, error) {
 				p.advance()
 				expr = &ast.AliasedExpression{Expr: expr, Alias: alias}
 			} else if p.canBeAlias() {
-				if _, ok := expr.(*ast.Identifier); !ok {
+				// Implicit aliasing (SELECT expr alias) is allowed for non-identifier
+				// expressions (functions, literals, casts, etc.) and for bare identifiers
+				// that are known pseudo-columns (ROWNUM, SYSDATE, LEVEL, etc.) where
+				// the alias pattern is idiomatic: SELECT ROWNUM rn FROM ...
+				ident, isIdent := expr.(*ast.Identifier)
+				allowAlias := !isIdent || (isIdent && ident.Table == "" && p.isOraclePseudoColumn2(ident.Name))
+				if allowAlias {
 					alias := p.currentToken.Token.Value
 					p.advance()
 					expr = &ast.AliasedExpression{Expr: expr, Alias: alias}

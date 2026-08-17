@@ -1,6 +1,6 @@
 # GoSQLX SQL Feature Compatibility Matrix
 
-**Version**: v1.12.0 | **Last Updated**: 2026-03-15
+**Version**: v1.14.0 | **Last Updated**: 2026-04-12
 
 ## Overview
 
@@ -317,6 +317,27 @@ This matrix documents the comprehensive SQL feature support in GoSQLX across dif
 | **AUTO_INCREMENT** | ✅ Full | ✅ Full | 95% | Column property |
 | **Backtick identifiers** | ✅ Full | ✅ Full | 100% | `` `table`.`column` `` syntax |
 
+### MariaDB-Specific Features (v1.14.0+)
+
+MariaDB inherits all MySQL features (SHOW, DESCRIBE, REPLACE INTO, ON DUPLICATE KEY UPDATE, GROUP_CONCAT, MATCH/AGAINST, REGEXP/RLIKE, backtick identifiers, etc.) and adds the following extensions:
+
+| Feature | Support Level | GoSQLX Parser | Test Coverage | Notes |
+|---------|---------------|---------------|---------------|-------|
+| **CREATE SEQUENCE** | ✅ Full | ✅ Full | 95% | Full DDL with all sequence options |
+| **DROP SEQUENCE** | ✅ Full | ✅ Full | 95% | DROP SEQUENCE [IF EXISTS] |
+| **ALTER SEQUENCE** | ✅ Full | ✅ Full | 90% | RESTART, RESTART WITH, and all options |
+| **Sequence options** | ✅ Full | ✅ Full | 95% | START WITH, INCREMENT BY, MINVALUE, MAXVALUE, CACHE, CYCLE, NOCACHE, NOCYCLE, RESTART, RESTART WITH |
+| **FOR SYSTEM_TIME AS OF** | ✅ Full | ✅ Full | 95% | Point-in-time query on system-versioned tables |
+| **FOR SYSTEM_TIME BETWEEN** | ✅ Full | ✅ Full | 95% | Range query on system-versioned tables |
+| **FOR SYSTEM_TIME FROM/TO** | ✅ Full | ✅ Full | 95% | Range query (inclusive/exclusive) |
+| **FOR SYSTEM_TIME ALL** | ✅ Full | ✅ Full | 95% | All rows including historical |
+| **WITH SYSTEM VERSIONING** | ✅ Full | ✅ Full | 90% | CREATE TABLE ... WITH SYSTEM VERSIONING |
+| **PERIOD FOR** | ✅ Full | ✅ Full | 85% | Application-time period definitions |
+| **CONNECT BY** | ✅ Full | ✅ Full | 90% | Hierarchical queries with PRIOR and NOCYCLE |
+| **START WITH (CONNECT BY)** | ✅ Full | ✅ Full | 90% | Root condition for hierarchical traversal |
+| **PRIOR operator** | ✅ Full | ✅ Full | 90% | Reference parent row in CONNECT BY |
+| **NOCYCLE** | ✅ Full | ✅ Full | 85% | Prevent infinite loops in cyclic graphs |
+
 ### SQL Server-Specific Features
 
 | Feature | Support Level | GoSQLX Parser | Test Coverage | Notes |
@@ -544,10 +565,12 @@ GoSQLX v1.8.0 introduces a first-class dialect mode engine that threads the SQL 
 |---------|---------------|-------------|--------------------------|--------|
 | **PostgreSQL** | `"postgresql"` | Full PG keywords | `::`, `ON CONFLICT`, `$$`, JSONB ops, LATERAL, DISTINCT ON | ✅ Default dialect |
 | **MySQL** | `"mysql"` | MySQL keywords | SHOW, DESCRIBE, REPLACE INTO, ON DUPLICATE KEY, LIMIT n,m, GROUP_CONCAT, MATCH AGAINST, REGEXP | ✅ Full support |
-| **SQL Server** | `"sqlserver"` | T-SQL keywords | MERGE, bracket identifiers `[col]` | ⚠️ Keywords + basic parsing |
-| **Oracle** | `"oracle"` | Oracle keywords | DUAL table, basic PL/SQL keywords | ⚠️ Keywords + basic parsing |
+| **SQL Server** | `"sqlserver"` | T-SQL keywords | MERGE, bracket identifiers `[col]`, PIVOT/UNPIVOT | ✅ v1.14.0 PIVOT/UNPIVOT added |
+| **Oracle** | `"oracle"` | Oracle keywords | DUAL table, basic PL/SQL keywords, MINUS as EXCEPT | ⚠️ Keywords + basic parsing |
 | **SQLite** | `"sqlite"` | SQLite keywords | Flexible typing, simplified syntax | ⚠️ Keywords + basic parsing |
-| **Snowflake** | `"snowflake"` | Snowflake keywords | Stage operations, VARIANT type | ⚠️ Keyword detection only |
+| **Snowflake** | `"snowflake"` | Snowflake keywords | MATCH_RECOGNIZE, @stage, SAMPLE, QUALIFY, VARIANT paths, time-travel, MINUS, LATERAL FLATTEN, TRY_CAST, IGNORE/RESPECT NULLS, LIKE ANY/ALL, CREATE STAGE/STREAM/TASK/PIPE stubs | ✅ v1.14.0 — 87/87 QA pass |
+| **ClickHouse** | `"clickhouse"` | ClickHouse keywords | PREWHERE, FINAL, GLOBAL IN/NOT IN, nested types, parametric aggregates, bare-bracket arrays, ORDER BY WITH FILL, CODEC, WITH TOTALS, LIMIT BY, ANY/ALL JOIN, SETTINGS, TTL, INSERT FORMAT | ✅ v1.14.0 — 69/83 QA pass (was 53%) |
+| **MariaDB** | `"mariadb"` | MariaDB keywords (superset of MySQL) | All MySQL features + SEQUENCE DDL, FOR SYSTEM_TIME, WITH SYSTEM VERSIONING, PERIOD FOR, CONNECT BY | ✅ v1.14.0 |
 
 ### Usage
 
@@ -575,7 +598,7 @@ gosqlx format --dialect mysql query.sql
 - CREATE EVENT not supported
 
 #### SQL Server (T-SQL)
-- PIVOT/UNPIVOT keywords reserved but no parsing logic
+- PIVOT/UNPIVOT parsed (v1.14.0)
 - CROSS/OUTER APPLY keywords reserved but no parsing logic
 - TRY/CATCH blocks not supported
 - OPENROWSET / OPENQUERY not supported
@@ -587,19 +610,43 @@ gosqlx format --dialect mysql query.sql
 - Pipelined table functions not supported
 
 #### SQLite
-- PRAGMA statements not parsed (keyword reserved)
 - ATTACH/DETACH not parsed (keywords reserved)
 - VACUUM not supported
 - Virtual tables (FTS5, rtree) not supported
 
-#### Snowflake
-- Keyword detection and dialect scoring only
-- No Snowflake-specific parsing (stages, COPY INTO, VARIANT operations)
-- QUALIFY clause not supported
+#### Snowflake (v1.14.0 — 87/87 QA pass, 100%)
+- MATCH_RECOGNIZE (SQL:2016 R010), @stage references, SAMPLE/TABLESAMPLE, QUALIFY
+- VARIANT colon-path expressions (`expr:field.sub[0]`)
+- Time-travel: AT/BEFORE/CHANGES
+- MINUS as EXCEPT synonym, LATERAL FLATTEN, named arguments (`name => expr`)
+- TRY_CAST, IGNORE NULLS / RESPECT NULLS
+- LIKE ANY/ALL and ILIKE ANY/ALL
+- CREATE STAGE/STREAM/TASK/PIPE stubs (parsed but not semantically validated)
+- USE [WAREHOUSE|DATABASE|SCHEMA|ROLE], DESCRIBE with object-kind prefixes
+- COPY INTO / PUT / GET / LIST / REMOVE stubs
+
+#### MariaDB
+- Inherits all MySQL known gaps (stored procedures, HANDLER, XA transactions, CREATE EVENT)
+- JSON_TABLE not supported
+- Spider storage engine syntax not parsed
+- ColumnStore-specific syntax not supported
+
+#### ClickHouse (v1.14.0 — 69/83 QA pass, 83%)
+- PREWHERE clause for pre-filter optimization before primary key scan
+- FINAL modifier on table references (forces MergeTree part merge)
+- GLOBAL IN / GLOBAL NOT IN for distributed query execution
+- ClickHouse data types: FixedString(N), LowCardinality(T), Nullable(T), Array(T), Map(K,V), DateTime64, IPv4, IPv6
+- MergeTree engine family keywords: MERGETREE, REPLACINGMERGETREE, AGGREGATINGMERGETREE, SUMMINGMERGETREE, COLLAPSINGMERGETREE, VERSIONEDCOLLAPSINGMERGETREE
+- Nested column types, parametric aggregates (`quantile(0.95)(duration)`)
+- Bare-bracket array literals `[1,2,3]`, ORDER BY WITH FILL, CODEC(...)
+- WITH TOTALS in GROUP BY, LIMIT BY clause, ANY/ALL JOIN strictness
+- SETTINGS, TTL, INSERT FORMAT (JSONEachRow, CSV, etc.)
+- `table`, `partition`, `tables`, `databases` as identifiers
+- 30+ ClickHouse-specific keywords: TTL, CODEC, FORMAT, SETTINGS, DISTRIBUTED, etc.
 
 ## SQL Standards Compliance Summary
 
-### Overall Compliance (v1.12.0)
+### Overall Compliance (v1.14.0)
 
 | Standard | Compliance % | Status | Notes |
 |----------|--------------|--------|-------|
@@ -636,6 +683,7 @@ gosqlx format --dialect mysql query.sql
 | **SQL Server** | 85% | 65% | ⭐⭐⭐⭐ Very Good | Keywords + MERGE |
 | **Oracle** | 80% | 60% | ⭐⭐⭐⭐ Good | Keywords + basic features |
 | **SQLite** | 85% | 50% | ⭐⭐⭐⭐ Good | Keywords + basic features |
+| **MariaDB** | 95% | 90% | ⭐⭐⭐⭐⭐ Excellent | MySQL superset + SEQUENCE DDL, temporal tables, CONNECT BY (v1.14.0) |
 | **Snowflake** | 80% | 30% | ⭐⭐⭐ Good | Keyword detection only |
 
 ## Performance Characteristics by Feature
@@ -731,7 +779,7 @@ gosqlx format --dialect mysql query.sql
 - **OFFSET-FETCH** - Standard row limiting
 - **Multi-dialect basic syntax**
 - **Unicode and international text**
-- **High-performance scenarios** (1.25M ops/sec peak)
+- **High-performance scenarios** (1.38M+ ops/sec, 1.5M peak)
 
 ### Suitable with Considerations
 
@@ -748,7 +796,6 @@ gosqlx format --dialect mysql query.sql
 - **Full XML function support**
 - **Row pattern recognition (MATCH_RECOGNIZE)**
 - **Complete temporal table support**
-- **SQLite PRAGMA statements** (keywords reserved)
 - **Advanced array operations**
 
 ## Recommendations
@@ -789,9 +836,9 @@ gosqlx format --dialect mysql query.sql
 
 ---
 
-**Last Updated**: 2026-03-13
-**GoSQLX Version**: 1.12.0
-**Test Suite Version**: 1.12.0
+**Last Updated**: 2026-04-12
+**GoSQLX Version**: 1.14.0
+**Test Suite Version**: 1.14.0
 **Total Test Cases**: 800+
 **Coverage Percentage**: 95%+
 **SQL-99 Compliance**: ~85%
@@ -826,7 +873,7 @@ gosqlx format --dialect mysql query.sql
 1. **ParseWithDialect()** - Parse SQL with dialect-specific syntax
 2. **ValidateWithDialect()** - Validate with dialect awareness
 3. **--dialect CLI flag** - Specify dialect for CLI commands
-4. **6 Supported Dialects** - PostgreSQL, MySQL, SQL Server, Oracle, SQLite, Snowflake
+4. **8 Supported Dialects** - PostgreSQL, MySQL, MariaDB, SQL Server, Oracle, SQLite, Snowflake, ClickHouse
 
 ### MySQL Syntax (11 Features)
 1. **SHOW statements** - SHOW TABLES, DATABASES, CREATE TABLE
@@ -852,6 +899,6 @@ gosqlx format --dialect mysql query.sql
 
 ### Migration Notes
 - **From v1.7.0**: High-level API (`gosqlx.Parse()`, `gosqlx.Validate()`) is fully backward compatible
-- **Breaking**: `token.Token.ModelType` renamed to `Type`; string-based `token.Type` removed. See [MIGRATION.md](MIGRATION.md)
+- **Breaking**: `token.Token.ModelType` renamed to `Type`; string-based `token.Type` removed. See [MIGRATION.md](https://github.com/ajitpratap0/GoSQLX/blob/main/docs/MIGRATION.md)
 - **MySQL Users**: Use `parser.ParseWithDialect(sql, "mysql")` for MySQL-specific syntax
 - **Performance**: ~50% faster parsing from token type overhaul

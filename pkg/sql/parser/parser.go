@@ -16,13 +16,14 @@ package parser
 
 import (
 	"context"
-	"fmt"
 	"strings"
 	"sync"
 
 	goerrors "github.com/ajitpratap0/GoSQLX/pkg/errors"
+	"github.com/ajitpratap0/GoSQLX/pkg/metrics"
 	"github.com/ajitpratap0/GoSQLX/pkg/models"
 	"github.com/ajitpratap0/GoSQLX/pkg/sql/ast"
+	"github.com/ajitpratap0/GoSQLX/pkg/sql/dialect"
 	"github.com/ajitpratap0/GoSQLX/pkg/sql/keywords"
 	"github.com/ajitpratap0/GoSQLX/pkg/sql/token"
 )
@@ -34,8 +35,11 @@ import (
 // After the token-type unification (#322) the Tokens field holds
 // []models.TokenWithSpan directly; span information is no longer stripped.
 type ConversionResult struct {
-	Tokens          []models.TokenWithSpan
-	PositionMapping []TokenPosition // Deprecated: always nil - positions are now embedded in TokenWithSpan.Start/End fields
+	Tokens []models.TokenWithSpan
+	// Deprecated: PositionMapping is always nil. Position information is now embedded
+	// directly in models.TokenWithSpan.Start and .End fields.
+	// Scheduled for removal in v2.0.
+	PositionMapping []TokenPosition
 }
 
 // TokenPosition maps a parser token back to its original source position.
@@ -81,6 +85,7 @@ var parserPool = sync.Pool{
 //
 // Thread Safety: Safe for concurrent calls - each goroutine gets its own instance.
 func GetParser() *Parser {
+	metrics.RecordNamedPoolGet("parser")
 	return parserPool.Get().(*Parser)
 }
 
@@ -102,6 +107,7 @@ func PutParser(p *Parser) {
 	if p != nil {
 		p.Reset()
 		parserPool.Put(p)
+		metrics.RecordNamedPoolPut("parser")
 	}
 }
 
@@ -114,6 +120,10 @@ func (p *Parser) Reset() {
 	p.ctx = nil
 	p.strict = false
 	p.dialect = ""
+	// INVARIANT: p.dialectTyped must always equal dialect.Parse(p.dialect).
+	// Reset clears both fields in lockstep; see WithDialect for the active path.
+	p.dialectTyped = dialect.Unknown
+	p.capabilitiesCache = dialect.Capabilities{}
 }
 
 // currentLocation returns the source location of the current token.
@@ -195,9 +205,16 @@ func WithStrictMode() ParserOption {
 // WithDialect sets the SQL dialect for dialect-aware parsing.
 // Supported values: "postgresql", "mysql", "sqlserver", "oracle", "sqlite", etc.
 // If not set, defaults to "postgresql" for backward compatibility.
-func WithDialect(dialect string) ParserOption {
+//
+// INVARIANT: p.dialectTyped must always equal dialect.Parse(p.dialect).
+// This option is the sole supported mutator of the parser's active
+// dialect; it assigns both fields in lockstep so Parser.DialectTyped()
+// and Parser.Capabilities() remain O(1) for the parser's lifetime.
+func WithDialect(newDialect string) ParserOption {
 	return func(p *Parser) {
-		p.dialect = dialect
+		p.dialect = newDialect
+		p.dialectTyped = dialect.Parse(newDialect)
+		p.capabilitiesCache = p.dialectTyped.Capabilities()
 	}
 }
 
@@ -229,9 +246,35 @@ type Parser struct {
 	depth        int             // Current recursion depth
 	ctx          context.Context // Optional context for cancellation support
 	strict       bool            // Strict mode rejects empty statements
-	dialect      string          // SQL dialect for dialect-aware parsing (default: "postgresql")
+	// dialect holds the SQL dialect for dialect-aware parsing as a raw
+	// string (default: "" which the string-returning Dialect() method
+	// reports as "postgresql" for v1.x backward compatibility).
+	//
+	// Deprecated: prefer Parser.DialectTyped() / Parser.Capabilities() for
+	// new parser code. The string field is retained for v1.x backward
+	// compatibility and will be removed in v2.0 in favour of a typed
+	// dialect.Dialect field.
+	dialect string
+	// dialectTyped is the typed mirror of dialect, parsed once at
+	// configuration time so that DialectTyped() and Capabilities() are
+	// O(1) on the hot path rather than re-running dialect.Parse on every
+	// invocation.
+	//
+	// INVARIANT: dialectTyped must always equal dialect.Parse(dialect).
+	// Maintained by WithDialect (the sole mutator) and Reset. Do not set
+	// dialect directly; funnel all changes through WithDialect.
+	dialectTyped dialect.Dialect
+	// capabilitiesCache is the pre-computed capability matrix for
+	// dialectTyped. It is refreshed alongside dialectTyped in WithDialect
+	// and Reset so that Capabilities() is a single struct-field read.
+	capabilitiesCache dialect.Capabilities
 }
 
+// Deprecated: Parse is provided for backward compatibility only and is scheduled for
+// removal in v2.0. Use ParseFromModelTokens with a []models.TokenWithSpan slice from
+// the tokenizer instead. This shim wraps each token.Token into a zero-span
+// models.TokenWithSpan and has no position information.
+//
 // Parse parses a slice of token.Token into an AST.
 //
 // This API is preserved for backward compatibility. Prefer ParseFromModelTokens
@@ -323,13 +366,12 @@ func (p *Parser) ParseFromModelTokens(tokens []models.TokenWithSpan) (*ast.AST, 
 	return p.parseTokens(preprocessed)
 }
 
-// ParseFromModelTokensWithPositions parses tokenizer output with position tracking
-// for enhanced error reporting. Since models.TokenWithSpan already carries span
-// information, this is now equivalent to ParseFromModelTokens but also populates
-// the ConversionResult position mapping for callers that need it.
+// ParseFromModelTokensWithPositions is identical to ParseFromModelTokens.
+// Position information is embedded in every models.TokenWithSpan.
+//
+// Deprecated: Use ParseFromModelTokens directly. Scheduled for removal in v2.0.
 func (p *Parser) ParseFromModelTokensWithPositions(tokens []models.TokenWithSpan) (*ast.AST, error) {
-	preprocessed := preprocessTokens(tokens)
-	return p.parseTokens(preprocessed)
+	return p.ParseFromModelTokens(tokens)
 }
 
 // ParseContextFromModelTokens parses tokenizer output with context support for cancellation.
@@ -467,8 +509,9 @@ func (p *Parser) parseContextTokens(ctx context.Context, tokens []models.TokenWi
 		if err := ctx.Err(); err != nil {
 			// Clean up the AST on error
 			ast.ReleaseAST(result)
-			// Context cancellation is not a parsing error, return the context error directly
-			return nil, fmt.Errorf("parsing cancelled: %w", err)
+			// Context cancellation is not a parsing error; return the context error
+			// directly so callers can use errors.Is(err, context.Canceled/DeadlineExceeded).
+			return nil, err
 		}
 
 		// Skip semicolons between statements
@@ -561,8 +604,9 @@ func (p *Parser) parseStatement() (ast.Statement, error) {
 	// Check context if available
 	if p.ctx != nil {
 		if err := p.ctx.Err(); err != nil {
-			// Context cancellation is not a parsing error, return the context error directly
-			return nil, fmt.Errorf("parsing cancelled: %w", err)
+			// Context cancellation is not a parsing error; return the context error
+			// directly so callers can use errors.Is(err, context.Canceled/DeadlineExceeded).
+			return nil, err
 		}
 	}
 
@@ -581,6 +625,19 @@ func (p *Parser) parseStatement() (ast.Statement, error) {
 		if ss, ok := stmt.(*ast.SelectStatement); ok {
 			if ss.Pos.IsZero() {
 				ss.Pos = stmtPos
+			}
+		}
+		// ClickHouse trailing SETTINGS k=v [, k=v]... on SELECT. Parse-only;
+		// the settings are consumed but not modeled on the AST.
+		if p.dialect == string(keywords.DialectClickHouse) && p.isTokenMatch("SETTINGS") {
+			p.advance() // SETTINGS
+			for {
+				t := p.currentToken.Token.Type
+				if t == models.TokenTypeEOF || t == models.TokenTypeSemicolon ||
+					t == models.TokenTypeRParen {
+					break
+				}
+				p.advance()
 			}
 		}
 		return stmt, nil
@@ -624,7 +681,20 @@ func (p *Parser) parseStatement() (ast.Statement, error) {
 		}
 		return stmt, nil
 	case models.TokenTypeAlter:
+		stmtPos := p.currentLocation()
 		p.advance()
+		// MariaDB: ALTER SEQUENCE [IF EXISTS] name [options...]
+		if p.isMariaDB() && p.isTokenMatch("SEQUENCE") {
+			p.advance() // Consume SEQUENCE
+			stmt, err := p.parseAlterSequenceStatement()
+			if err != nil {
+				return nil, err
+			}
+			if stmt.Pos.IsZero() {
+				stmt.Pos = stmtPos
+			}
+			return stmt, nil
+		}
 		return p.parseAlterTableStmt()
 	case models.TokenTypeMerge:
 		p.advance()
@@ -633,7 +703,20 @@ func (p *Parser) parseStatement() (ast.Statement, error) {
 		p.advance()
 		return p.parseCreateStatement()
 	case models.TokenTypeDrop:
+		stmtPos := p.currentLocation()
 		p.advance()
+		// MariaDB: DROP SEQUENCE [IF EXISTS | IF NOT EXISTS] name
+		if p.isMariaDB() && p.isTokenMatch("SEQUENCE") {
+			p.advance() // Consume SEQUENCE
+			stmt, err := p.parseDropSequenceStatement()
+			if err != nil {
+				return nil, err
+			}
+			if stmt.Pos.IsZero() {
+				stmt.Pos = stmtPos
+			}
+			return stmt, nil
+		}
 		return p.parseDropStatement()
 	case models.TokenTypeRefresh:
 		p.advance()
@@ -644,7 +727,9 @@ func (p *Parser) parseStatement() (ast.Statement, error) {
 	case models.TokenTypeShow:
 		p.advance()
 		return p.parseShowStatement()
-	case models.TokenTypeDescribe, models.TokenTypeExplain:
+	case models.TokenTypeDescribe, models.TokenTypeExplain, models.TokenTypeDesc:
+		// DESC is the ORDER-BY sort-direction token but also a synonym for
+		// DESCRIBE at statement position (Oracle, Snowflake, MySQL).
 		p.advance()
 		return p.parseDescribeStatement()
 	case models.TokenTypeReplace:
@@ -658,6 +743,15 @@ func (p *Parser) parseStatement() (ast.Statement, error) {
 			p.advance()
 			return p.parsePragmaStatement()
 		}
+		// Snowflake stage operations may arrive as keyword tokens depending on
+		// the active keyword table (LIST, COPY, etc. can be registered).
+		if p.dialect == string(keywords.DialectSnowflake) {
+			upper := strings.ToUpper(p.currentToken.Token.Value)
+			switch upper {
+			case "COPY", "PUT", "GET", "LIST", "REMOVE", "LS":
+				return p.parseSnowflakeStageStatement(upper)
+			}
+		}
 	case models.TokenTypeIdentifier:
 		// PRAGMA may be tokenized as IDENTIFIER when no dialect-specific keyword
 		// set is active (e.g. when using the default PostgreSQL tokenizer dialect).
@@ -666,13 +760,108 @@ func (p *Parser) parseStatement() (ast.Statement, error) {
 			p.advance()
 			return p.parsePragmaStatement()
 		}
+		// Snowflake session-context switches: USE [WAREHOUSE|DATABASE|SCHEMA|ROLE] <name>.
+		// USE is not tokenized as a keyword; dispatch by value in the Snowflake dialect.
+		if p.dialect == string(keywords.DialectSnowflake) &&
+			strings.EqualFold(p.currentToken.Token.Value, "USE") {
+			return p.parseSnowflakeUseStatement()
+		}
+		// Snowflake stage operations: COPY INTO, PUT, GET, LIST, REMOVE.
+		// All tokenize as identifiers; parse-only stubs that consume the
+		// rest of the statement body.
+		if p.dialect == string(keywords.DialectSnowflake) {
+			upper := strings.ToUpper(p.currentToken.Token.Value)
+			switch upper {
+			case "COPY", "PUT", "GET", "LIST", "REMOVE", "LS":
+				return p.parseSnowflakeStageStatement(upper)
+			}
+		}
 	}
 	return nil, p.expectedError("statement")
 }
 
+// parseSnowflakeUseStatement parses:
+//
+//	USE [WAREHOUSE | DATABASE | SCHEMA | ROLE] <name>
+//
+// The object-kind keyword is optional (plain "USE <name>" switches the current
+// database). Returned as an UnsupportedStatement until a dedicated UseStatement
+// node is introduced.
+func (p *Parser) parseSnowflakeUseStatement() (ast.Statement, error) {
+	p.advance() // Consume USE
+	var rawParts []string
+	rawParts = append(rawParts, "USE")
+	// Optional object kind.
+	switch strings.ToUpper(p.currentToken.Token.Value) {
+	case "WAREHOUSE", "DATABASE", "SCHEMA", "ROLE":
+		rawParts = append(rawParts, strings.ToUpper(p.currentToken.Token.Value))
+		p.advance()
+	}
+	name, err := p.parseQualifiedName()
+	if err != nil {
+		return nil, p.expectedError("name after USE")
+	}
+	rawParts = append(rawParts, name)
+	stmt := ast.GetUnsupportedStatement()
+	stmt.Kind = "USE"
+	stmt.RawSQL = strings.Join(rawParts, " ")
+	return stmt, nil
+}
+
+// parseSnowflakeStageStatement parses Snowflake stage operations as stubs:
+//
+//	COPY INTO <target> FROM <source> [options]
+//	PUT file://<path> @<stage>
+//	GET @<stage> file://<path>
+//	LIST @<stage>   (or LS)
+//	REMOVE @<stage>/<path>
+//
+// The statement is consumed token-by-token (tracking balanced parens) until
+// ';' or EOF and returned as an UnsupportedStatement tagged with the
+// operation kind. No full AST modeling yet; follow-up work.
+func (p *Parser) parseSnowflakeStageStatement(kind string) (ast.Statement, error) {
+	p.advance() // Consume leading kind token
+
+	var rawParts []string
+	rawParts = append(rawParts, kind)
+
+	// COPY INTO: consume the INTO keyword if present.
+	if kind == "COPY" && p.isType(models.TokenTypeInto) {
+		rawParts = append(rawParts, "INTO")
+		p.advance()
+	}
+
+	// Consume the rest of the statement body, capturing tokens for RawSQL.
+	depth := 0
+	for {
+		t := p.currentToken.Token.Type
+		if t == models.TokenTypeEOF {
+			break
+		}
+		if t == models.TokenTypeSemicolon && depth == 0 {
+			break
+		}
+		if p.currentToken.Token.Value != "" {
+			rawParts = append(rawParts, p.currentToken.Token.Value)
+		}
+		if t == models.TokenTypeLParen {
+			depth++
+		} else if t == models.TokenTypeRParen {
+			depth--
+		}
+		p.advance()
+	}
+	stub := ast.GetUnsupportedStatement()
+	stub.Kind = kind
+	stub.RawSQL = strings.Join(rawParts, " ")
+	return stub, nil
+}
+
 // NewParser creates a new parser with optional configuration.
 func NewParser(opts ...ParserOption) *Parser {
-	p := &Parser{}
+	p := &Parser{
+		capabilitiesCache: dialect.Unknown.Capabilities(),
+	}
 	for _, opt := range opts {
 		opt(p)
 	}
@@ -924,23 +1113,61 @@ func (p *Parser) isNonReservedKeyword() bool {
 	case models.TokenTypeTarget, models.TokenTypeSource, models.TokenTypeMatched:
 		return true
 	case models.TokenTypeTable, models.TokenTypeIndex, models.TokenTypeView,
-		models.TokenTypeKey, models.TokenTypeColumn, models.TokenTypeDatabase:
+		models.TokenTypeKey, models.TokenTypeColumn, models.TokenTypeDatabase,
+		models.TokenTypePartition, models.TokenTypeRows, models.TokenTypeDefault:
 		// DDL keywords that are commonly used as quoted identifiers in MySQL (backtick)
-		// and SQL Server (bracket) dialects.
+		// and SQL Server (bracket) dialects, and as plain column names in ClickHouse
+		// system tables (system.parts.partition, system.replicas.table,
+		// system.tables.rows, etc).
 		return true
 	case models.TokenTypeKeyword:
 		// Token may have generic Type; check value for specific keywords
 		switch strings.ToUpper(p.currentToken.Token.Value) {
-		case "TARGET", "SOURCE", "MATCHED", "VALUE", "NAME", "TYPE", "STATUS":
+		case "TARGET", "SOURCE", "MATCHED", "VALUE", "NAME", "TYPE", "STATUS",
+			"TABLES", "DATABASES":
 			return true
 		}
 	}
 	return false
 }
 
-// canBeAlias checks if current token can be used as an alias
-// Aliases can be IDENT, double-quoted identifiers, or certain non-reserved keywords
+// isOraclePseudoColumn returns true when the current keyword token is an
+// Oracle/MariaDB pseudo-column that should be parsed as an expression.
+func (p *Parser) isOraclePseudoColumn() bool {
+	return p.isOraclePseudoColumn2(p.currentToken.Token.Value)
+}
+
+// isOraclePseudoColumn2 checks if a given name is an Oracle pseudo-column.
+func (p *Parser) isOraclePseudoColumn2(name string) bool {
+	switch strings.ToUpper(name) {
+	case "ROWNUM", "ROWID", "LEVEL", "SYSDATE", "SYSTIMESTAMP":
+		return true
+	}
+	return false
+}
+
+// isWindowClauseKeyword returns true if the current token is the WINDOW
+// keyword that starts a named window clause (SQL:2003). Must not be consumed
+// as a table alias.
+func (p *Parser) isWindowClauseKeyword() bool {
+	return p.isIdentifier() && strings.EqualFold(p.currentToken.Token.Value, "WINDOW")
+}
+
+// isSettingsKeyword returns true if the current token is the ClickHouse
+// SETTINGS keyword. Must not be consumed as a table alias.
+func (p *Parser) isSettingsKeyword() bool {
+	return p.dialect == string(keywords.DialectClickHouse) &&
+		p.isTokenMatch("SETTINGS")
+}
+
+// canBeAlias checks if current token can be used as an alias.
+// Aliases can be IDENT, double-quoted identifiers, or certain non-reserved keywords,
+// but NOT contextual clause keywords that would be consumed as aliases by mistake
+// (e.g. MINUS in Snowflake/Oracle, QUALIFY in Snowflake/BigQuery, WINDOW).
 func (p *Parser) canBeAlias() bool {
+	if p.isMinusSetOp() || p.isQualifyKeyword() || p.isWindowClauseKeyword() || p.isSettingsKeyword() {
+		return false
+	}
 	return p.isIdentifier() || p.isNonReservedKeyword()
 }
 
@@ -954,6 +1181,13 @@ func (p *Parser) parseAlterTableStmt() (ast.Statement, error) {
 
 // isJoinKeyword checks if current token is a JOIN-related keyword
 func (p *Parser) isJoinKeyword() bool {
+	// ClickHouse: LEFT ARRAY JOIN is not a regular JOIN — exclude it so
+	// the ARRAY JOIN parser handles it separately.
+	if p.dialect == string(keywords.DialectClickHouse) &&
+		p.isType(models.TokenTypeLeft) &&
+		p.peekToken().Token.Type == models.TokenTypeArray {
+		return false
+	}
 	if p.isAnyType(
 		models.TokenTypeJoin, models.TokenTypeInner, models.TokenTypeLeft,
 		models.TokenTypeRight, models.TokenTypeFull, models.TokenTypeCross,
@@ -963,6 +1197,15 @@ func (p *Parser) isJoinKeyword() bool {
 	}
 	// SQL Server: OUTER APPLY starts with OUTER
 	if p.dialect == string(keywords.DialectSQLServer) && p.isType(models.TokenTypeOuter) {
+		return true
+	}
+	// ClickHouse: GLOBAL JOIN — GLOBAL is TokenTypeKeyword, not a dedicated join token
+	if p.dialect == string(keywords.DialectClickHouse) && p.isTokenMatch("GLOBAL") {
+		return true
+	}
+	// ClickHouse: ANY / ALL as join strictness prefix (ANY LEFT JOIN, ALL INNER JOIN)
+	if p.dialect == string(keywords.DialectClickHouse) &&
+		(p.isType(models.TokenTypeAny) || p.isType(models.TokenTypeAll)) {
 		return true
 	}
 	return false

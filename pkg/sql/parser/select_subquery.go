@@ -71,6 +71,37 @@ func (p *Parser) parseFromTableReference() (ast.TableReference, error) {
 			Subquery: selectStmt,
 			Lateral:  isLateral,
 		}
+	} else if p.dialect == string(keywords.DialectSnowflake) &&
+		p.isType(models.TokenTypePlaceholder) && strings.HasPrefix(p.currentToken.Token.Value, "@") {
+		// Snowflake stage reference: @stage_name or @db.schema.stage/path.
+		// Tokenized as PLACEHOLDER; consume as a table name.
+		// Gated to Snowflake to avoid misinterpreting @variable in other dialects.
+		stageName := p.currentToken.Token.Value
+		p.advance()
+		// Optional /path suffix — consume tokens joined by / until a space boundary.
+		// Slash tokenizes as TokenTypeDiv.
+		for p.isType(models.TokenTypeDiv) {
+			stageName += "/"
+			p.advance()
+			if p.isIdentifier() || p.isType(models.TokenTypeKeyword) {
+				stageName += p.currentToken.Token.Value
+				p.advance()
+			}
+		}
+		tableRef = ast.TableReference{
+			Name:    stageName,
+			Lateral: isLateral,
+		}
+
+		// Stage may be followed by (FILE_FORMAT => ...) args — use the same
+		// function-call path as FLATTEN/TABLE(...).
+		if p.isType(models.TokenTypeLParen) {
+			funcCall, ferr := p.parseFunctionCall(stageName)
+			if ferr != nil {
+				return tableRef, ferr
+			}
+			tableRef.TableFunc = funcCall
+		}
 	} else {
 		// Parse regular table name (supports schema.table qualification)
 		qualifiedName, err := p.parseQualifiedName()
@@ -82,10 +113,76 @@ func (p *Parser) parseFromTableReference() (ast.TableReference, error) {
 			Name:    qualifiedName,
 			Lateral: isLateral,
 		}
+
+		// Function-call table reference (Snowflake FLATTEN, TABLE(...),
+		// IDENTIFIER(...), PostgreSQL unnest(...), BigQuery UNNEST(...)).
+		// If the parsed name is followed by '(' at FROM position, reparse
+		// it as a function call. Gated to dialects that actually use this.
+		if p.isType(models.TokenTypeLParen) && p.supportsTableFunction() {
+			funcCall, ferr := p.parseFunctionCall(qualifiedName)
+			if ferr != nil {
+				return tableRef, ferr
+			}
+			tableRef.TableFunc = funcCall
+		}
+
+		// Snowflake / ANSI SAMPLE or TABLESAMPLE clause on a table reference:
+		//   SAMPLE [BERNOULLI | SYSTEM | BLOCK | ROW] (N [ROWS])
+		//   TABLESAMPLE [method] (N [ROWS])
+		// Consume permissively — the method and paren block are consumed
+		// but not yet modeled on the AST.
+		// Skip for ClickHouse when SAMPLE is followed by a number — it uses
+		// a SELECT-level SAMPLE clause (not a per-table clause).
+		if (strings.EqualFold(p.currentToken.Token.Value, "SAMPLE") ||
+			strings.EqualFold(p.currentToken.Token.Value, "TABLESAMPLE")) &&
+			!(p.dialect == string(keywords.DialectClickHouse) && p.peekToken().Token.Type == models.TokenTypeNumber) {
+			p.advance() // SAMPLE / TABLESAMPLE
+			// Optional method name
+			upper := strings.ToUpper(p.currentToken.Token.Value)
+			if upper == "BERNOULLI" || upper == "SYSTEM" || upper == "BLOCK" || upper == "ROW" {
+				p.advance()
+			}
+			// (N [ROWS]) block
+			if p.isType(models.TokenTypeLParen) {
+				depth := 0
+				for {
+					t := p.currentToken.Token.Type
+					if t == models.TokenTypeEOF {
+						break
+					}
+					if t == models.TokenTypeLParen {
+						depth++
+					} else if t == models.TokenTypeRParen {
+						depth--
+						if depth == 0 {
+							p.advance()
+							break
+						}
+					}
+					p.advance()
+				}
+			}
+		}
+
+		// Snowflake time-travel / change-tracking clauses:
+		//   AT (TIMESTAMP => ...)
+		//   BEFORE (STATEMENT => ...)
+		//   CHANGES (INFORMATION => DEFAULT) AT (...)
+		if p.isSnowflakeTimeTravelStart() {
+			tt, err := p.parseSnowflakeTimeTravel()
+			if err != nil {
+				return tableRef, err
+			}
+			tableRef.TimeTravel = tt
+		}
 	}
 
-	// Check for table alias (required for derived tables, optional for regular tables)
-	if p.isIdentifier() || p.isType(models.TokenTypeAs) {
+	// Check for table alias (required for derived tables, optional for regular tables).
+	// Guard: in MariaDB, CONNECT followed by BY is a hierarchical query clause, not an alias.
+	// Similarly, START followed by WITH is a hierarchical query seed, not an alias.
+	// Don't consume PIVOT/UNPIVOT as a table alias — they are contextual
+	// keywords in SQL Server/Oracle and must reach the pivot-clause parser below.
+	if (p.isIdentifier() || p.isType(models.TokenTypeAs)) && !p.isMariaDBClauseStart() && !p.isPivotKeyword() && !p.isUnpivotKeyword() && !p.isQualifyKeyword() && !p.isMinusSetOp() && !p.isSnowflakeTimeTravelStart() && !p.isSampleKeyword() && !p.isMatchRecognizeKeyword() && !p.isWindowClauseKeyword() && !p.isSettingsKeyword() {
 		if p.isType(models.TokenTypeAs) {
 			p.advance() // Consume AS
 			if !p.isIdentifier() {
@@ -98,6 +195,20 @@ func (p *Parser) parseFromTableReference() (ast.TableReference, error) {
 		}
 	}
 
+	// MariaDB FOR SYSTEM_TIME temporal query (10.3.4+)
+	if p.isMariaDB() && p.isType(models.TokenTypeFor) {
+		// Only parse as FOR SYSTEM_TIME if next token is SYSTEM_TIME
+		next := p.peekToken()
+		if strings.EqualFold(next.Token.Value, "SYSTEM_TIME") {
+			p.advance() // Consume FOR
+			sysTime, err := p.parseForSystemTimeClause()
+			if err != nil {
+				return tableRef, err
+			}
+			tableRef.ForSystemTime = sysTime
+		}
+	}
+
 	// SQL Server table hints: WITH (NOLOCK), WITH (ROWLOCK, UPDLOCK), etc.
 	if p.dialect == string(keywords.DialectSQLServer) && p.isType(models.TokenTypeWith) {
 		if p.peekToken().Token.Type == models.TokenTypeLParen {
@@ -106,6 +217,43 @@ func (p *Parser) parseFromTableReference() (ast.TableReference, error) {
 				return tableRef, err
 			}
 			tableRef.TableHints = hints
+		}
+	}
+
+	// SQL Server / Oracle PIVOT clause
+	if p.isPivotKeyword() {
+		pivot, err := p.parsePivotClause()
+		if err != nil {
+			return tableRef, err
+		}
+		tableRef.Pivot = pivot
+		p.parsePivotAlias(&tableRef)
+	}
+
+	// SQL Server / Oracle UNPIVOT clause
+	if p.isUnpivotKeyword() {
+		unpivot, err := p.parseUnpivotClause()
+		if err != nil {
+			return tableRef, err
+		}
+		tableRef.Unpivot = unpivot
+		p.parsePivotAlias(&tableRef)
+	}
+
+	// Snowflake / Oracle MATCH_RECOGNIZE clause
+	if p.isMatchRecognizeKeyword() {
+		mr, err := p.parseMatchRecognize()
+		if err != nil {
+			return tableRef, err
+		}
+		tableRef.MatchRecognize = mr
+		// Optional alias after MATCH_RECOGNIZE (...)
+		if p.isType(models.TokenTypeAs) {
+			p.advance()
+		}
+		if p.isIdentifier() {
+			tableRef.Alias = p.currentToken.Token.Value
+			p.advance()
 		}
 	}
 
@@ -160,8 +308,12 @@ func (p *Parser) parseJoinedTableRef(joinType string) (ast.TableReference, error
 		ref = ast.TableReference{Name: joinedName, Lateral: isLateral}
 	}
 
-	// Optional alias
-	if p.isIdentifier() || p.isType(models.TokenTypeAs) {
+	// Optional alias.
+	// Guard: in MariaDB, CONNECT followed by BY is a hierarchical query clause, not an alias.
+	// Similarly, START followed by WITH is a hierarchical query seed, not an alias.
+	// Don't consume PIVOT/UNPIVOT as a table alias — they are contextual
+	// keywords in SQL Server/Oracle and must reach the pivot-clause parser below.
+	if (p.isIdentifier() || p.isType(models.TokenTypeAs)) && !p.isMariaDBClauseStart() && !p.isPivotKeyword() && !p.isUnpivotKeyword() && !p.isQualifyKeyword() && !p.isMinusSetOp() && !p.isSnowflakeTimeTravelStart() && !p.isSampleKeyword() && !p.isMatchRecognizeKeyword() && !p.isWindowClauseKeyword() && !p.isSettingsKeyword() {
 		if p.isType(models.TokenTypeAs) {
 			p.advance()
 			if !p.isIdentifier() {
@@ -174,6 +326,20 @@ func (p *Parser) parseJoinedTableRef(joinType string) (ast.TableReference, error
 		}
 	}
 
+	// MariaDB FOR SYSTEM_TIME temporal query (10.3.4+)
+	if p.isMariaDB() && p.isType(models.TokenTypeFor) {
+		// Only parse as FOR SYSTEM_TIME if next token is SYSTEM_TIME
+		next := p.peekToken()
+		if strings.EqualFold(next.Token.Value, "SYSTEM_TIME") {
+			p.advance() // Consume FOR
+			sysTime, err := p.parseForSystemTimeClause()
+			if err != nil {
+				return ref, err
+			}
+			ref.ForSystemTime = sysTime
+		}
+	}
+
 	// SQL Server table hints
 	if p.dialect == string(keywords.DialectSQLServer) && p.isType(models.TokenTypeWith) {
 		if p.peekToken().Token.Type == models.TokenTypeLParen {
@@ -183,6 +349,26 @@ func (p *Parser) parseJoinedTableRef(joinType string) (ast.TableReference, error
 			}
 			ref.TableHints = hints
 		}
+	}
+
+	// SQL Server / Oracle PIVOT clause
+	if p.isPivotKeyword() {
+		pivot, err := p.parsePivotClause()
+		if err != nil {
+			return ref, err
+		}
+		ref.Pivot = pivot
+		p.parsePivotAlias(&ref)
+	}
+
+	// SQL Server / Oracle UNPIVOT clause
+	if p.isUnpivotKeyword() {
+		unpivot, err := p.parseUnpivotClause()
+		if err != nil {
+			return ref, err
+		}
+		ref.Unpivot = unpivot
+		p.parsePivotAlias(&ref)
 	}
 
 	return ref, nil

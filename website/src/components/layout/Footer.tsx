@@ -14,6 +14,7 @@ const FOOTER_LINKS = {
   Resources: [
     { label: 'Getting Started', href: '/docs/getting-started' },
     { label: 'API Reference', href: '/docs/api-reference' },
+    { label: 'Compare Parsers', href: '/compare' },
     { label: 'Blog', href: '/blog' },
     { label: 'Changelog', href: 'https://github.com/ajitpratap0/GoSQLX/blob/main/CHANGELOG.md', external: true },
     { label: 'Privacy Policy', href: '/privacy' },
@@ -23,6 +24,7 @@ const FOOTER_LINKS = {
     { label: 'Issues', href: 'https://github.com/ajitpratap0/GoSQLX/issues', external: true },
     { label: 'Discussions', href: 'https://github.com/ajitpratap0/GoSQLX/discussions', external: true },
     { label: 'Releases', href: 'https://github.com/ajitpratap0/GoSQLX/releases', external: true },
+    { label: 'Release RSS', href: 'https://github.com/ajitpratap0/GoSQLX/releases.atom', external: true },
   ],
 };
 
@@ -41,7 +43,7 @@ export function Footer() {
                 <Image src="/images/logo.webp" alt="" width={28} height={28} />
                 <span className="text-lg font-semibold text-white">GoSQLX</span>
               </Link>
-              <p className="mt-3 text-sm text-zinc-400 max-w-xs">
+              <p className="mt-3 text-sm text-zinc-300 max-w-xs">
                 Production-ready SQL parsing SDK for Go. Zero-copy, thread-safe, multi-dialect.
               </p>
             </div>
@@ -49,7 +51,7 @@ export function Footer() {
             {/* Link columns */}
             {Object.entries(FOOTER_LINKS).map(([category, links]) => (
               <div key={category}>
-                <h2 className="text-sm font-medium text-zinc-300 mb-3">{category}</h2>
+                <h3 className="text-sm font-medium text-zinc-300 mb-3">{category}</h3>
                 <ul className="space-y-2">
                   {links.map((link) => (
                     <li key={link.label}>
@@ -58,14 +60,14 @@ export function Footer() {
                           href={link.href}
                           target="_blank"
                           rel="noopener noreferrer"
-                          className="text-sm text-zinc-400 hover:text-zinc-100 transition-colors duration-200"
+                          className="text-sm text-zinc-300 hover:text-zinc-100 transition-colors duration-200"
                         >
                           {link.label}
                         </a>
                       ) : (
                         <Link
                           href={link.href}
-                          className="text-sm text-zinc-400 hover:text-zinc-100 transition-colors duration-200"
+                          className="text-sm text-zinc-300 hover:text-zinc-100 transition-colors duration-200"
                         >
                           {link.label}
                         </Link>
@@ -78,7 +80,7 @@ export function Footer() {
           </div>
 
           <div className="mt-12 pt-8 border-t border-white/[0.06] text-center">
-            <p className="text-sm text-zinc-400">
+            <p className="text-sm text-zinc-300">
               Built with love by the GoSQLX community &middot; &copy; {new Date().getFullYear()} GoSQLX
             </p>
           </div>

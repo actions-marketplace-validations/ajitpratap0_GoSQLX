@@ -18,6 +18,7 @@ import (
 	"fmt"
 	"strings"
 
+	goerrors "github.com/ajitpratap0/GoSQLX/pkg/errors"
 	"github.com/ajitpratap0/GoSQLX/pkg/models"
 	"github.com/ajitpratap0/GoSQLX/pkg/sql/ast"
 )
@@ -33,7 +34,11 @@ func (p *Parser) parseMatchAgainst(matchFunc *ast.FunctionCall) (ast.Expression,
 	// Parse search expression (just the primary - not full expression, to avoid IN being eaten)
 	searchExpr, err := p.parsePrimaryExpression()
 	if err != nil {
-		return nil, fmt.Errorf("failed to parse AGAINST expression: %w", err)
+		return nil, goerrors.InvalidSyntaxError(
+			fmt.Sprintf("failed to parse AGAINST expression: %v", err),
+			p.currentLocation(),
+			"",
+		).WithCause(err)
 	}
 
 	// Consume optional mode keywords until we hit )
@@ -164,6 +169,23 @@ func (p *Parser) parseDescribeStatement() (ast.Statement, error) {
 		return desc, nil
 	}
 
+	// Snowflake: DESCRIBE TABLE <name>, DESCRIBE VIEW <name>, DESCRIBE STAGE
+	// <name>, etc. Also MySQL's DESCRIBE <db>.<table>. Accept and consume a
+	// leading object-kind keyword (TABLE, VIEW, DATABASE, SCHEMA) before the
+	// name so we don't fail on "DESCRIBE TABLE users".
+	if p.isType(models.TokenTypeTable) || p.isType(models.TokenTypeView) ||
+		p.isType(models.TokenTypeDatabase) ||
+		strings.EqualFold(p.currentToken.Token.Value, "SCHEMA") ||
+		strings.EqualFold(p.currentToken.Token.Value, "STAGE") ||
+		strings.EqualFold(p.currentToken.Token.Value, "STREAM") ||
+		strings.EqualFold(p.currentToken.Token.Value, "TASK") ||
+		strings.EqualFold(p.currentToken.Token.Value, "PIPE") ||
+		strings.EqualFold(p.currentToken.Token.Value, "FUNCTION") ||
+		strings.EqualFold(p.currentToken.Token.Value, "PROCEDURE") ||
+		strings.EqualFold(p.currentToken.Token.Value, "WAREHOUSE") {
+		p.advance()
+	}
+
 	name, err := p.parseQualifiedName()
 	if err != nil {
 		return nil, p.expectedError("table name")
@@ -228,7 +250,11 @@ func (p *Parser) parseReplaceStatement() (ast.Statement, error) {
 		for {
 			expr, err := p.parseExpression()
 			if err != nil {
-				return nil, fmt.Errorf("failed to parse value in REPLACE: %w", err)
+				return nil, goerrors.InvalidSyntaxError(
+					fmt.Sprintf("failed to parse value in REPLACE: %v", err),
+					p.currentLocation(),
+					"",
+				).WithCause(err)
 			}
 			row = append(row, expr)
 			if !p.isType(models.TokenTypeComma) {

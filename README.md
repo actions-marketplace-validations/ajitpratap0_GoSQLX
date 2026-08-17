@@ -6,7 +6,7 @@
 
 ### Parse SQL at the speed of Go
 
-[![Go Version](https://img.shields.io/badge/Go-1.25+-00ADD8?style=for-the-badge&logo=go)](https://go.dev)
+[![Go Version](https://img.shields.io/badge/Go-1.26+-00ADD8?style=for-the-badge&logo=go)](https://go.dev)
 [![Release](https://img.shields.io/github/v/release/ajitpratap0/GoSQLX?style=for-the-badge&color=orange)](https://github.com/ajitpratap0/GoSQLX/releases)
 [![License](https://img.shields.io/badge/License-Apache--2.0-blue.svg?style=for-the-badge)](LICENSE)
 [![PRs Welcome](https://img.shields.io/badge/PRs-welcome-brightgreen.svg?style=for-the-badge)](http://makeapullrequest.com)
@@ -21,6 +21,7 @@
 [![Go Report](https://goreportcard.com/badge/github.com/ajitpratap0/GoSQLX?style=flat-square)](https://goreportcard.com/report/github.com/ajitpratap0/GoSQLX)
 [![GoDoc](https://pkg.go.dev/badge/github.com/ajitpratap0/GoSQLX?style=flat-square)](https://pkg.go.dev/github.com/ajitpratap0/GoSQLX)
 [![Stars](https://img.shields.io/github/stars/ajitpratap0/GoSQLX?style=social)](https://github.com/ajitpratap0/GoSQLX)
+[![OpenSSF Scorecard](https://api.securityscorecards.dev/projects/github.com/ajitpratap0/GoSQLX/badge)](https://securityscorecards.dev/viewer/?uri=github.com/ajitpratap0/GoSQLX)
 
 <br/>
 
@@ -28,7 +29,7 @@
 
 <br/>
 
-| **1.25M+ ops/sec** | **<1μs latency** | **85% SQL-99** | **6 dialects** | **0 race conditions** |
+| **1.38M+ ops/sec** | **<1μs latency** | **85% SQL-99** | **8 dialects** | **0 race conditions** |
 |:---:|:---:|:---:|:---:|:---:|
 
 </div>
@@ -37,18 +38,22 @@
 
 ## What is GoSQLX?
 
-GoSQLX is a **production-ready SQL parsing SDK** for Go. It tokenizes, parses, and generates ASTs from SQL with zero-copy optimizations and intelligent object pooling - handling **1.25M+ operations per second** with sub-microsecond latency.
+GoSQLX is a **production-ready SQL parsing SDK** for Go. It tokenizes, parses, and generates ASTs from SQL with zero-copy optimizations and intelligent object pooling - handling **1.38M+ operations per second** with sub-microsecond latency.
 
 ```go
-ast, _ := gosqlx.Parse("SELECT u.name, COUNT(*) FROM users u JOIN orders o ON u.id = o.user_id GROUP BY u.name")
-// → Full AST with statements, columns, joins, grouping - ready for analysis, transformation, or formatting
+// v1.15+ recommended entry point: ParseTree returns an opaque Tree,
+// so you don't need to import pkg/sql/ast just to get started.
+tree, _ := gosqlx.ParseTree(ctx, "SELECT u.name, COUNT(*) FROM users u JOIN orders o ON u.id = o.user_id GROUP BY u.name",
+    gosqlx.WithDialect("postgresql"))
+fmt.Println("Tables:", tree.Tables())
+fmt.Println(tree.Format(gosqlx.WithIndent(2), gosqlx.WithUppercaseKeywords(true)))
 ```
 
 ### Why GoSQLX?
 
 - **Not an ORM** - a parser. You get the AST, you decide what to do with it.
 - **Not slow** - zero-copy tokenization, sync.Pool recycling, no allocations on hot paths.
-- **Not limited** - PostgreSQL, MySQL, SQL Server, Oracle, SQLite, Snowflake. CTEs, window functions, MERGE, set operations.
+- **Not limited** - PostgreSQL, MySQL, MariaDB, SQL Server, Oracle, SQLite, Snowflake, ClickHouse. CTEs, window functions, MERGE, set operations.
 - **Not just a library** - CLI, VS Code extension, GitHub Action, MCP server, WASM playground, Python bindings.
 
 <br/>
@@ -68,23 +73,30 @@ import (
 )
 
 func main() {
-    // Parse any SQL dialect
-    ast, _ := gosqlx.Parse("SELECT * FROM users WHERE active = true")
-    fmt.Printf("%d statement(s)\n", len(ast.Statements))
+    ctx := context.Background()
 
-    // Format messy SQL
-    clean, _ := gosqlx.Format("select id,name from users where id=1", gosqlx.DefaultFormatOptions())
-    fmt.Println(clean)
-    // SELECT
-    //   id,
-    //   name
-    // FROM users
-    // WHERE id = 1
-
-    // Catch errors before production
-    if err := gosqlx.Validate("SELECT * FROM"); err != nil {
-        fmt.Println(err) // → expected table name
+    // ParseTree (v1.15+) is the recommended entry point. It returns an
+    // opaque handle with built-in helpers — no need to import pkg/sql/ast.
+    tree, err := gosqlx.ParseTree(ctx, "SELECT id, name FROM users WHERE active = true",
+        gosqlx.WithDialect("postgresql"))
+    if err != nil {
+        // Sentinel errors work with errors.Is
+        if errors.Is(err, gosqlx.ErrSyntax) {
+            log.Fatalf("syntax error: %v", err)
+        }
+        log.Fatal(err)
     }
+    fmt.Println("Tables:", tree.Tables())
+    fmt.Println(tree.Format(gosqlx.WithIndent(2), gosqlx.WithUppercaseKeywords(true)))
+
+    // Walk the AST — typed walkers avoid the type-assertion dance:
+    tree.WalkSelects(func(s *ast.SelectStatement) bool {
+        fmt.Printf("  SELECT with %d columns\n", len(s.Columns))
+        return true
+    })
+
+    // The legacy Parse/Format/Validate API still works for v1.x code.
+    // See docs/MIGRATION.md for the Tree migration guide.
 }
 ```
 
@@ -136,11 +148,11 @@ claude mcp add --transport http gosqlx \
 <table>
 <tr>
 <td align="center" width="33%"><h3>⚡ Parser</h3>Zero-copy tokenizer<br/>Recursive descent parser<br/>Full AST generation<br/>Multi-dialect engine</td>
-<td align="center" width="33%"><h3>🛡️ Analysis</h3>SQL injection scanner<br/>10 lint rules (L001–L010)<br/>Query complexity scoring<br/>Metadata extraction</td>
+<td align="center" width="33%"><h3>🛡️ Analysis</h3>SQL injection scanner<br/>30 lint rules (L001–L030)<br/>20 optimizer rules<br/>Metadata extraction</td>
 <td align="center" width="33%"><h3>🔧 Tooling</h3>AST-based formatter<br/>Query transforms API<br/>VS Code extension<br/>GitHub Action</td>
 </tr>
 <tr>
-<td align="center"><h3>🌐 Multi-Dialect</h3>PostgreSQL · MySQL<br/>SQL Server · Oracle<br/>SQLite · Snowflake</td>
+<td align="center"><h3>🌐 Multi-Dialect</h3>PostgreSQL · MySQL · MariaDB<br/>SQL Server · Oracle<br/>SQLite · Snowflake · ClickHouse</td>
 <td align="center"><h3>🤖 AI-Ready</h3>MCP server (7 tools)<br/>Public remote endpoint<br/>Streamable HTTP</td>
 <td align="center"><h3>🧪 Battle-Tested</h3>20K+ concurrent ops<br/>Zero race conditions<br/>~85% SQL-99 compliance</td>
 </tr>
@@ -180,6 +192,18 @@ task check    # fmt → vet → lint → test (with race detection)
 4. **Open a PR** - we review within 24 hours
 
 📋 [Contributing Guide](CONTRIBUTING.md) · 📜 [Code of Conduct](CODE_OF_CONDUCT.md) · 🏛️ [Governance](GOVERNANCE.md)
+
+<br/>
+
+## Who's Using GoSQLX?
+
+GoSQLX is downloaded and cloned by developers worldwide -- 595 unique cloners in just 14 days. If you're using GoSQLX in your project or organization, we'd love to hear about it!
+
+| Project / Company | Use Case |
+|---|---|
+| *Your project here* | [Add yourself via PR](https://github.com/ajitpratap0/GoSQLX/edit/main/README.md) or [tell us in Discussions](https://github.com/ajitpratap0/GoSQLX/discussions) |
+
+Using GoSQLX at work? Building something cool with it? Share your story in [GitHub Discussions](https://github.com/ajitpratap0/GoSQLX/discussions) -- it helps the community grow and motivates continued development.
 
 <br/>
 

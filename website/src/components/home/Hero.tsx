@@ -1,49 +1,10 @@
-'use client';
-
 import { FadeIn } from '@/components/ui/FadeIn';
 import { GlassCard } from '@/components/ui/GlassCard';
 import { GradientText } from '@/components/ui/GradientText';
 import { VersionBadge } from '@/components/ui/VersionBadge';
 import { Button } from '@/components/ui/Button';
-import Link from 'next/link';
-
-const SAMPLE_SQL = `SELECT
-  u.name,
-  u.email,
-  COUNT(o.id) AS order_count,
-  SUM(o.total) AS lifetime_value
-FROM users u
-LEFT JOIN orders o ON o.user_id = u.id
-WHERE u.created_at > '2024-01-01'
-GROUP BY u.name, u.email
-HAVING COUNT(o.id) > 5
-ORDER BY lifetime_value DESC
-LIMIT 20;`;
-
-const SAMPLE_AST = `{
-  "type": "Query",
-  "body": {
-    "type": "Select",
-    "projection": [
-      { "type": "CompoundIdentifier", "value": "u.name" },
-      { "type": "CompoundIdentifier", "value": "u.email" },
-      { "type": "Function", "name": "COUNT",
-        "args": ["o.id"], "alias": "order_count" },
-      { "type": "Function", "name": "SUM",
-        "args": ["o.total"], "alias": "lifetime_value" }
-    ],
-    "from": {
-      "type": "Join", "join_type": "LEFT",
-      "left": { "type": "Table", "name": "users", "alias": "u" },
-      "right": { "type": "Table", "name": "orders", "alias": "o" }
-    },
-    "selection": { "type": "BinaryOp", "op": ">" },
-    "group_by": ["u.name", "u.email"],
-    "having": { "type": "BinaryOp", "op": ">" },
-    "order_by": [{ "expr": "lifetime_value", "asc": false }],
-    "limit": 20
-  }
-}`;
+import { GitHubStarButton } from '@/components/home/GitHubStarButton';
+import { MiniPlayground } from '@/components/home/MiniPlayground';
 
 export function Hero() {
   return (
@@ -80,14 +41,14 @@ export function Hero() {
       {/* Content */}
       <div className="relative z-10 max-w-5xl mx-auto px-6 py-24 text-center">
         {/* Version badge */}
-        <FadeIn delay={0}>
+        <FadeIn viewport delay={0}>
           <div className="mb-6">
-            <VersionBadge version="v1.12.1 - Remote MCP Server" />
+            <VersionBadge version="v1.14.0 - Multi-Dialect SQL Parser" />
           </div>
         </FadeIn>
 
         {/* Headline */}
-        <FadeIn delay={0.1}>
+        <FadeIn viewport delay={0.1}>
           <h1
             className="text-3xl sm:text-5xl md:text-6xl lg:text-7xl font-bold mb-6 break-words hyphens-auto w-full max-w-full px-4 sm:px-0"
             style={{ letterSpacing: '-0.03em' }}
@@ -97,14 +58,14 @@ export function Hero() {
         </FadeIn>
 
         {/* Subtitle */}
-        <FadeIn delay={0.2}>
-          <p className="text-lg md:text-xl max-w-2xl mx-auto mb-10" style={{ color: 'rgba(255,255,255,0.5)' }}>
+        <FadeIn viewport delay={0.2}>
+          <p className="text-lg md:text-xl max-w-2xl mx-auto mb-10 text-zinc-300">
             Production-ready SQL parsing with zero-copy tokenization, object pooling, and multi-dialect support
           </p>
         </FadeIn>
 
         {/* Buttons */}
-        <FadeIn delay={0.3}>
+        <FadeIn viewport delay={0.3}>
           <div className="flex flex-wrap items-center justify-center gap-3 mb-14">
             <Button variant="primary" href="/docs/getting-started">
               Get Started
@@ -112,68 +73,17 @@ export function Hero() {
             <Button variant="ghost" href="/playground">
               Try Playground
             </Button>
+            <GitHubStarButton />
           </div>
         </FadeIn>
 
-        {/* Mini playground preview */}
-        <FadeIn delay={0.4}>
-          <div className="relative group">
-            <GlassCard hover={false} className="p-0 overflow-hidden shadow-2xl shadow-indigo-500/5">
-              <div className="grid md:grid-cols-2 divide-y md:divide-y-0 divide-x-0 md:divide-x divide-white/[0.06]">
-                {/* SQL Input side */}
-                <div className="text-left">
-                  <div className="flex items-center gap-2 px-4 py-2.5 border-b border-white/[0.06]">
-                    <div className="flex gap-1.5">
-                      <span className="w-2.5 h-2.5 rounded-full bg-red-500/60" />
-                      <span className="w-2.5 h-2.5 rounded-full bg-yellow-500/60" />
-                      <span className="w-2.5 h-2.5 rounded-full bg-green-500/60" />
-                    </div>
-                    <span className="text-xs text-zinc-500 font-mono ml-2">query.sql</span>
-                  </div>
-                  <pre className="p-4 text-[13px] leading-relaxed font-mono text-zinc-300 overflow-x-auto max-h-[320px]">
-                    <code>{SAMPLE_SQL}</code>
-                  </pre>
-                </div>
-
-                {/* AST Output side */}
-                <div className="text-left">
-                  <div className="flex items-center gap-2 px-4 py-2.5 border-b border-white/[0.06]">
-                    <span className="text-xs text-zinc-500 font-mono">AST Output</span>
-                    <span className="ml-auto text-[10px] text-emerald-400/70 font-mono">parsed in &lt;1ms</span>
-                  </div>
-                  <pre className="p-4 text-[13px] leading-relaxed font-mono text-zinc-400 overflow-x-auto max-h-[320px]">
-                    <code>{SAMPLE_AST}</code>
-                  </pre>
-                </div>
-              </div>
-
-              {/* Overlay CTA */}
-              <Link
-                href="/playground"
-                className="absolute inset-0 flex items-center justify-center bg-zinc-950/0 hover:bg-zinc-950/60 transition-all duration-300 opacity-0 group-hover:opacity-100"
-              >
-                <span className="bg-white text-zinc-950 px-5 py-2.5 rounded-lg font-medium text-sm shadow-lg transform scale-95 group-hover:scale-100 transition-transform duration-300">
-                  Try Interactive Playground
-                </span>
-              </Link>
-            </GlassCard>
-          </div>
+        {/* Live mini playground */}
+        <FadeIn viewport delay={0.4}>
+          <GlassCard hover={false} className="p-0 overflow-hidden shadow-2xl shadow-indigo-500/5">
+            <MiniPlayground />
+          </GlassCard>
         </FadeIn>
 
-        {/* Link below playground */}
-        <FadeIn delay={0.4}>
-          <div className="mt-6">
-            <Link
-              href="/playground"
-              className="text-sm text-zinc-300 hover:text-white transition-colors inline-flex items-center gap-1.5"
-            >
-              Open Full Playground
-              <svg className="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M9 5l7 7-7 7" />
-              </svg>
-            </Link>
-          </div>
-        </FadeIn>
       </div>
     </section>
   );

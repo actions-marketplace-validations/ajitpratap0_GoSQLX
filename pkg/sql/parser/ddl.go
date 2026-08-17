@@ -26,6 +26,7 @@ import (
 
 	"github.com/ajitpratap0/GoSQLX/pkg/models"
 	"github.com/ajitpratap0/GoSQLX/pkg/sql/ast"
+	"github.com/ajitpratap0/GoSQLX/pkg/sql/keywords"
 )
 
 // isTokenMatch checks if the current token matches the given keyword
@@ -82,7 +83,83 @@ func (p *Parser) parseCreateStatement() (ast.Statement, error) {
 		}
 		p.advance()                     // Consume INDEX
 		return p.parseCreateIndex(true) // Unique
+	} else if p.isMariaDB() && p.isTokenMatch("SEQUENCE") {
+		seqPos := p.currentLocation() // position of SEQUENCE token
+		p.advance()                   // Consume SEQUENCE
+		stmt, err := p.parseCreateSequenceStatement(orReplace)
+		if err != nil {
+			return nil, err
+		}
+		if stmt.Pos.IsZero() {
+			stmt.Pos = seqPos
+		}
+		return stmt, nil
 	}
+
+	// Snowflake object-type extensions: STAGE, STREAM, TASK, PIPE, FILE FORMAT,
+	// WAREHOUSE, DATABASE, SCHEMA, ROLE, FUNCTION, PROCEDURE, SEQUENCE.
+	// Parse-only: consumed permissively and returned as UnsupportedStatement
+	// until dedicated AST nodes are introduced.
+	if p.dialect == string(keywords.DialectSnowflake) {
+		kind := strings.ToUpper(p.currentToken.Token.Value)
+		if kind == "FILE" && strings.EqualFold(p.peekToken().Token.Value, "FORMAT") {
+			p.advance() // FILE
+			kind = "FILE FORMAT"
+		}
+		switch kind {
+		case "STAGE", "STREAM", "TASK", "PIPE", "FILE FORMAT",
+			"WAREHOUSE", "DATABASE", "SCHEMA", "ROLE", "SEQUENCE",
+			"FUNCTION", "PROCEDURE":
+			stmtKind := "CREATE " + kind
+			p.advance() // Consume object-kind keyword
+			var rawParts []string
+			rawParts = append(rawParts, "CREATE", kind)
+			// Optional IF NOT EXISTS
+			if p.isType(models.TokenTypeIf) {
+				rawParts = append(rawParts, "IF")
+				p.advance()
+				if p.isType(models.TokenTypeNot) {
+					rawParts = append(rawParts, "NOT")
+					p.advance()
+				}
+				if p.isType(models.TokenTypeExists) {
+					rawParts = append(rawParts, "EXISTS")
+					p.advance()
+				}
+			}
+			// Object name (qualified identifier)
+			name, _ := p.parseQualifiedName()
+			if name != "" {
+				rawParts = append(rawParts, name)
+			}
+			// Consume the rest of the statement body until ';' or EOF,
+			// tracking balanced parens.
+			depth := 0
+			for {
+				t := p.currentToken.Token.Type
+				if t == models.TokenTypeEOF {
+					break
+				}
+				if t == models.TokenTypeSemicolon && depth == 0 {
+					break
+				}
+				if p.currentToken.Token.Value != "" {
+					rawParts = append(rawParts, p.currentToken.Token.Value)
+				}
+				if t == models.TokenTypeLParen {
+					depth++
+				} else if t == models.TokenTypeRParen {
+					depth--
+				}
+				p.advance()
+			}
+			stub := ast.GetUnsupportedStatement()
+			stub.Kind = stmtKind
+			stub.RawSQL = strings.Join(rawParts, " ")
+			return stub, nil
+		}
+	}
+
 	return nil, p.expectedError("TABLE, VIEW, MATERIALIZED VIEW, or INDEX after CREATE")
 }
 
@@ -113,6 +190,40 @@ func (p *Parser) parseCreateTable(temporary bool) (*ast.CreateTableStatement, er
 	}
 	stmt.Name = createTableName
 
+	// Snowflake: COPY GRANTS modifier before the column list or AS SELECT.
+	// Consumed but not modeled on the AST.
+	if strings.EqualFold(p.currentToken.Token.Value, "COPY") &&
+		strings.EqualFold(p.peekToken().Token.Value, "GRANTS") {
+		p.advance() // COPY
+		p.advance() // GRANTS
+	}
+
+	// CREATE TABLE ... AS SELECT — no column list, just a query.
+	// ClickHouse also: CREATE TABLE t AS source_table ENGINE = ...
+	if p.isType(models.TokenTypeAs) {
+		p.advance() // AS
+		if p.isType(models.TokenTypeSelect) || p.isType(models.TokenTypeWith) {
+			p.advance() // SELECT / WITH
+			query, err := p.parseSelectWithSetOperations()
+			if err != nil {
+				return nil, err
+			}
+			_ = query // CTAS query not modeled on CreateTableStatement yet
+			return stmt, nil
+		}
+		// ClickHouse: CREATE TABLE t AS <source_table> ENGINE = ...
+		// The identifier is the source table; consume remaining clauses.
+		if p.dialect == string(keywords.DialectClickHouse) && p.isIdentifier() {
+			p.advance() // Consume source table name
+			// Consume ENGINE and trailing clauses
+			for !p.isType(models.TokenTypeEOF) && !p.isType(models.TokenTypeSemicolon) {
+				p.advance()
+			}
+			return stmt, nil
+		}
+		return nil, p.expectedError("SELECT after AS")
+	}
+
 	// Expect opening parenthesis for column definitions
 	if !p.isType(models.TokenTypeLParen) {
 		return nil, p.expectedError("(")
@@ -121,9 +232,18 @@ func (p *Parser) parseCreateTable(temporary bool) (*ast.CreateTableStatement, er
 
 	// Parse column definitions and constraints
 	for {
-		// Check for table-level constraints
-		if p.isAnyType(models.TokenTypePrimary, models.TokenTypeForeign,
+		// MariaDB: PERIOD FOR name (start_col, end_col) — application-time or system-time period
+		if p.isMariaDB() && p.isTokenMatch("PERIOD") {
+			periodPos := p.currentLocation() // position of PERIOD keyword
+			pd, err := p.parsePeriodDefinition()
+			if err != nil {
+				return nil, err
+			}
+			pd.Pos = periodPos
+			stmt.PeriodDefinitions = append(stmt.PeriodDefinitions, pd)
+		} else if p.isAnyType(models.TokenTypePrimary, models.TokenTypeForeign,
 			models.TokenTypeUnique, models.TokenTypeCheck, models.TokenTypeConstraint) {
+			// Check for table-level constraints
 			constraint, err := p.parseTableConstraint()
 			if err != nil {
 				return nil, err
@@ -151,6 +271,21 @@ func (p *Parser) parseCreateTable(temporary bool) (*ast.CreateTableStatement, er
 		return nil, p.expectedError(")")
 	}
 	p.advance() // Consume )
+
+	// MariaDB: WITH SYSTEM VERSIONING — enables system-versioned temporal history
+	if p.isMariaDB() && p.isType(models.TokenTypeWith) {
+		// peek ahead to check for SYSTEM VERSIONING (not WITH TIES or WITH CHECK etc.)
+		next := p.peekToken()
+		if strings.EqualFold(next.Token.Value, "SYSTEM") {
+			p.advance() // Consume WITH
+			p.advance() // Consume SYSTEM
+			if !strings.EqualFold(p.currentToken.Token.Value, "VERSIONING") {
+				return nil, p.expectedError("VERSIONING after WITH SYSTEM")
+			}
+			p.advance() // Consume VERSIONING
+			stmt.WithSystemVersioning = true
+		}
+	}
 
 	// Parse optional PARTITION BY clause
 	if p.isType(models.TokenTypePartition) {
@@ -201,7 +336,105 @@ func (p *Parser) parseCreateTable(temporary bool) (*ast.CreateTableStatement, er
 			opt.Value = p.currentToken.Token.Value
 			p.advance()
 		}
+		// ClickHouse engine values may carry their own argument list:
+		//   ENGINE = MergeTree()
+		//   ENGINE = ReplicatedMergeTree('/path', '{replica}')
+		//   ENGINE = Distributed('cluster', 'db', 'local_t', sharding_key)
+		// Consume them as a balanced block appended to the option value.
+		if p.isType(models.TokenTypeLParen) {
+			args, err := p.parseTypeArgsString()
+			if err != nil {
+				return nil, err
+			}
+			opt.Value += args
+		}
 		stmt.Options = append(stmt.Options, opt)
+	}
+
+	// ClickHouse CREATE TABLE trailing clauses: ORDER BY, PARTITION BY,
+	// PRIMARY KEY, SAMPLE BY, SETTINGS. These appear after ENGINE = ... and
+	// are required for MergeTree-family engines. Parse permissively:
+	// each consumes a parenthesised expression list or a single column ref.
+	for p.dialect == string(keywords.DialectClickHouse) {
+		if p.isType(models.TokenTypeOrder) {
+			p.advance() // ORDER
+			if p.isType(models.TokenTypeBy) {
+				p.advance()
+			}
+			if err := p.skipClickHouseClauseExpr(); err != nil {
+				return nil, err
+			}
+			continue
+		}
+		if p.isTokenMatch("PARTITION") {
+			p.advance()
+			if p.isType(models.TokenTypeBy) {
+				p.advance()
+			}
+			if err := p.skipClickHouseClauseExpr(); err != nil {
+				return nil, err
+			}
+			continue
+		}
+		if p.isType(models.TokenTypePrimary) {
+			p.advance()
+			if p.isType(models.TokenTypeKey) {
+				p.advance()
+			}
+			if err := p.skipClickHouseClauseExpr(); err != nil {
+				return nil, err
+			}
+			continue
+		}
+		if p.isTokenMatch("SAMPLE") {
+			p.advance()
+			if p.isType(models.TokenTypeBy) {
+				p.advance()
+			}
+			if err := p.skipClickHouseClauseExpr(); err != nil {
+				return nil, err
+			}
+			continue
+		}
+		if p.isTokenMatch("TTL") {
+			p.advance()
+			if err := p.skipClickHouseClauseExpr(); err != nil {
+				return nil, err
+			}
+			continue
+		}
+		if p.isTokenMatch("SETTINGS") {
+			p.advance()
+			// SETTINGS is a comma-separated list of name=value assignments.
+			// Consume each k=v pair until the next clause, EOF, or ';'.
+			for {
+				t := p.currentToken.Token.Type
+				val := strings.ToUpper(p.currentToken.Token.Value)
+				if t == models.TokenTypeEOF || t == models.TokenTypeSemicolon {
+					break
+				}
+				if val == "ORDER" || val == "PARTITION" || val == "PRIMARY" ||
+					val == "SAMPLE" || val == "TTL" {
+					break
+				}
+				p.advance()
+			}
+			continue
+		}
+		break
+	}
+
+	// Snowflake: CLUSTER BY (expr, ...) — defines the clustering key.
+	if strings.EqualFold(p.currentToken.Token.Value, "CLUSTER") {
+		p.advance() // CLUSTER
+		if p.isType(models.TokenTypeBy) {
+			p.advance() // BY
+		}
+		if p.isType(models.TokenTypeLParen) {
+			if err := p.skipClickHouseClauseExpr(); err != nil {
+				return nil, err
+			}
+		}
 	}
 
 	// SQLite: optional WITHOUT ROWID clause
@@ -514,4 +747,50 @@ func (p *Parser) parseTruncateStatement() (*ast.TruncateStatement, error) {
 	}
 
 	return stmt, nil
+}
+
+// skipClickHouseClauseExpr consumes the expression following a ClickHouse
+// CREATE TABLE trailing clause (ORDER BY, PARTITION BY, PRIMARY KEY, SAMPLE BY).
+// We do not currently model these clauses on the AST; this just walks the
+// tokens until the start of the next clause, EOF, or ';'. Supports both
+// parenthesised lists and bare expressions.
+func (p *Parser) skipClickHouseClauseExpr() error {
+	if p.isType(models.TokenTypeLParen) {
+		// Balanced paren block.
+		depth := 0
+		for {
+			switch p.currentToken.Token.Type {
+			case models.TokenTypeEOF:
+				return p.expectedError(") to close clause expression")
+			case models.TokenTypeLParen:
+				depth++
+				p.advance()
+			case models.TokenTypeRParen:
+				depth--
+				p.advance()
+				if depth == 0 {
+					return nil
+				}
+			default:
+				p.advance()
+			}
+		}
+	}
+
+	// Bare expression: consume until next clause/EOF/;.
+	for {
+		t := p.currentToken.Token.Type
+		if t == models.TokenTypeEOF || t == models.TokenTypeSemicolon {
+			return nil
+		}
+		// Stop at next CH trailing-clause keyword.
+		if t == models.TokenTypeOrder || t == models.TokenTypePrimary {
+			return nil
+		}
+		val := strings.ToUpper(p.currentToken.Token.Value)
+		if val == "PARTITION" || val == "SAMPLE" || val == "SETTINGS" || val == "TTL" {
+			return nil
+		}
+		p.advance()
+	}
 }

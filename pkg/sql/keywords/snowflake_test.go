@@ -466,12 +466,14 @@ func TestDialectRegistry(t *testing.T) {
 			DialectGeneric:    false,
 			DialectPostgreSQL: false,
 			DialectMySQL:      false,
+			DialectMariaDB:    false,
 			DialectSQLServer:  false,
 			DialectOracle:     false,
 			DialectSQLite:     false,
 			DialectSnowflake:  false,
 			DialectBigQuery:   false,
 			DialectRedshift:   false,
+			DialectClickHouse: false,
 		}
 
 		for _, d := range dialects {

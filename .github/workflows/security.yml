@@ -76,13 +76,15 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Run Trivy vulnerability scanner in repo mode
-        uses: aquasecurity/trivy-action@0.28.0
+        uses: aquasecurity/trivy-action@v0.35.0
         with:
           scan-type: 'fs'
           scan-ref: '.'
           format: 'sarif'
           output: 'trivy-repo-results.sarif'
           severity: 'CRITICAL,HIGH,MEDIUM'
+          trivyignores: '.trivyignore'
+          skip-dirs: 'website/node_modules,website'
           exit-code: '0' # Don't fail on SARIF generation to ensure upload completes
 
       - name: Upload Trivy SARIF to GitHub Security tab
@@ -118,7 +120,7 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Run Trivy configuration scanner
-        uses: aquasecurity/trivy-action@0.28.0
+        uses: aquasecurity/trivy-action@v0.35.0
         with:
           scan-type: 'config'
           scan-ref: '.'
@@ -164,15 +166,22 @@ jobs:
         uses: actions/dependency-review-action@v4
         with:
           fail-on-severity: high
+          # GHSA-x744-4wpc-v9h2: docker/docker AuthZ plugin bypass with oversized
+          # request bodies. Transitive dep via testcontainers-go (test-only).
+          # No fixed version available upstream as of 2026-03-29.
+          allow-ghsas: GHSA-x744-4wpc-v9h2
           # Include both the compound SPDX expression and individual components
           # to handle golang.org/x packages which report as compound license
+          # modernc.org/libc is BSD-3-Clause but GitHub reports NOASSERTION
+          # due to license detection failure on the modernc.org packages.
           allow-licenses: >-
             MIT, Apache-2.0, BSD-2-Clause, BSD-3-Clause, ISC,
             BlueOak-1.0.0, OFL-1.1, CC-BY-4.0, MPL-2.0, 0BSD,
             LicenseRef-scancode-google-patent-license-golang,
             BSD-3-Clause AND LicenseRef-scancode-google-patent-license-golang,
             LicenseRef-bad-fsl-1.1-mit,
-            0BSD AND ISC AND MIT
+            0BSD AND ISC AND MIT,
+            LicenseRef-github-NOASSERTION
 
   govulncheck:
     name: Go Vulnerability Check

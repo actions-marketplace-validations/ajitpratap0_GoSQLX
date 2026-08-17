@@ -6,13 +6,13 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 GoSQLX is a **production-ready**, **race-free**, high-performance SQL parsing SDK for Go that provides lexing, parsing, and AST generation with zero-copy optimizations. The library is designed for enterprise use with comprehensive object pooling for memory efficiency.
 
-**Requirements**: Go 1.25+ (upgraded from 1.23 to fix stdlib vulnerabilities; `mark3labs/mcp-go` requires 1.23)
+**Requirements**: Go 1.26+ (upgraded from 1.23 to fix stdlib vulnerabilities; `mark3labs/mcp-go` requires 1.23)
 
-**Production Status**: ✅ Validated for production deployment (v1.6.0+, current: v1.12.0)
+**Production Status**: ✅ Validated for production deployment (v1.6.0+, current: v1.14.0)
 - Thread-safe with zero race conditions (20,000+ concurrent operations tested)
 - 1.38M+ ops/sec sustained, 1.5M peak with memory-efficient object pooling
 - ~80-85% SQL-99 compliance (window functions, CTEs, set operations, MERGE, etc.)
-- Multi-dialect support: PostgreSQL, MySQL, SQL Server, Oracle, SQLite
+- Multi-dialect support: PostgreSQL, MySQL, MariaDB, SQL Server, Oracle, SQLite, Snowflake, ClickHouse (8 dialects)
 
 ## Architecture
 
@@ -26,7 +26,7 @@ GoSQLX is a **production-ready**, **race-free**, high-performance SQL parsing SD
 - **Errors** (`pkg/errors/`): Structured error handling with position tracking
 - **Metrics** (`pkg/metrics/`): Production performance monitoring
 - **Security** (`pkg/sql/security/`): SQL injection detection with severity classification
-- **Linter** (`pkg/linter/`): SQL linting engine with 10 built-in rules (L001-L010)
+- **Linter** (`pkg/linter/`): SQL linting engine with 30 built-in rules (L001-L030)
 - **LSP** (`pkg/lsp/`): Language Server Protocol for IDE integration
 - **GoSQLX** (`pkg/gosqlx/`): High-level simple API (recommended for most users)
 - **Compatibility** (`pkg/compatibility/`): API stability testing
@@ -48,16 +48,39 @@ The codebase uses extensive sync.Pool for all major data structures:
 
 ### Module Dependencies
 
-Clean hierarchy with minimal coupling:
+Clean hierarchy with minimal coupling (verified against production imports):
 ```
-models → (no deps)
-errors → models
-keywords → models
-tokenizer → models, keywords, metrics
-ast → token
-parser → tokenizer, ast, token, errors
-gosqlx → all (high-level wrapper)
+# Core parsing chain
+models     → (no deps)
+errors     → models
+metrics    → (no deps)
+keywords   → (no deps)
+token      → (no deps)
+tokenizer  → models, errors, metrics, keywords
+ast        → models, metrics
+parser     → models, errors, keywords, token, tokenizer, ast
+
+# Higher-level / product packages
+formatter  → models, sql/ast, sql/parser, sql/tokenizer
+transform  → formatter, sql/ast, sql/keywords, sql/parser, sql/tokenizer
+fingerprint→ formatter, sql/ast, sql/parser, sql/tokenizer
+security   → sql/ast            (scanner; tests also pull parser, tokenizer)
+linter     → sql/parser, sql/tokenizer
+           # rule sub-packages additionally import: linter, models, sql/ast
+lsp        → errors, models, gosqlx, sql/keywords, sql/parser, sql/tokenizer
+cbinding   → gosqlx, sql/ast    (requires CGO; excluded from task test:race)
+
+# High-level wrapper
+gosqlx     → all of the above (top-level convenience API)
 ```
+
+Notes:
+- `pkg/cbinding` requires `CGO_ENABLED=1`. The Taskfile splits this out: `task test:race`
+  runs everything except cbinding, and `task test:cbinding` runs cbinding with CGO on.
+  CI workflows must follow the same split or cbinding is silently skipped.
+- `keywords` has no intra-module deps — it's a pure keyword table.
+- `ast` depends on `models` (spans, locations) and `metrics` (pool instrumentation),
+  NOT on `token` in production code.
 
 ## Development Commands
 
@@ -229,7 +252,7 @@ Install with: `task hooks:install`
 - `docs/GETTING_STARTED.md` - Quick start guide
 - `docs/USAGE_GUIDE.md` - Comprehensive usage patterns
 - `docs/LSP_GUIDE.md` - LSP server and IDE integration
-- `docs/LINTING_RULES.md` - All 10 linting rules reference
+- `docs/LINTING_RULES.md` - All 30 linting rules reference
 - `docs/SQL_COMPATIBILITY.md` - SQL dialect compatibility matrix
 - `docs/ARCHITECTURE.md` - Detailed system design
 - `https://gosqlx.dev` - Official website with interactive playground

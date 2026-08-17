@@ -1,7 +1,7 @@
 # SQL Linting Rules Reference
 
-**Version**: v1.12.0
-**Last Updated**: 2026-03-13
+**Version**: v1.14.0
+**Last Updated**: 2026-03-20
 
 This document provides a complete reference for all GoSQLX SQL linting rules (L001-L010).
 
@@ -458,9 +458,9 @@ jobs:
 
 ## Related Documentation
 
-- [CLI Guide](CLI_GUIDE.md) - Complete CLI reference
-- [Configuration Guide](CONFIGURATION.md) - Configuration options
-- [API Reference](API_REFERENCE.md) - Full API documentation
+- [CLI Guide](/docs/cli-guide) - Complete CLI reference
+- [Configuration Guide](/docs/configuration) - Configuration options
+- [API Reference](/docs/api-reference) - Full API documentation
 
 ---
 

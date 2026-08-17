@@ -154,6 +154,18 @@ func FormatStatement(s ast.Statement, opts ast.FormatOptions) string {
 		return renderTruncate(v, opts)
 	case *ast.MergeStatement:
 		return renderMerge(v, opts)
+	case *ast.CreateSequenceStatement:
+		return renderCreateSequence(v, opts)
+	case *ast.AlterSequenceStatement:
+		return renderAlterSequence(v, opts)
+	case *ast.DropSequenceStatement:
+		return renderDropSequence(v, opts)
+	case *ast.ShowStatement:
+		return renderShow(v, opts)
+	case *ast.DescribeStatement:
+		return renderDescribe(v, opts)
+	case *ast.UnsupportedStatement:
+		return renderUnsupported(v, opts)
 	default:
 		// Fallback to SQL() for unrecognized statement types
 		return stmtSQL(s)
@@ -188,6 +200,12 @@ func renderSelect(s *ast.SelectStatement, opts ast.FormatOptions) string {
 	if s == nil {
 		return ""
 	}
+
+	// Dialect normalization: work on a shallow copy so the original AST is not mutated.
+	stmt := *s
+	s = &stmt
+	normalizeSelectForDialect(s, opts.Dialect)
+
 	f := newNodeFormatter(opts)
 	sb := f.sb
 
@@ -209,6 +227,22 @@ func renderSelect(s *ast.SelectStatement, opts ast.FormatOptions) string {
 		sb.WriteString(" ")
 	}
 
+	// Render TOP clause (SQL Server). Emitted between SELECT [DISTINCT] and columns.
+	if s.Top != nil {
+		sb.WriteString(f.kw("TOP"))
+		sb.WriteString(" ")
+		sb.WriteString(FormatExpression(s.Top.Count, opts))
+		if s.Top.IsPercent {
+			sb.WriteString(" ")
+			sb.WriteString(f.kw("PERCENT"))
+		}
+		if s.Top.WithTies {
+			sb.WriteString(" ")
+			sb.WriteString(f.kw("WITH TIES"))
+		}
+		sb.WriteString(" ")
+	}
+
 	sb.WriteString(exprListSQL(s.Columns))
 
 	if len(s.From) > 0 {
@@ -217,7 +251,7 @@ func renderSelect(s *ast.SelectStatement, opts ast.FormatOptions) string {
 		sb.WriteString(" ")
 		froms := make([]string, len(s.From))
 		for i := range s.From {
-			froms[i] = tableRefSQL(&s.From[i])
+			froms[i] = tableRefSQL(&s.From[i], f)
 		}
 		sb.WriteString(strings.Join(froms, ", "))
 	}
@@ -225,7 +259,12 @@ func renderSelect(s *ast.SelectStatement, opts ast.FormatOptions) string {
 	for _, j := range s.Joins {
 		j := j
 		sb.WriteString(f.clauseSep())
-		sb.WriteString(joinSQL(&j))
+		sb.WriteString(joinSQL(&j, f))
+	}
+
+	if s.Sample != nil {
+		sb.WriteString(f.clauseSep())
+		sb.WriteString(sampleSQL(s.Sample, f))
 	}
 
 	if s.Where != nil {
@@ -278,7 +317,7 @@ func renderSelect(s *ast.SelectStatement, opts ast.FormatOptions) string {
 	}
 
 	if s.Fetch != nil {
-		sb.WriteString(fetchSQL(s.Fetch))
+		sb.WriteString(fetchSQL(s.Fetch, f))
 	}
 
 	if s.For != nil {
@@ -290,6 +329,55 @@ func renderSelect(s *ast.SelectStatement, opts ast.FormatOptions) string {
 	}
 
 	return f.result()
+}
+
+// normalizeSelectForDialect converts generic LIMIT/OFFSET fields into
+// dialect-specific AST fields (TOP for SQL Server, FETCH for Oracle) on a
+// shallow copy of the statement. This keeps the rendering code simple —
+// each clause renderer only handles its own field.
+func normalizeSelectForDialect(s *ast.SelectStatement, dialect string) {
+	switch dialect {
+	case "sqlserver":
+		if s.Top == nil && s.Limit != nil {
+			if s.Offset != nil || len(s.OrderBy) > 0 {
+				// SQL Server 2012+ OFFSET/FETCH syntax (requires ORDER BY in practice,
+				// but we emit it faithfully and let the database validate).
+				fetchVal := int64(*s.Limit)
+				s.Fetch = &ast.FetchClause{
+					FetchValue: &fetchVal,
+					FetchType:  "NEXT",
+				}
+				offsetVal := int64(0)
+				if s.Offset != nil {
+					offsetVal = int64(*s.Offset)
+				}
+				s.Fetch.OffsetValue = &offsetVal
+				s.Limit = nil
+				s.Offset = nil
+			} else {
+				// Simple TOP N
+				s.Top = &ast.TopClause{
+					Count: &ast.LiteralValue{Value: *s.Limit, Type: "int"},
+				}
+				s.Limit = nil
+			}
+		}
+
+	case "oracle":
+		if s.Fetch == nil && s.Limit != nil {
+			fetchVal := int64(*s.Limit)
+			s.Fetch = &ast.FetchClause{
+				FetchValue: &fetchVal,
+				FetchType:  "FIRST",
+			}
+			if s.Offset != nil {
+				offsetVal := int64(*s.Offset)
+				s.Fetch.OffsetValue = &offsetVal
+				s.Offset = nil
+			}
+			s.Limit = nil
+		}
+	}
 }
 
 func renderInsert(i *ast.InsertStatement, opts ast.FormatOptions) string {
@@ -385,7 +473,7 @@ func renderUpdate(u *ast.UpdateStatement, opts ast.FormatOptions) string {
 		sb.WriteString(" ")
 		froms := make([]string, len(u.From))
 		for i := range u.From {
-			froms[i] = tableRefSQL(&u.From[i])
+			froms[i] = tableRefSQL(&u.From[i], f)
 		}
 		sb.WriteString(strings.Join(froms, ", "))
 	}
@@ -437,7 +525,7 @@ func renderDelete(d *ast.DeleteStatement, opts ast.FormatOptions) string {
 		sb.WriteString(" ")
 		usings := make([]string, len(d.Using))
 		for i := range d.Using {
-			usings[i] = tableRefSQL(&d.Using[i])
+			usings[i] = tableRefSQL(&d.Using[i], f)
 		}
 		sb.WriteString(strings.Join(usings, ", "))
 	}
@@ -868,7 +956,7 @@ func renderMerge(m *ast.MergeStatement, opts ast.FormatOptions) string {
 
 	sb.WriteString(f.kw("MERGE INTO"))
 	sb.WriteString(" ")
-	sb.WriteString(tableRefSQL(&m.TargetTable))
+	sb.WriteString(tableRefSQL(&m.TargetTable, f))
 	if m.TargetAlias != "" {
 		sb.WriteString(" ")
 		sb.WriteString(m.TargetAlias)
@@ -877,7 +965,7 @@ func renderMerge(m *ast.MergeStatement, opts ast.FormatOptions) string {
 	sb.WriteString(f.clauseSep())
 	sb.WriteString(f.kw("USING"))
 	sb.WriteString(" ")
-	sb.WriteString(tableRefSQL(&m.SourceTable))
+	sb.WriteString(tableRefSQL(&m.SourceTable, f))
 	if m.SourceAlias != "" {
 		sb.WriteString(" ")
 		sb.WriteString(m.SourceAlias)
@@ -1158,11 +1246,13 @@ func orderBySQL(orders []ast.OrderByExpression) string {
 	return strings.Join(parts, ", ")
 }
 
-// tableRefSQL renders a TableReference.
-func tableRefSQL(t *ast.TableReference) string {
+// tableRefSQL renders a TableReference. The formatter is threaded through
+// so PIVOT/UNPIVOT/FOR/IN/AS/LATERAL keywords honor the caller's case policy.
+func tableRefSQL(t *ast.TableReference, f *nodeFormatter) string {
 	var sb strings.Builder
 	if t.Lateral {
-		sb.WriteString("LATERAL ")
+		sb.WriteString(f.kw("LATERAL"))
+		sb.WriteString(" ")
 	}
 	if t.Subquery != nil {
 		sb.WriteString("(")
@@ -1171,21 +1261,86 @@ func tableRefSQL(t *ast.TableReference) string {
 	} else {
 		sb.WriteString(t.Name)
 	}
-	if t.Alias != "" {
+	if t.Pivot != nil {
 		sb.WriteString(" ")
+		sb.WriteString(f.kw("PIVOT"))
+		sb.WriteString(" (")
+		sb.WriteString(exprSQL(t.Pivot.AggregateFunction))
+		sb.WriteString(" ")
+		sb.WriteString(f.kw("FOR"))
+		sb.WriteString(" ")
+		sb.WriteString(t.Pivot.PivotColumn)
+		sb.WriteString(" ")
+		sb.WriteString(f.kw("IN"))
+		sb.WriteString(" (")
+		sb.WriteString(strings.Join(t.Pivot.InValues, ", "))
+		sb.WriteString("))")
+	}
+	if t.Unpivot != nil {
+		sb.WriteString(" ")
+		sb.WriteString(f.kw("UNPIVOT"))
+		sb.WriteString(" (")
+		sb.WriteString(t.Unpivot.ValueColumn)
+		sb.WriteString(" ")
+		sb.WriteString(f.kw("FOR"))
+		sb.WriteString(" ")
+		sb.WriteString(t.Unpivot.NameColumn)
+		sb.WriteString(" ")
+		sb.WriteString(f.kw("IN"))
+		sb.WriteString(" (")
+		sb.WriteString(strings.Join(t.Unpivot.InColumns, ", "))
+		sb.WriteString("))")
+	}
+	if t.Alias != "" {
+		// PIVOT/UNPIVOT aliases conventionally use AS to avoid ambiguity
+		// with the closing paren of the clause.
+		if t.Pivot != nil || t.Unpivot != nil {
+			sb.WriteString(" ")
+			sb.WriteString(f.kw("AS"))
+			sb.WriteString(" ")
+		} else {
+			sb.WriteString(" ")
+		}
 		sb.WriteString(t.Alias)
 	}
 	return sb.String()
 }
 
-// joinSQL renders a JOIN clause.
-func joinSQL(j *ast.JoinClause) string {
+// sampleSQL renders a ClickHouse SAMPLE clause.
+func sampleSQL(s *ast.SampleClause, f *nodeFormatter) string {
 	var sb strings.Builder
-	sb.WriteString(j.Type)
-	sb.WriteString(" JOIN ")
-	sb.WriteString(tableRefSQL(&j.Right))
+	sb.WriteString(f.kw("SAMPLE"))
+	sb.WriteString(" ")
+	sb.WriteString(s.Value)
+	if s.Denominator != "" {
+		sb.WriteString("/")
+		sb.WriteString(s.Denominator)
+	}
+	if s.Offset != "" {
+		sb.WriteString(" ")
+		sb.WriteString(f.kw("OFFSET"))
+		sb.WriteString(" ")
+		sb.WriteString(s.Offset)
+		if s.OffsetDenominator != "" {
+			sb.WriteString("/")
+			sb.WriteString(s.OffsetDenominator)
+		}
+	}
+	return sb.String()
+}
+
+// joinSQL renders a JOIN clause.
+func joinSQL(j *ast.JoinClause, f *nodeFormatter) string {
+	var sb strings.Builder
+	sb.WriteString(f.kw(j.Type))
+	sb.WriteString(" ")
+	sb.WriteString(f.kw("JOIN"))
+	sb.WriteString(" ")
+	sb.WriteString(tableRefSQL(&j.Right, f))
 	if j.Condition != nil {
-		sb.WriteString(" ON ")
+		sb.WriteString(" ")
+		sb.WriteString(f.kw("ON"))
+		sb.WriteString(" ")
 		sb.WriteString(exprSQL(j.Condition))
 	}
 	return sb.String()
@@ -1217,24 +1372,32 @@ func windowFrameSQL(f *ast.WindowFrame) string {
 	return fmt.Sprintf("%s %s", f.Type, f.Start.Type)
 }
 
-// fetchSQL renders a FETCH clause.
-func fetchSQL(f *ast.FetchClause) string {
+// fetchSQL renders a FETCH clause, respecting keyword casing from the nodeFormatter.
+func fetchSQL(fc *ast.FetchClause, f *nodeFormatter) string {
 	var sb strings.Builder
-	if f.OffsetValue != nil {
-		fmt.Fprintf(&sb, " OFFSET %d ROWS", *f.OffsetValue)
+	if fc.OffsetValue != nil {
+		fmt.Fprintf(&sb, " %s %d %s", f.kw("OFFSET"), *fc.OffsetValue, f.kw("ROWS"))
 	}
-	fmt.Fprintf(&sb, " FETCH %s", f.FetchType)
-	if f.FetchValue != nil {
-		fmt.Fprintf(&sb, " %d", *f.FetchValue)
+	fetchType := fc.FetchType
+	if fetchType == "" {
+		fetchType = "FIRST"
 	}
-	if f.IsPercent {
-		sb.WriteString(" PERCENT")
+	fmt.Fprintf(&sb, " %s %s", f.kw("FETCH"), f.kw(fetchType))
+	if fc.FetchValue != nil {
+		fmt.Fprintf(&sb, " %d", *fc.FetchValue)
 	}
-	sb.WriteString(" ROWS")
-	if f.WithTies {
-		sb.WriteString(" WITH TIES")
+	if fc.IsPercent {
+		sb.WriteString(" ")
+		sb.WriteString(f.kw("PERCENT"))
+	}
+	sb.WriteString(" ")
+	sb.WriteString(f.kw("ROWS"))
+	if fc.WithTies {
+		sb.WriteString(" ")
+		sb.WriteString(f.kw("WITH TIES"))
 	} else {
-		sb.WriteString(" ONLY")
+		sb.WriteString(" ")
+		sb.WriteString(f.kw("ONLY"))
 	}
 	return sb.String()
 }

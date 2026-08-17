@@ -1,6 +1,6 @@
 'use client';
 import React, { useState, useEffect, useCallback, useRef, Suspense } from "react";
-import { motion } from "framer-motion";
+import { motion } from 'motion/react';
 import { useWasm } from "./WasmLoader";
 import SqlEditor from "./SqlEditor";
 import AstTab from "./AstTab";
@@ -22,9 +22,12 @@ const DIALECTS = [
   { value: "generic", label: "Generic" },
   { value: "postgresql", label: "PostgreSQL" },
   { value: "mysql", label: "MySQL" },
+  { value: "mariadb", label: "MariaDB" },
   { value: "sqlite", label: "SQLite" },
   { value: "sqlserver", label: "SQL Server" },
   { value: "oracle", label: "Oracle" },
+  { value: "snowflake", label: "Snowflake" },
+  { value: "clickhouse", label: "ClickHouse" },
 ];
 
 type TabId = "ast" | "format" | "lint" | "analyze";
@@ -108,6 +111,15 @@ export default function Playground() {
     []
   );
 
+  const [copied, setCopied] = useState(false);
+
+  const handleCopy = useCallback(() => {
+    navigator.clipboard.writeText('go get github.com/ajitpratap0/GoSQLX').then(() => {
+      setCopied(true);
+      setTimeout(() => setCopied(false), 2000);
+    });
+  }, []);
+
   if (loading) {
     return (
       <div className="flex flex-col h-full bg-[#09090b]" aria-busy="true" aria-label="Loading SQL parser">
@@ -123,7 +135,7 @@ export default function Playground() {
         {/* Skeleton panels */}
         <div className="flex flex-col lg:flex-row flex-1 min-h-0">
           {/* Left: editor skeleton */}
-          <div className="w-full lg:w-1/2 border-r border-slate-800 flex flex-col min-h-0 p-4 gap-3">
+          <div className="w-full lg:w-1/2 border-r border-slate-800 flex flex-col min-h-[240px] lg:min-h-0 p-4 gap-3">
             <div className="animate-pulse bg-zinc-800 rounded h-3 w-3/4" />
             <div className="animate-pulse bg-zinc-800 rounded h-3 w-full" />
             <div className="animate-pulse bg-zinc-800 rounded h-3 w-5/6" />
@@ -189,16 +201,20 @@ export default function Playground() {
     );
   }
 
+  const hasResults = results.ast !== null;
+
   return (
     <div className="flex flex-col h-full bg-[#09090b]">
       {/* Top toolbar */}
-      <div className="flex items-center justify-between px-4 py-2 border-b border-slate-800 bg-slate-900/50">
+      <div className="flex items-center justify-between px-4 py-2 border-b border-slate-800 bg-slate-900/50 min-h-[44px]">
         <div className="flex items-center gap-3">
-          <h1 className="text-sm font-semibold text-slate-200">SQL Playground</h1>
-          <div className="h-4 w-px bg-slate-700" />
-          <label className="flex items-center gap-2 text-sm text-slate-400">
+          <h1 className="sr-only">SQL Playground</h1>
+          <span className="hidden sm:block text-sm font-semibold text-slate-200" aria-hidden="true">SQL Playground</span>
+          <div className="hidden sm:block h-4 w-px bg-slate-700" />
+          <label htmlFor="dialect-select" className="flex items-center gap-2 text-sm text-slate-400">
             Dialect:
             <select
+              id="dialect-select"
               value={dialect}
               onChange={(e) => setDialect(e.target.value)}
               className="bg-slate-800 text-slate-200 text-sm rounded px-2 py-1 border border-slate-700 focus:outline-none focus:border-blue-500 appearance-none cursor-pointer"
@@ -213,14 +229,14 @@ export default function Playground() {
         </div>
         <div className="flex items-center gap-1.5">
           <span className="w-2 h-2 rounded-full bg-green-500" aria-hidden="true" />
-          <span className="text-xs text-slate-400">WASM Ready</span>
+          <span className="text-xs text-slate-400">Parser ready</span>
         </div>
       </div>
 
       {/* Main content: split panels */}
       <div className="flex flex-col lg:flex-row flex-1 min-h-0">
         {/* Left panel - SQL Editor */}
-        <div className="w-full lg:w-1/2 border-r border-slate-800 flex flex-col min-h-0">
+        <div className="w-full lg:w-1/2 border-r border-slate-800 flex flex-col min-h-[240px] lg:min-h-0">
           <div className="px-4 py-2 border-b border-slate-800 bg-slate-900/30">
             <span className="text-xs text-slate-400 uppercase tracking-wider font-medium">Input</span>
           </div>
@@ -235,7 +251,7 @@ export default function Playground() {
         </div>
 
         {/* Right panel - Tabs + Content */}
-        <div className="w-full lg:w-1/2 flex flex-col min-h-0">
+        <div className="w-full lg:w-1/2 flex flex-col min-h-[240px] lg:min-h-0">
           {/* Tab bar with animated underline */}
           <div className="flex border-b border-slate-800 bg-slate-900/30" role="tablist" aria-label="Output format">
             {TABS.map((tab) => (
@@ -264,7 +280,7 @@ export default function Playground() {
           </div>
 
           {/* Tab content */}
-          <div className="flex-1 overflow-auto min-h-0" role="tabpanel" id={`tabpanel-${activeTab}`} aria-labelledby={`tab-${activeTab}`}>
+          <div className="flex-1 overflow-auto min-h-0" role="tabpanel" id={`tabpanel-${activeTab}`} aria-labelledby={`tab-${activeTab}`} aria-live="polite">
             {activeTab === "ast" && <AstTab data={results.ast} />}
             {activeTab === "format" && <FormatTab data={results.format} />}
             {activeTab === "lint" && <LintTab data={results.lint} />}
@@ -276,6 +292,32 @@ export default function Playground() {
           </div>
         </div>
       </div>
+      {/* Post-use CTA — appears after first successful parse */}
+      {hasResults && (
+        <div className="flex items-center justify-between gap-4 px-4 py-2.5 border-t border-slate-800 bg-slate-900/50">
+          <span className="text-xs text-slate-400 hidden sm:block">Ready to use this in your project?</span>
+          <div className="flex items-center gap-2 flex-1 sm:flex-none">
+            <code className="text-xs font-mono text-emerald-400 bg-slate-800 px-2.5 py-1 rounded">
+              go get github.com/ajitpratap0/GoSQLX
+            </code>
+            <button
+              onClick={handleCopy}
+              className="text-xs text-slate-400 hover:text-white border border-slate-700 hover:border-slate-500 rounded px-3 py-2 transition-colors flex-shrink-0 min-h-[36px]"
+              aria-label="Copy install command"
+            >
+              {copied ? '✓ Copied' : 'Copy'}
+            </button>
+          </div>
+          <a
+            href="https://github.com/ajitpratap0/GoSQLX"
+            target="_blank"
+            rel="noopener noreferrer"
+            className="text-xs text-slate-400 hover:text-white transition-colors flex-shrink-0"
+          >
+            GitHub →
+          </a>
+        </div>
+      )}
     </div>
   );
 }

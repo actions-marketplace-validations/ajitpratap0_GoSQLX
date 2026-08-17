@@ -61,7 +61,8 @@ func (p *Parser) parseFromClause() (tableName string, tables []ast.TableReferenc
 		if !p.isType(models.TokenTypeEOF) &&
 			!p.isType(models.TokenTypeSemicolon) &&
 			!p.isType(models.TokenTypeRParen) &&
-			!p.isAnyType(models.TokenTypeUnion, models.TokenTypeExcept, models.TokenTypeIntersect) {
+			!p.isAnyType(models.TokenTypeUnion, models.TokenTypeExcept, models.TokenTypeIntersect) &&
+			!p.isMinusSetOp() {
 			return "", nil, nil, p.expectedError("FROM, semicolon, or end of statement")
 		}
 		return "", nil, nil, nil
@@ -84,6 +85,16 @@ func (p *Parser) parseFromClause() (tableName string, tables []ast.TableReferenc
 		return "", nil, nil, e
 	}
 	tableName = firstRef.Name
+
+	// ClickHouse FINAL modifier — consumed after table reference, before JOINs.
+	// NOTE: FINAL only applies to the first (primary) table reference. In ClickHouse,
+	// FINAL is a per-table modifier; multi-table FROM with FINAL on a non-first
+	// table (e.g. "FROM t1, t2 FINAL") is not supported by this parser.
+	if p.dialect == string(keywords.DialectClickHouse) && p.isTokenMatch("FINAL") {
+		firstRef.Final = true
+		p.advance() // consume FINAL
+	}
+
 	tables = []ast.TableReference{firstRef}
 
 	// Additional comma-separated table references (implicit cross joins)
@@ -165,6 +176,19 @@ func (p *Parser) parseJoinType() (string, bool, error) {
 	joinType := "INNER"
 	isNatural := false
 	explicitType := false // tracks whether a join-type keyword was explicitly given
+
+	// ClickHouse GLOBAL JOIN — consume the GLOBAL modifier before the join type.
+	// GLOBAL semantics (distributed join) are not preserved in the AST.
+	if p.dialect == string(keywords.DialectClickHouse) && p.isTokenMatch("GLOBAL") {
+		p.advance() // consume GLOBAL; fall through to standard join parsing
+	}
+
+	// ClickHouse ANY/ALL join strictness prefix — e.g. ANY LEFT JOIN, ALL INNER JOIN.
+	// The strictness modifier is consumed but not modeled on the AST.
+	if p.dialect == string(keywords.DialectClickHouse) &&
+		(p.isType(models.TokenTypeAny) || p.isType(models.TokenTypeAll)) {
+		p.advance()
+	}
 
 	if p.isType(models.TokenTypeNatural) {
 		isNatural = true
@@ -285,6 +309,116 @@ func (p *Parser) parseJoinCondition(joinType string, isNatural, isApply bool) (a
 	return nil, p.expectedError("ON or USING")
 }
 
+// parseSampleClause parses the ClickHouse SAMPLE clause that specifies data sampling.
+// It is called when the current token is SAMPLE (already verified by caller).
+//
+// Supported forms:
+//
+//	SAMPLE 0.1              — ratio (floating-point fraction, e.g., 10%)
+//	SAMPLE 1000             — approximate row count (integer)
+//	SAMPLE 1/10             — fractional form (numerator/denominator)
+//	SAMPLE 1/10 OFFSET 2/10 — fractional with an offset fraction
+func (p *Parser) parseSampleClause() (*ast.SampleClause, error) {
+	samplePos := p.currentLocation()
+	p.advance() // Consume SAMPLE
+
+	if p.isType(models.TokenTypeEOF) || p.isType(models.TokenTypeSemicolon) {
+		return nil, goerrors.ExpectedTokenError(
+			"sampling size after SAMPLE",
+			p.currentToken.Token.Type.String(),
+			p.currentLocation(),
+			"SAMPLE clause requires a numeric argument",
+		)
+	}
+
+	clause := &ast.SampleClause{Pos: samplePos}
+
+	// Read the primary sampling value (numerator / whole number / float)
+	if !p.isNumericLiteral() {
+		return nil, goerrors.ExpectedTokenError(
+			"numeric literal after SAMPLE",
+			p.currentToken.Token.Type.String(),
+			p.currentLocation(),
+			"SAMPLE clause requires a numeric argument (ratio, row count, or N/D fraction)",
+		)
+	}
+	clause.Value = p.currentToken.Token.Value
+	p.advance()
+
+	// Check for fractional form: SAMPLE N / D
+	if p.isType(models.TokenTypeDiv) {
+		p.advance() // consume /
+		if !p.isNumericLiteral() {
+			return nil, goerrors.ExpectedTokenError(
+				"denominator after /",
+				p.currentToken.Token.Type.String(),
+				p.currentLocation(),
+				"SAMPLE N/D fraction requires an integer denominator",
+			)
+		}
+		clause.Denominator = p.currentToken.Token.Value
+		p.advance()
+	}
+
+	// Optional OFFSET N/D
+	if p.isTokenMatch("OFFSET") {
+		p.advance() // Consume OFFSET
+		if !p.isNumericLiteral() {
+			return nil, goerrors.ExpectedTokenError(
+				"numeric literal after SAMPLE ... OFFSET",
+				p.currentToken.Token.Type.String(),
+				p.currentLocation(),
+				"SAMPLE OFFSET requires a numeric argument",
+			)
+		}
+		clause.Offset = p.currentToken.Token.Value
+		p.advance()
+		if p.isType(models.TokenTypeDiv) {
+			p.advance() // consume /
+			if !p.isNumericLiteral() {
+				return nil, goerrors.ExpectedTokenError(
+					"denominator after OFFSET /",
+					p.currentToken.Token.Type.String(),
+					p.currentLocation(),
+					"SAMPLE OFFSET N/D fraction requires an integer denominator",
+				)
+			}
+			clause.OffsetDenominator = p.currentToken.Token.Value
+			p.advance()
+		}
+	}
+
+	return clause, nil
+}
+
+// parsePrewhereClause parses "PREWHERE <expr>" if present (ClickHouse-specific).
+// PREWHERE is a ClickHouse optimisation that filters data blocks before reading
+// all columns. It is semantically similar to WHERE but executed earlier in the
+// query pipeline. Returns nil (no error) when PREWHERE is absent.
+func (p *Parser) parsePrewhereClause() (ast.Expression, error) {
+	if !p.isTokenMatch("PREWHERE") {
+		return nil, nil
+	}
+	p.advance() // Consume PREWHERE
+
+	// Guard against a PREWHERE keyword with no following expression.
+	if p.isType(models.TokenTypeEOF) || p.isType(models.TokenTypeSemicolon) ||
+		p.isType(models.TokenTypeWhere) || p.isType(models.TokenTypeGroup) ||
+		p.isType(models.TokenTypeOrder) || p.isType(models.TokenTypeLimit) ||
+		p.isType(models.TokenTypeHaving) || p.isType(models.TokenTypeUnion) ||
+		p.isType(models.TokenTypeExcept) || p.isType(models.TokenTypeIntersect) ||
+		p.isType(models.TokenTypeRParen) {
+		return nil, goerrors.ExpectedTokenError(
+			"expression after PREWHERE",
+			p.currentToken.Token.Type.String(),
+			p.currentLocation(),
+			"PREWHERE clause requires a boolean expression",
+		)
+	}
+
+	return p.parseExpression()
+}
+
 // parseWhereClause parses "WHERE <expr>" if present.
 // Returns nil (no error) when WHERE is absent.
 func (p *Parser) parseWhereClause() (ast.Expression, error) {
@@ -355,7 +489,7 @@ func (p *Parser) parseGroupByClause() ([]ast.Expression, error) {
 		p.advance()
 	}
 
-	// MySQL: GROUP BY col1 WITH ROLLUP / WITH CUBE
+	// MySQL / ClickHouse: GROUP BY col1 WITH ROLLUP / WITH CUBE / WITH TOTALS
 	if p.isType(models.TokenTypeWith) {
 		switch strings.ToUpper(p.peekToken().Token.Value) {
 		case "ROLLUP":
@@ -366,6 +500,11 @@ func (p *Parser) parseGroupByClause() ([]ast.Expression, error) {
 			p.advance() // Consume WITH
 			p.advance() // Consume CUBE
 			groupByExprs = []ast.Expression{&ast.CubeExpression{Expressions: groupByExprs}}
+		case "TOTALS":
+			// ClickHouse WITH TOTALS: adds a summary row with aggregate totals.
+			// Consumed but not modeled on the AST (follow-up).
+			p.advance() // Consume WITH
+			p.advance() // Consume TOTALS
 		}
 	}
 
@@ -422,6 +561,17 @@ func (p *Parser) parseOrderByClause() ([]ast.OrderByExpression, error) {
 		}
 		entry.NullsFirst = nullsFirst
 
+		// ClickHouse WITH FILL per-entry tail:
+		//   ORDER BY expr [ASC|DESC] WITH FILL [FROM x] [TO y] [STEP z]
+		// Consume permissively; the clause is not modeled on the AST yet.
+		if p.dialect == string(keywords.DialectClickHouse) &&
+			p.isType(models.TokenTypeWith) &&
+			strings.EqualFold(p.peekToken().Token.Value, "FILL") {
+			p.advance() // WITH
+			p.advance() // FILL
+			p.skipClickHouseWithFillTail()
+		}
+
 		orderByExprs = append(orderByExprs, entry)
 
 		if !p.isType(models.TokenTypeComma) {
@@ -430,6 +580,26 @@ func (p *Parser) parseOrderByClause() ([]ast.OrderByExpression, error) {
 		p.advance()
 	}
 	return orderByExprs, nil
+}
+
+// skipClickHouseWithFillTail consumes the optional FROM / TO / STEP arguments
+// of a ClickHouse "ORDER BY expr WITH FILL" modifier. Each argument is a
+// single expression (possibly an INTERVAL). The tail ends at the next comma
+// (more ORDER BY items), next clause keyword, ';', or EOF.
+func (p *Parser) skipClickHouseWithFillTail() {
+	for {
+		val := strings.ToUpper(p.currentToken.Token.Value)
+		if val != "FROM" && val != "TO" && val != "STEP" {
+			return
+		}
+		p.advance() // FROM / TO / STEP
+		// Consume one expression; ignore parse errors so unusual forms
+		// (INTERVAL '1 day', expressions with function calls, etc.) don't
+		// surface as parser errors for this permissive skip.
+		if _, err := p.parseExpression(); err != nil {
+			return
+		}
+	}
 }
 
 // parseLimitOffsetClause parses optional LIMIT and/or OFFSET clauses.
@@ -445,7 +615,7 @@ func (p *Parser) parseLimitOffsetClause() (limit *int, offset *int, err error) {
 			if p.dialect == string(keywords.DialectOracle) {
 				msg = "LIMIT clause is not supported in Oracle; use ROWNUM or FETCH FIRST … ROWS ONLY instead"
 			}
-			return nil, nil, fmt.Errorf("%s", msg)
+			return nil, nil, goerrors.UnsupportedFeatureError(msg, p.currentLocation(), "")
 		}
 		p.advance() // Consume LIMIT
 
@@ -456,8 +626,8 @@ func (p *Parser) parseLimitOffsetClause() (limit *int, offset *int, err error) {
 		_, _ = fmt.Sscanf(p.currentToken.Token.Value, "%d", &firstVal)
 		p.advance()
 
-		// MySQL: LIMIT offset, count
-		if p.dialect == "mysql" && p.isType(models.TokenTypeComma) {
+		// MySQL / ClickHouse: LIMIT offset, count
+		if (p.dialect == "mysql" || p.dialect == string(keywords.DialectMariaDB) || p.dialect == string(keywords.DialectClickHouse)) && p.isType(models.TokenTypeComma) {
 			p.advance()
 			if !p.isNumericLiteral() {
 				return nil, nil, p.expectedError("integer for LIMIT count")
@@ -644,4 +814,63 @@ func (p *Parser) parseForClause() (*ast.ForClause, error) {
 	}
 
 	return forClause, nil
+}
+
+// parseArrayJoinClause parses ClickHouse [LEFT] ARRAY JOIN expr [AS alias], ...
+// Returns nil if the current token is not ARRAY (or LEFT ARRAY).
+func (p *Parser) parseArrayJoinClause() (*ast.ArrayJoinClause, error) {
+	isLeft := false
+
+	// Detect LEFT ARRAY JOIN
+	if p.isType(models.TokenTypeLeft) && p.peekToken().Token.Type == models.TokenTypeArray {
+		isLeft = true
+	}
+
+	if !p.isType(models.TokenTypeArray) && !isLeft {
+		return nil, nil
+	}
+
+	pos := p.currentLocation()
+	if isLeft {
+		p.advance() // Consume LEFT
+	}
+
+	// Must be ARRAY
+	if !p.isType(models.TokenTypeArray) {
+		return nil, nil
+	}
+	p.advance() // Consume ARRAY
+
+	// Must be JOIN
+	if !p.isType(models.TokenTypeJoin) {
+		return nil, p.expectedError("JOIN after ARRAY")
+	}
+	p.advance() // Consume JOIN
+
+	clause := &ast.ArrayJoinClause{Left: isLeft, Pos: pos}
+	for {
+		expr, err := p.parseExpression()
+		if err != nil {
+			return nil, err
+		}
+		elem := ast.ArrayJoinElement{Expr: expr}
+		// Optional alias: AS name or bare name
+		if p.isType(models.TokenTypeAs) {
+			p.advance() // Consume AS
+			if !p.isIdentifier() {
+				return nil, p.expectedError("alias after AS in ARRAY JOIN")
+			}
+			elem.Alias = p.currentToken.Token.Value
+			p.advance()
+		} else if p.canBeAlias() {
+			elem.Alias = p.currentToken.Token.Value
+			p.advance()
+		}
+		clause.Elements = append(clause.Elements, elem)
+		if !p.isType(models.TokenTypeComma) {
+			break
+		}
+		p.advance() // Consume comma
+	}
+	return clause, nil
 }

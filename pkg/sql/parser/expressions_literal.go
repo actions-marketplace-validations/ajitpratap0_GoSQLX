@@ -61,6 +61,15 @@ func (p *Parser) parsePrimaryExpression() (ast.Expression, error) {
 		return p.parseCastExpression()
 	}
 
+	// TRY_CAST(expr AS type) — Snowflake, SQL Server, BigQuery. Tokenized as
+	// an identifier (the snowflake keyword table is not wired into the
+	// tokenizer); detect by name when followed by '('.
+	if (p.isType(models.TokenTypeIdentifier) || p.isType(models.TokenTypeKeyword)) &&
+		strings.EqualFold(p.currentToken.Token.Value, "TRY_CAST") &&
+		p.peekToken().Token.Type == models.TokenTypeLParen {
+		return p.parseTryCastExpression()
+	}
+
 	if p.isType(models.TokenTypeInterval) {
 		// Handle INTERVAL 'value' expressions
 		return p.parseIntervalExpression()
@@ -69,6 +78,13 @@ func (p *Parser) parsePrimaryExpression() (ast.Expression, error) {
 	if p.isType(models.TokenTypeArray) {
 		// Handle ARRAY[...] or ARRAY(SELECT ...) constructor
 		return p.parseArrayConstructor()
+	}
+
+	// ClickHouse array literal: [expr, expr, ...] without the ARRAY keyword.
+	// Gated to ClickHouse to avoid colliding with subscript-style usage in other
+	// dialects.
+	if p.isType(models.TokenTypeLBracket) && p.dialect == string(keywords.DialectClickHouse) {
+		return p.parseBracketArrayLiteral()
 	}
 
 	// Handle MySQL VALUES(column) helper in ON DUPLICATE KEY UPDATE.
@@ -88,8 +104,9 @@ func (p *Parser) parsePrimaryExpression() (ast.Expression, error) {
 		return funcCall, nil
 	}
 
-	// Handle keywords that can be used as function names in MySQL (IF, REPLACE, etc.)
-	if (p.isType(models.TokenTypeIf) || p.isType(models.TokenTypeReplace)) && p.peekToken().Token.Type == models.TokenTypeLParen {
+	// Handle keywords that can be used as function names (IF, REPLACE, FIRST, LAST, etc.)
+	if (p.isType(models.TokenTypeIf) || p.isType(models.TokenTypeReplace) ||
+		p.isType(models.TokenTypeFirst) || p.isType(models.TokenTypeLast)) && p.peekToken().Token.Type == models.TokenTypeLParen {
 		kwPos := p.currentLocation()
 		identName := p.currentToken.Token.Value
 		p.advance()
@@ -103,7 +120,38 @@ func (p *Parser) parsePrimaryExpression() (ast.Expression, error) {
 		return funcCall, nil
 	}
 
-	if p.isType(models.TokenTypeIdentifier) || p.isType(models.TokenTypeDoubleQuotedString) || (p.dialect == string(keywords.DialectSQLServer) && p.isNonReservedKeyword()) {
+	// EXTRACT(field FROM source) — SQL standard date/time extraction.
+	// Tokenized as an identifier; detect by name when followed by '('.
+	if (p.isType(models.TokenTypeIdentifier) || p.isType(models.TokenTypeKeyword)) &&
+		strings.EqualFold(p.currentToken.Token.Value, "EXTRACT") &&
+		p.peekToken().Token.Type == models.TokenTypeLParen {
+		return p.parseExtractExpression()
+	}
+
+	// Oracle/MariaDB pseudo-columns: ROWNUM, ROWID, LEVEL, SYSDATE, SYSTIMESTAMP.
+	// These are tokenized as keywords but act as column-like expressions.
+	// We return them as zero-argument FunctionCall nodes so that implicit
+	// aliasing works naturally (SELECT ROWNUM rn → AliasedExpression) and
+	// they don't collide with the bare-Identifier alias guard.
+	if p.isType(models.TokenTypeKeyword) && p.isOraclePseudoColumn() {
+		identPos := p.currentLocation()
+		identName := p.currentToken.Token.Value
+		p.advance()
+		// SYSDATE() / SYSTIMESTAMP() — some drivers allow parens
+		if p.isType(models.TokenTypeLParen) {
+			funcCall, err := p.parseFunctionCall(identName)
+			if err != nil {
+				return nil, err
+			}
+			if funcCall.Pos.IsZero() {
+				funcCall.Pos = identPos
+			}
+			return funcCall, nil
+		}
+		return &ast.FunctionCall{Name: identName, Pos: identPos}, nil
+	}
+
+	if p.isType(models.TokenTypeIdentifier) || p.isType(models.TokenTypeDoubleQuotedString) || ((p.dialect == string(keywords.DialectSQLServer) || p.dialect == string(keywords.DialectClickHouse)) && p.isNonReservedKeyword()) {
 		// Handle identifiers and function calls
 		// Double-quoted strings are treated as identifiers in SQL (e.g., "column_name")
 		// Non-reserved keywords (TARGET, SOURCE, etc.) can also be used as identifiers
