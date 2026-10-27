@@ -1,9 +1,9 @@
 'use client';
-import { useRef, useEffect } from "react";
+import { useRef, useEffect, useState, type MouseEvent as ReactMouseEvent } from "react";
 import { EditorView, placeholder as cmPlaceholder, keymap } from "@codemirror/view";
-import { EditorState } from "@codemirror/state";
+import { EditorState, Compartment, Prec } from "@codemirror/state";
 import { sql } from "@codemirror/lang-sql";
-import { oneDark } from "@codemirror/theme-one-dark";
+import { oneDarkHighlightStyle, oneDarkTheme } from "@codemirror/theme-one-dark";
 import { defaultKeymap, history, historyKeymap } from "@codemirror/commands";
 import {
   syntaxHighlighting,
@@ -12,6 +12,14 @@ import {
   HighlightStyle,
 } from "@codemirror/language";
 import { tags } from "@lezer/highlight";
+import { errorMarkerTransaction, parseErrorMarker, type EditorErrorMarker } from "./editorDiagnostics";
+import {
+  gosqlxHighlighting,
+  gosqlxHighlightSource,
+  highlightActivation,
+  isGosqlxHighlightActive,
+  type HighlightSource,
+} from "./editorHighlight";
 
 // Override oneDark's coral (#e06c75) which fails WCAG AA (4.38:1 on #282c34).
 // #e87980 achieves ~5.07:1 contrast against #282c34.
@@ -26,6 +34,14 @@ interface SqlEditorProps {
   readOnly?: boolean;
   minHeight?: string;
   ariaLabel?: string;
+  /** Parse error to mark in the editor; cleared on the next edit. */
+  errorMarker?: EditorErrorMarker | null;
+  /**
+   * GoSQLX span source (the WASM parser). While it yields spans they colour
+   * the text; until then, or when it fails, the generic Lezer SQL
+   * highlighting is used.
+   */
+  highlighter?: HighlightSource | null;
 }
 
 const baseTheme = EditorView.theme({
@@ -33,15 +49,20 @@ const baseTheme = EditorView.theme({
     height: "100%",
     borderRadius: "0.5rem",
     overflow: "hidden",
+    border: "1px solid var(--pane-border)",
   },
   "&.cm-focused": {
-    outline: "2px solid #3b82f6",
+    outline: "2px solid var(--accent)",
+    outlineOffset: "-2px",
   },
   ".cm-scroller": {
     overflow: "auto",
     fontFamily: "'JetBrains Mono', 'Fira Code', 'Cascadia Code', monospace",
     fontSize: "14px",
     lineHeight: "1.6",
+    // Stretch .cm-content to the full pane so a click below the last line
+    // lands in the editable area and focuses the editor.
+    alignItems: "stretch",
   },
   ".cm-gutters": {
     borderRight: "none",
@@ -51,6 +72,36 @@ const baseTheme = EditorView.theme({
   },
 });
 
+// Pane surface token (--pane-bg): raised white field in light, inset page colour in dark.
+// In light mode no base theme is applied, so the editor falls back to
+// CodeMirror's light defaults plus these token colours.
+const tokenTheme = (dark: boolean) =>
+  Prec.highest(EditorView.theme(
+    {
+      "&": { backgroundColor: "var(--pane-bg)", color: "var(--fg)" },
+      ".cm-gutters": { backgroundColor: "var(--pane-bg)", color: "var(--fg-subtle)", border: "none" },
+      ".cm-activeLine, .cm-activeLineGutter": { backgroundColor: "var(--bg-overlay)" },
+      ".cm-cursor": { borderLeftColor: "var(--fg)" },
+    },
+    { dark },
+  ));
+
+const isLightMode = () =>
+  typeof document !== "undefined" && document.documentElement.classList.contains("light");
+
+// Generic Lezer token colours, used until GoSQLX highlighting is active.
+const lezerHighlighting = (light: boolean) =>
+  light
+    ? [syntaxHighlighting(defaultHighlightStyle)]
+    : [syntaxHighlighting(accessibleHighlight), syntaxHighlighting(oneDarkHighlightStyle)];
+
+// The Lezer colours are left out while GoSQLX marks are shown, so a token is
+// never coloured by both.
+const themeExtensions = (light: boolean, gosqlx: boolean) => [
+  gosqlx ? [] : lezerHighlighting(light),
+  light ? [tokenTheme(false)] : [oneDarkTheme, tokenTheme(true)],
+];
+
 export default function SqlEditor({
   value,
   onChange,
@@ -58,11 +109,18 @@ export default function SqlEditor({
   readOnly = false,
   minHeight = "200px",
   ariaLabel = "SQL editor",
+  errorMarker = null,
+  highlighter = null,
 }: SqlEditorProps) {
   const containerRef = useRef<HTMLDivElement>(null);
   const viewRef = useRef<EditorView | null>(null);
   const onChangeRef = useRef(onChange);
   const debounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  // The latest marker, applied again when the editor is rebuilt.
+  const errorMarkerRef = useRef(errorMarker);
+  // The latest highlighter, used when the editor is rebuilt.
+  const highlighterRef = useRef(highlighter);
+  const [sourceCompartment] = useState(() => new Compartment());
 
   // Keep onChange ref current without recreating the editor
   useEffect(() => {
@@ -73,9 +131,6 @@ export default function SqlEditor({
     if (!containerRef.current) return;
 
     const minHeightTheme = EditorView.theme({
-      ".cm-content": {
-        minHeight,
-      },
       ".cm-scroller": {
         minHeight,
       },
@@ -92,19 +147,33 @@ export default function SqlEditor({
       }
     });
 
+    const themeCompartment = new Compartment();
+    // Swap the Lezer colours in the transaction that turns GoSQLX marks on or off.
+    const syncFallbackHighlighting = EditorState.transactionExtender.of((tr) => {
+      const active = highlightActivation(tr);
+      return active === null ? null : { effects: themeCompartment.reconfigure(themeExtensions(isLightMode(), active)) };
+    });
     const extensions = [
       baseTheme,
       minHeightTheme,
-      syntaxHighlighting(accessibleHighlight),
-      oneDark,
+
+      themeCompartment.of(themeExtensions(isLightMode(), false)),
       sql(),
-      syntaxHighlighting(defaultHighlightStyle, { fallback: true }),
+      gosqlxHighlighting(),
+      sourceCompartment.of(gosqlxHighlightSource(highlighterRef.current)),
+      syncFallbackHighlighting,
       bracketMatching(),
       history(),
       keymap.of([...defaultKeymap, ...historyKeymap]),
       EditorView.contentAttributes.of({ "aria-label": ariaLabel }),
       updateListener,
     ];
+
+    // Only the editable input marks parse errors; the read-only output pane
+    // would otherwise carry an empty lint gutter and unused key bindings.
+    if (!readOnly) {
+      extensions.push(parseErrorMarker());
+    }
 
     if (placeholder) {
       extensions.push(cmPlaceholder(placeholder));
@@ -127,7 +196,20 @@ export default function SqlEditor({
 
     viewRef.current = view;
 
+    // A rebuilt editor shows the current marker without waiting for the next parse.
+    const initialMarker = errorMarkerTransaction(view.state, errorMarkerRef.current);
+    if (initialMarker) view.dispatch(initialMarker);
+
+    // Follow the site theme toggle (ThemeToggle flips the `light` class on <html>).
+    const observer = new MutationObserver(() => {
+      view.dispatch({
+        effects: themeCompartment.reconfigure(themeExtensions(isLightMode(), isGosqlxHighlightActive(view.state))),
+      });
+    });
+    observer.observe(document.documentElement, { attributes: true, attributeFilter: ["class"] });
+
     return () => {
+      observer.disconnect();
       if (debounceRef.current) {
         clearTimeout(debounceRef.current);
       }
@@ -155,5 +237,29 @@ export default function SqlEditor({
     }
   }, [value]);
 
-  return <div ref={containerRef} className="h-full" style={{ maxWidth: "100%", overflow: "hidden" }} aria-label={ariaLabel} />;
+  // Show (or clear) the parse error marker. Declared after the value sync so a
+  // marker computed for new external text is applied to that text.
+  useEffect(() => {
+    errorMarkerRef.current = errorMarker;
+    const view = viewRef.current;
+    if (!view) return;
+    const tr = errorMarkerTransaction(view.state, errorMarker);
+    if (tr) view.dispatch(tr);
+  }, [errorMarker]);
+
+  // Switch the span source (WASM loaded, dialect changed) without rebuilding the editor.
+  useEffect(() => {
+    highlighterRef.current = highlighter;
+    viewRef.current?.dispatch({ effects: sourceCompartment.reconfigure(gosqlxHighlightSource(highlighter)) });
+  }, [highlighter, sourceCompartment]);
+
+  // Clicks on the pane padding (outside .cm-editor) also focus the editor.
+  const focusOnPaneClick = (e: ReactMouseEvent<HTMLDivElement>) => {
+    if (e.target === e.currentTarget && !readOnly) {
+      e.preventDefault();
+      viewRef.current?.focus();
+    }
+  };
+
+  return <div ref={containerRef} onMouseDown={focusOnPaneClick} className="h-full" style={{ maxWidth: "100%", overflow: "hidden" }} aria-label={ariaLabel} />;
 }

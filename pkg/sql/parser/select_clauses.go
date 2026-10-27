@@ -20,6 +20,7 @@ package parser
 
 import (
 	"fmt"
+	"strconv"
 	"strings"
 
 	goerrors "github.com/ajitpratap0/GoSQLX/pkg/errors"
@@ -62,7 +63,15 @@ func (p *Parser) parseFromClause() (tableName string, tables []ast.TableReferenc
 			!p.isType(models.TokenTypeSemicolon) &&
 			!p.isType(models.TokenTypeRParen) &&
 			!p.isAnyType(models.TokenTypeUnion, models.TokenTypeExcept, models.TokenTypeIntersect) &&
-			!p.isMinusSetOp() {
+			!p.isMinusSetOp() &&
+			!p.isDMLReturningKeyword() &&
+			!p.isAnyType(models.TokenTypeOrder, models.TokenTypeLimit, models.TokenTypeOffset, models.TokenTypeFetch) &&
+			!p.isSelectTailStart() &&
+			// A DDL tail after a FROM-less query: CREATE ... AS SELECT 1
+			// WITH [NO] DATA | WITH CHECK OPTION | WITH READ ONLY.
+			!p.isType(models.TokenTypeWith) &&
+			// The next statement of a script without semicolons.
+			!p.statementMayEndAt(p.currentPos) {
 			return "", nil, nil, p.expectedError("FROM, semicolon, or end of statement")
 		}
 		return "", nil, nil, nil
@@ -75,12 +84,13 @@ func (p *Parser) parseFromClause() (tableName string, tables []ast.TableReferenc
 			"table name",
 			p.currentToken.Token.Type.String(),
 			p.currentLocation(),
-			"FROM clause requires at least one table reference",
-		)
+			"",
+		).WithHint("FROM clause requires at least one table reference")
 	}
 
-	// First table reference
-	firstRef, e := p.parseFromTableReference()
+	// First table reference. A leading parenthesized joined table
+	// ("FROM ((a JOIN b ON ...) JOIN c ON ...)") contributes its joins here.
+	firstRef, joins, e := p.parseFromItem()
 	if e != nil {
 		return "", nil, nil, e
 	}
@@ -95,38 +105,255 @@ func (p *Parser) parseFromClause() (tableName string, tables []ast.TableReferenc
 		p.advance() // consume FINAL
 	}
 
+	tables, joins, err = p.parseTableListAndJoins(&firstRef, joins)
+	if err != nil {
+		return "", nil, nil, err
+	}
+	return tableName, tables, joins, nil
+}
+
+// parseTableListAndJoins parses what follows the first table reference of a
+// FROM list or of a parenthesized join group: further comma-separated table
+// references, then the JOIN clauses, including a comma after an explicit join.
+// joins holds the joins already read from a parenthesized group that opened
+// the list, or nil.
+func (p *Parser) parseTableListAndJoins(first *ast.TableReference, joins []ast.JoinClause) (tables []ast.TableReference, _ []ast.JoinClause, err error) {
+	firstRef := *first
 	tables = []ast.TableReference{firstRef}
 
 	// Additional comma-separated table references (implicit cross joins)
 	for p.isType(models.TokenTypeComma) {
+		if len(joins) > 0 {
+			// Hoisting the parenthesized joins past a comma would re-bind them
+			// to the last comma-separated table and change the query's meaning.
+			return nil, nil, goerrors.UnsupportedFeatureError(
+				"comma-separated table list after a parenthesized join",
+				p.currentLocation(),
+				"",
+			)
+		}
 		p.advance()
 		ref, e2 := p.parseFromTableReference()
 		if e2 != nil {
-			return "", nil, nil, e2
+			return nil, nil, e2
 		}
 		tables = append(tables, ref)
 	}
 
 	// JOIN clauses
-	joins, err = p.parseJoinClauses(firstRef)
-	return tableName, tables, joins, err
+	joins, err = p.parseJoinClauses(firstRef, joins)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	// "a JOIN b ON ..., c [JOIN d ...]": a comma after an explicit join
+	// adds a cross-joined table; it is kept as a comma when rendered.
+	for len(joins) > 0 && p.isType(models.TokenTypeComma) {
+		joinPos := p.currentLocation()
+		p.advance() // Consume ,
+		ref, e2 := p.parseFromTableReference()
+		if e2 != nil {
+			return nil, nil, e2
+		}
+		joins = append(joins, ast.JoinClause{
+			Type:  "CROSS",
+			Comma: true,
+			Left: ast.TableReference{
+				Name: "(" + firstRef.Name + "_with_" + strconv.Itoa(len(joins)) + "_joins)",
+			},
+			Right: ref,
+			Pos:   joinPos,
+		})
+		if joins, err = p.parseJoinClauses(firstRef, joins); err != nil {
+			return nil, nil, err
+		}
+	}
+	return tables, joins, nil
 }
 
-// parseJoinClauses parses zero or more JOIN clauses that follow the FROM table list.
-// firstRef is the primary (left-most) table, used for building JoinClause.Left.
-func (p *Parser) parseJoinClauses(firstRef ast.TableReference) ([]ast.JoinClause, error) {
-	joins := []ast.JoinClause{}
+// parseFromItem parses the first item of a FROM clause: either a plain table
+// reference (table, derived table, table function, ...) or a parenthesized
+// joined table. Joins found inside the parentheses are returned in source
+// order so the caller can continue the join chain after them.
+func (p *Parser) parseFromItem() (ast.TableReference, []ast.JoinClause, error) {
+	if p.isParenthesizedJoinStart() {
+		return p.parseParenthesizedJoin()
+	}
+	ref, err := p.parseFromTableReference()
+	return ref, nil, err
+}
+
+// isParenthesizedJoinStart reports whether the current '(' opens a
+// parenthesized joined table, i.e. "( table_reference [JOIN ...] )" or a
+// further nested "((", rather than a derived table "(SELECT ...)".
+// A "((" that opens a parenthesized query expression such as
+// "((SELECT 1)) t" or "((SELECT 1) UNION (SELECT 2)) t" is a derived table.
+// Other tokens after '(' keep the derived-table path and its error message.
+func (p *Parser) isParenthesizedJoinStart() bool {
+	if !p.isType(models.TokenTypeLParen) {
+		return false
+	}
+	switch p.peekToken().Token.Type {
+	case models.TokenTypeIdentifier, models.TokenTypeDoubleQuotedString:
+		return true
+	case models.TokenTypeLParen:
+		return !p.parenOpensQueryExpression()
+	}
+	return false
+}
+
+// parenOpensQueryExpression reports whether the run of '(' starting at the
+// current token opens a parenthesized query expression rather than a
+// parenthesized join group. It only looks ahead in p.tokens and does not
+// change parser state or allocate.
+//
+// The run of n '(' must end at SELECT or WITH. Level n-1 (the innermost) is
+// then a query. Each enclosing level k is classified by the token after the
+// first ')' that closes level k+1: another ')' keeps the inner result (the
+// level only wraps it), a set operator or ORDER BY / LIMIT / OFFSET / FETCH
+// makes it a query, and anything else (an alias, AS, a JOIN keyword, a comma)
+// makes it a join group, as in "((SELECT 1) t JOIN u ON ...)".
+func (p *Parser) parenOpensQueryExpression() bool {
+	start := p.currentPos
+	n := 0
+	for start+n < len(p.tokens) && p.tokens[start+n].Token.Type == models.TokenTypeLParen {
+		n++
+		if n > MaxRecursionDepth {
+			// Deeper than the parser accepts: the join path reports E2007.
+			return false
+		}
+	}
+	first := start + n
+	if first >= len(p.tokens) {
+		return false
+	}
+	if t := p.tokens[first].Token.Type; t != models.TokenTypeSelect && t != models.TokenTypeWith {
+		return false
+	}
+
+	// Level d is the d-th '(' of the run (counting from 0, outermost first).
+	// closeAt[d] is the index of the ')' that closes level d, i.e. the first
+	// ')' that brings the depth down to d.
+	var closeAt [MaxRecursionDepth + 1]int
+	depth, minDepth := n, n
+	for j := first; depth > 0; j++ {
+		if j >= len(p.tokens) {
+			return false
+		}
+		switch p.tokens[j].Token.Type {
+		case models.TokenTypeEOF:
+			return false
+		case models.TokenTypeLParen:
+			depth++
+		case models.TokenTypeRParen:
+			depth--
+			if depth < minDepth {
+				minDepth = depth
+				closeAt[depth] = j
+			}
+		}
+	}
+
+	isQuery := true
+	for k := n - 2; k >= 0; k-- {
+		next := closeAt[k+1] + 1
+		if next >= len(p.tokens) {
+			return false
+		}
+		tok := p.tokens[next].Token
+		switch tok.Type {
+		case models.TokenTypeRParen:
+			// Level k only wraps level k+1: keep its classification.
+		case models.TokenTypeUnion, models.TokenTypeExcept, models.TokenTypeIntersect,
+			models.TokenTypeOrder, models.TokenTypeLimit, models.TokenTypeOffset, models.TokenTypeFetch:
+			isQuery = true
+		default:
+			isQuery = p.isMinusSetOpToken(tok)
+		}
+	}
+	return isQuery
+}
+
+// parseParenthesizedJoin parses "( from_item [join_clause ...] )" as used by
+// MySQL view definitions and allowed by SQL-92 <joined table>:
+//
+//	FROM ((a JOIN b ON ...) JOIN c ON ...) JOIN d ON ...
+//
+// Only the left-most position may be parenthesized here, and a left-nested
+// join group has exactly the meaning of the same joins written without
+// parentheses (joins associate to the left), so the group is flattened into
+// the enclosing join chain. The returned reference is the group's left-most
+// table and the joins are in source order.
+func (p *Parser) parseParenthesizedJoin() (ast.TableReference, []ast.JoinClause, error) {
+	p.depth++
+	defer func() { p.depth-- }()
+	if p.depth > MaxRecursionDepth {
+		return ast.TableReference{}, nil, goerrors.RecursionDepthLimitError(
+			p.depth, MaxRecursionDepth, p.currentLocation(), "")
+	}
+
+	p.advance() // Consume (
+
+	first, joins, err := p.parseFromItem()
+	if err != nil {
+		return ast.TableReference{}, nil, err
+	}
+	if p.isType(models.TokenTypeComma) {
+		return ast.TableReference{}, nil, goerrors.UnsupportedFeatureError(
+			"comma-separated table list inside a parenthesized join",
+			p.currentLocation(),
+			"",
+		)
+	}
+	joins, err = p.parseJoinClauses(first, joins)
+	if err != nil {
+		return ast.TableReference{}, nil, err
+	}
+	if !p.isType(models.TokenTypeRParen) {
+		return ast.TableReference{}, nil, p.expectedError(") or JOIN")
+	}
+	p.advance() // Consume )
+
+	// The group is flattened into its left-most table, so a modifier written
+	// after ")" has nothing correct to attach to: FINAL would silently apply
+	// to the first table only, and an alias would name the first table.
+	if p.dialect == string(keywords.DialectClickHouse) && p.isTokenMatch("FINAL") {
+		return ast.TableReference{}, nil, goerrors.UnsupportedFeatureError(
+			"FINAL after a parenthesized join group",
+			p.currentLocation(),
+			"",
+		)
+	}
+	if p.isType(models.TokenTypeAs) || p.isIdentifier() {
+		return ast.TableReference{}, nil, goerrors.UnsupportedFeatureError(
+			"alias after a parenthesized join group",
+			p.currentLocation(),
+			"",
+		)
+	}
+	return first, joins, nil
+}
+
+// parseJoinClauses parses zero or more JOIN clauses that follow the FROM table list
+// and appends them to joins (the joins already parsed from a parenthesized
+// group, or nil). firstRef is the primary (left-most) table, used for building
+// JoinClause.Left.
+func (p *Parser) parseJoinClauses(firstRef ast.TableReference, joins []ast.JoinClause) ([]ast.JoinClause, error) {
+	if joins == nil {
+		joins = []ast.JoinClause{}
+	}
 
 	for p.isJoinKeyword() {
 		joinPos := p.currentLocation()
-		joinType, isNatural, err := p.parseJoinType()
+		var jc ast.JoinClause
+		joinType, isNatural, err := p.parseJoinType(&jc)
 		if err != nil {
 			return nil, err
 		}
 
-		// Expect JOIN keyword (APPLY variants skip it)
+		// Expect JOIN keyword (APPLY variants and STRAIGHT_JOIN skip it)
 		isApply := joinType == "CROSS APPLY" || joinType == "OUTER APPLY"
-		if !isApply {
+		if !isApply && jc.Hint != "STRAIGHT_JOIN" {
 			if !p.isType(models.TokenTypeJoin) {
 				return nil, goerrors.ExpectedTokenError(
 					"JOIN after "+joinType,
@@ -143,9 +370,32 @@ func (p *Parser) parseJoinClauses(firstRef ast.TableReference) ([]ast.JoinClause
 			return nil, err
 		}
 
-		joinCondition, err := p.parseJoinCondition(joinType, isNatural, isApply)
-		if err != nil {
-			return nil, err
+		// Snowflake ASOF JOIN t MATCH_CONDITION (expr) ON ...
+		if jc.Strictness == "ASOF" && p.dialect == string(keywords.DialectSnowflake) {
+			if !p.isUnquotedWord("MATCH_CONDITION") {
+				return nil, p.expectedError("MATCH_CONDITION after ASOF JOIN table")
+			}
+			p.advance() // MATCH_CONDITION
+			if !p.isType(models.TokenTypeLParen) {
+				return nil, p.expectedError("( after MATCH_CONDITION")
+			}
+			p.advance() // (
+			if jc.MatchCondition, err = p.parseExpression(); err != nil {
+				return nil, err
+			}
+			if !p.isType(models.TokenTypeRParen) {
+				return nil, p.expectedError(") after MATCH_CONDITION")
+			}
+			p.advance() // )
+		}
+
+		var joinCondition ast.Expression
+		var joinUsing []ast.Expression
+		// MySQL / MariaDB / SQLite: [INNER] JOIN without ON is a cross join.
+		if !p.joinConditionOptional(joinType, &jc) || p.isType(models.TokenTypeOn) || p.isType(models.TokenTypeUsing) {
+			if joinCondition, joinUsing, err = p.parseJoinCondition(joinType, isNatural, isApply); err != nil {
+				return nil, err
+			}
 		}
 
 		// Build left-side reference (synthetic for chained joins)
@@ -154,40 +404,122 @@ func (p *Parser) parseJoinClauses(firstRef ast.TableReference) ([]ast.JoinClause
 			leftTable = firstRef
 		} else {
 			leftTable = ast.TableReference{
-				Name: fmt.Sprintf("(%s_with_%d_joins)", firstRef.Name, len(joins)),
+				Name: "(" + firstRef.Name + "_with_" + strconv.Itoa(len(joins)) + "_joins)",
 			}
 		}
 
-		joins = append(joins, ast.JoinClause{
-			Type:      joinType,
-			Left:      leftTable,
-			Right:     joinedTableRef,
-			Condition: joinCondition,
-			Pos:       joinPos,
-		})
+		if cap(joins) == 0 {
+			joins = make([]ast.JoinClause, 0, 2)
+		}
+		jc.Type = joinType
+		jc.Left = leftTable
+		jc.Right = joinedTableRef
+		jc.Condition = joinCondition
+		jc.Using = joinUsing
+		jc.Pos = joinPos
+		joins = append(joins, jc)
 	}
 	return joins, nil
+}
+
+// joinConditionOptional reports whether a join of this type may omit ON /
+// USING: MySQL, MariaDB and SQLite treat [INNER] JOIN and STRAIGHT_JOIN
+// without a condition as a cross join, and a Snowflake ASOF JOIN needs only
+// its MATCH_CONDITION.
+func (p *Parser) joinConditionOptional(joinType string, jc *ast.JoinClause) bool {
+	if jc.MatchCondition != nil {
+		return true
+	}
+	if jc.Strictness != "" || joinType != "INNER" {
+		return false
+	}
+	return p.isMySQLFamily() || p.dialect == string(keywords.DialectSQLite)
+}
+
+// isApplyDialect reports whether CROSS APPLY / OUTER APPLY are accepted
+// (SQL Server, Oracle 12c+).
+func (p *Parser) isApplyDialect() bool {
+	return p.dialect == string(keywords.DialectSQLServer) || p.dialect == string(keywords.DialectOracle)
+}
+
+// isExtJoinStart reports whether the current token starts a join written
+// with a dialect word that isJoinKeyword does not know: ClickHouse ASOF /
+// SEMI / ANTI, Snowflake ASOF, MySQL STRAIGHT_JOIN, Oracle OUTER APPLY.
+func (p *Parser) isExtJoinStart() bool {
+	// Every extension begins with ASOF, SEMI, ANTI, STRAIGHT_JOIN or OUTER.
+	// Reject ordinary clause and boundary tokens before consulting the dialect.
+	v := p.currentToken.Token.Value
+	if p.currentToken.Token.Type != models.TokenTypeOuter &&
+		(len(v) == 0 || (v[0] < 0x80 && v[0]|0x20 != 'a' && v[0]|0x20 != 's' && v[0]|0x20 != 'o')) {
+		return false
+	}
+	switch p.dialect {
+	case string(keywords.DialectClickHouse), string(keywords.DialectSnowflake):
+		return p.isJoinStrictnessStart()
+	case string(keywords.DialectMySQL), string(keywords.DialectMariaDB):
+		return p.isUnquotedWord("STRAIGHT_JOIN")
+	case string(keywords.DialectOracle):
+		return p.isType(models.TokenTypeOuter) && equalsUpper(p.peekToken().Token.Value, "APPLY")
+	}
+	return false
+}
+
+// parseJoinStrictness consumes a ClickHouse join strictness (ANY, ALL,
+// ASOF, SEMI, ANTI) or Snowflake ASOF into jc when one is present.
+func (p *Parser) parseJoinStrictness(jc *ast.JoinClause) {
+	if jc.Strictness == "" && (p.dialect == string(keywords.DialectClickHouse) || p.dialect == string(keywords.DialectSnowflake)) {
+		p.parseJoinStrictnessAt(jc)
+	}
+}
+
+// parseJoinStrictnessAt is parseJoinStrictness for a join without a
+// strictness yet in ClickHouse or Snowflake.
+func (p *Parser) parseJoinStrictnessAt(jc *ast.JoinClause) {
+	switch p.dialect {
+	case string(keywords.DialectClickHouse):
+		if p.isType(models.TokenTypeAny) || p.isType(models.TokenTypeAll) {
+			jc.Strictness = strings.ToUpper(p.currentToken.Token.Value)
+			p.advance()
+			return
+		}
+		if p.currentToken.Token.Type == models.TokenTypeIdentifier && !p.isQuotedIdentifierToken() {
+			v := p.currentToken.Token.Value
+			if equalsUpper(v, "ASOF") || equalsUpper(v, "SEMI") || equalsUpper(v, "ANTI") {
+				jc.Strictness = strings.ToUpper(v)
+				p.advance()
+			}
+		}
+	case string(keywords.DialectSnowflake):
+		if p.isJoinStrictnessStart() {
+			jc.Strictness = "ASOF"
+			p.advance()
+		}
+	}
 }
 
 // parseJoinType parses the optional NATURAL keyword and the join-type keywords
 // (LEFT, RIGHT, FULL, INNER, CROSS, OUTER APPLY, …) that precede the JOIN keyword.
 // Returns (joinType string, isNatural bool, err).
-func (p *Parser) parseJoinType() (string, bool, error) {
+func (p *Parser) parseJoinType(jc *ast.JoinClause) (string, bool, error) {
 	joinType := "INNER"
 	isNatural := false
 	explicitType := false // tracks whether a join-type keyword was explicitly given
 
-	// ClickHouse GLOBAL JOIN — consume the GLOBAL modifier before the join type.
-	// GLOBAL semantics (distributed join) are not preserved in the AST.
+	// ClickHouse GLOBAL JOIN (distributed join).
 	if p.dialect == string(keywords.DialectClickHouse) && p.isTokenMatch("GLOBAL") {
-		p.advance() // consume GLOBAL; fall through to standard join parsing
+		jc.Global = true
+		p.advance()
 	}
 
-	// ClickHouse ANY/ALL join strictness prefix — e.g. ANY LEFT JOIN, ALL INNER JOIN.
-	// The strictness modifier is consumed but not modeled on the AST.
-	if p.dialect == string(keywords.DialectClickHouse) &&
-		(p.isType(models.TokenTypeAny) || p.isType(models.TokenTypeAll)) {
+	// ClickHouse ANY / ALL / ASOF / SEMI / ANTI and Snowflake ASOF written
+	// before the join kind: ANY LEFT JOIN, ASOF JOIN.
+	p.parseJoinStrictness(jc)
+
+	// MySQL / MariaDB STRAIGHT_JOIN: an inner join that reads the left table first.
+	if p.isMySQLFamily() && p.isUnquotedWord("STRAIGHT_JOIN") {
+		jc.Hint = "STRAIGHT_JOIN"
 		p.advance()
+		return joinType, false, nil
 	}
 
 	if p.isType(models.TokenTypeNatural) {
@@ -225,13 +557,13 @@ func (p *Parser) parseJoinType() (string, bool, error) {
 		joinType = "CROSS"
 		explicitType = true
 		p.advance()
-		if p.dialect == string(keywords.DialectSQLServer) &&
+		if p.isApplyDialect() &&
 			p.currentToken.Token.Type == models.TokenTypeIdentifier &&
 			strings.ToUpper(p.currentToken.Token.Value) == "APPLY" {
 			joinType = "CROSS APPLY"
 			p.advance()
 		}
-	case p.isType(models.TokenTypeOuter) && p.dialect == string(keywords.DialectSQLServer):
+	case p.isType(models.TokenTypeOuter) && p.isApplyDialect():
 		p.advance()
 		if p.currentToken.Token.Type == models.TokenTypeIdentifier &&
 			strings.ToUpper(p.currentToken.Token.Value) == "APPLY" {
@@ -239,6 +571,21 @@ func (p *Parser) parseJoinType() (string, bool, error) {
 			p.advance()
 		} else {
 			return "", false, p.expectedError("APPLY after OUTER (SQL Server OUTER APPLY)")
+		}
+	}
+
+	// ClickHouse strictness after the kind: LEFT SEMI JOIN, LEFT ANY JOIN.
+	if explicitType {
+		p.parseJoinStrictness(jc)
+	}
+
+	// SQL Server join hints after an explicit kind: INNER HASH JOIN,
+	// LEFT OUTER LOOP JOIN, FULL MERGE JOIN, INNER REMOTE JOIN.
+	if explicitType && p.dialect == string(keywords.DialectSQLServer) &&
+		p.peekToken().Token.Type == models.TokenTypeJoin {
+		if h := ast.JoinHintText(p.currentToken.Token.Value); h != "" {
+			jc.Hint = strings.ToUpper(h)
+			p.advance()
 		}
 	}
 
@@ -256,38 +603,40 @@ func (p *Parser) parseJoinType() (string, bool, error) {
 
 // parseJoinCondition parses the ON / USING clause that follows a joined table reference.
 // CROSS JOIN, APPLY, and NATURAL JOIN variants do not require a condition.
-func (p *Parser) parseJoinCondition(joinType string, isNatural, isApply bool) (ast.Expression, error) {
+// It returns the ON expression, or for USING (col, ...) a nil expression and
+// the column list, one *ast.Identifier per column.
+func (p *Parser) parseJoinCondition(joinType string, isNatural, isApply bool) (ast.Expression, []ast.Expression, error) {
 	isCrossJoin := joinType == "CROSS" || isApply
 	if isCrossJoin || isNatural {
-		return nil, nil
+		return nil, nil, nil
 	}
 
 	if p.isType(models.TokenTypeOn) {
 		p.advance() // Consume ON
 		cond, err := p.parseExpression()
 		if err != nil {
-			return nil, goerrors.InvalidSyntaxError(
+			return nil, nil, goerrors.InvalidSyntaxError(
 				fmt.Sprintf("error parsing ON condition for %s JOIN: %v", joinType, err),
 				p.currentLocation(),
 				"",
 			)
 		}
-		return cond, nil
+		return cond, nil, nil
 	}
 
 	if p.isType(models.TokenTypeUsing) {
 		p.advance() // Consume USING
 		if !p.isType(models.TokenTypeLParen) {
-			return nil, p.expectedError("( after USING")
+			return nil, nil, p.expectedError("( after USING")
 		}
 		p.advance()
 
 		var usingColumns []ast.Expression
 		for {
 			if !p.isIdentifier() {
-				return nil, p.expectedError("column name in USING")
+				return nil, nil, p.expectedError("column name in USING")
 			}
-			usingColumns = append(usingColumns, &ast.Identifier{Name: p.currentToken.Token.Value})
+			usingColumns = append(usingColumns, p.currentColumnIdent())
 			p.advance()
 			if !p.isType(models.TokenTypeComma) {
 				break
@@ -296,17 +645,14 @@ func (p *Parser) parseJoinCondition(joinType string, isNatural, isApply bool) (a
 		}
 
 		if !p.isType(models.TokenTypeRParen) {
-			return nil, p.expectedError(") after USING column list")
+			return nil, nil, p.expectedError(") after USING column list")
 		}
 		p.advance()
 
-		if len(usingColumns) == 1 {
-			return usingColumns[0], nil
-		}
-		return &ast.ListExpression{Values: usingColumns}, nil
+		return nil, usingColumns, nil
 	}
 
-	return nil, p.expectedError("ON or USING")
+	return nil, nil, p.expectedError("ON or USING")
 }
 
 // parseSampleClause parses the ClickHouse SAMPLE clause that specifies data sampling.
@@ -327,8 +673,8 @@ func (p *Parser) parseSampleClause() (*ast.SampleClause, error) {
 			"sampling size after SAMPLE",
 			p.currentToken.Token.Type.String(),
 			p.currentLocation(),
-			"SAMPLE clause requires a numeric argument",
-		)
+			"",
+		).WithHint("SAMPLE clause requires a numeric argument")
 	}
 
 	clause := &ast.SampleClause{Pos: samplePos}
@@ -339,8 +685,8 @@ func (p *Parser) parseSampleClause() (*ast.SampleClause, error) {
 			"numeric literal after SAMPLE",
 			p.currentToken.Token.Type.String(),
 			p.currentLocation(),
-			"SAMPLE clause requires a numeric argument (ratio, row count, or N/D fraction)",
-		)
+			"",
+		).WithHint("SAMPLE clause requires a numeric argument (ratio, row count, or N/D fraction)")
 	}
 	clause.Value = p.currentToken.Token.Value
 	p.advance()
@@ -353,8 +699,8 @@ func (p *Parser) parseSampleClause() (*ast.SampleClause, error) {
 				"denominator after /",
 				p.currentToken.Token.Type.String(),
 				p.currentLocation(),
-				"SAMPLE N/D fraction requires an integer denominator",
-			)
+				"",
+			).WithHint("SAMPLE N/D fraction requires an integer denominator")
 		}
 		clause.Denominator = p.currentToken.Token.Value
 		p.advance()
@@ -368,8 +714,8 @@ func (p *Parser) parseSampleClause() (*ast.SampleClause, error) {
 				"numeric literal after SAMPLE ... OFFSET",
 				p.currentToken.Token.Type.String(),
 				p.currentLocation(),
-				"SAMPLE OFFSET requires a numeric argument",
-			)
+				"",
+			).WithHint("SAMPLE OFFSET requires a numeric argument")
 		}
 		clause.Offset = p.currentToken.Token.Value
 		p.advance()
@@ -380,8 +726,8 @@ func (p *Parser) parseSampleClause() (*ast.SampleClause, error) {
 					"denominator after OFFSET /",
 					p.currentToken.Token.Type.String(),
 					p.currentLocation(),
-					"SAMPLE OFFSET N/D fraction requires an integer denominator",
-				)
+					"",
+				).WithHint("SAMPLE OFFSET N/D fraction requires an integer denominator")
 			}
 			clause.OffsetDenominator = p.currentToken.Token.Value
 			p.advance()
@@ -412,8 +758,8 @@ func (p *Parser) parsePrewhereClause() (ast.Expression, error) {
 			"expression after PREWHERE",
 			p.currentToken.Token.Type.String(),
 			p.currentLocation(),
-			"PREWHERE clause requires a boolean expression",
-		)
+			"",
+		).WithHint("PREWHERE clause requires a boolean expression")
 	}
 
 	return p.parseExpression()
@@ -438,17 +784,18 @@ func (p *Parser) parseWhereClause() (ast.Expression, error) {
 			"expression after WHERE",
 			p.currentToken.Token.Type.String(),
 			p.currentLocation(),
-			"WHERE clause requires a boolean expression",
-		)
+			"",
+		).WithHint("WHERE clause requires a boolean expression")
 	}
 
 	return p.parseExpression()
 }
 
 // parseGroupByClause parses "GROUP BY <expr> [, ...]" including ROLLUP, CUBE,
-// GROUPING SETS, and MySQL's trailing WITH ROLLUP / WITH CUBE syntax.
+// GROUPING SETS, GROUP BY ALL, and the trailing WITH ROLLUP / WITH CUBE /
+// WITH TOTALS modifiers, which are stored on stmt.GroupByModifiers.
 // Returns nil slice (no error) when GROUP BY is absent.
-func (p *Parser) parseGroupByClause() ([]ast.Expression, error) {
+func (p *Parser) parseGroupByClause(stmt *ast.SelectStatement) ([]ast.Expression, error) {
 	if !p.isType(models.TokenTypeGroup) {
 		return nil, nil
 	}
@@ -458,6 +805,15 @@ func (p *Parser) parseGroupByClause() ([]ast.Expression, error) {
 		return nil, p.expectedError("BY after GROUP")
 	}
 	p.advance() // Consume BY
+
+	// Snowflake / ClickHouse / BigQuery GROUP BY ALL: group by every
+	// non-aggregate select item.
+	if p.isType(models.TokenTypeAll) && p.supportsGroupByAll() {
+		p.advance() // Consume ALL
+		stmt.EnsureExtras().GroupByModifiers.All = true
+		p.parseGroupByWithModifiers(stmt)
+		return nil, nil
+	}
 
 	groupByExprs := make([]ast.Expression, 0, 4)
 	for {
@@ -489,26 +845,41 @@ func (p *Parser) parseGroupByClause() ([]ast.Expression, error) {
 		p.advance()
 	}
 
-	// MySQL / ClickHouse: GROUP BY col1 WITH ROLLUP / WITH CUBE / WITH TOTALS
-	if p.isType(models.TokenTypeWith) {
-		switch strings.ToUpper(p.peekToken().Token.Value) {
-		case "ROLLUP":
-			p.advance() // Consume WITH
-			p.advance() // Consume ROLLUP
-			groupByExprs = []ast.Expression{&ast.RollupExpression{Expressions: groupByExprs}}
-		case "CUBE":
-			p.advance() // Consume WITH
-			p.advance() // Consume CUBE
-			groupByExprs = []ast.Expression{&ast.CubeExpression{Expressions: groupByExprs}}
-		case "TOTALS":
-			// ClickHouse WITH TOTALS: adds a summary row with aggregate totals.
-			// Consumed but not modeled on the AST (follow-up).
-			p.advance() // Consume WITH
-			p.advance() // Consume TOTALS
-		}
-	}
+	// MySQL / SQL Server / ClickHouse: GROUP BY col1 WITH ROLLUP / WITH CUBE / WITH TOTALS
+	p.parseGroupByWithModifiers(stmt)
 
 	return groupByExprs, nil
+}
+
+// supportsGroupByAll reports whether GROUP BY ALL is accepted.
+func (p *Parser) supportsGroupByAll() bool {
+	switch p.dialect {
+	case string(keywords.DialectSnowflake), string(keywords.DialectClickHouse),
+		string(keywords.DialectBigQuery):
+		return true
+	}
+	return false
+}
+
+// parseGroupByWithModifiers parses the trailing GROUP BY modifiers
+// WITH ROLLUP, WITH CUBE and (ClickHouse) WITH TOTALS. They are kept as
+// written: MySQL and MariaDB reject the equivalent ROLLUP(...) form.
+func (p *Parser) parseGroupByWithModifiers(stmt *ast.SelectStatement) {
+	for p.isType(models.TokenTypeWith) {
+		next := p.peekToken().Token.Value
+		switch {
+		case equalsUpper(next, "ROLLUP") && !stmt.DialectExtras().GroupByModifiers.WithCube:
+			stmt.EnsureExtras().GroupByModifiers.WithRollup = true
+		case equalsUpper(next, "CUBE") && !stmt.DialectExtras().GroupByModifiers.WithRollup:
+			stmt.EnsureExtras().GroupByModifiers.WithCube = true
+		case equalsUpper(next, "TOTALS"):
+			stmt.EnsureExtras().GroupByModifiers.WithTotals = true
+		default:
+			return
+		}
+		p.advance() // Consume WITH
+		p.advance() // Consume ROLLUP / CUBE / TOTALS
+	}
 }
 
 // parseHavingClause parses "HAVING <expr>" if present.
@@ -528,7 +899,12 @@ func (p *Parser) parseOrderByClause() ([]ast.OrderByExpression, error) {
 		return nil, nil
 	}
 	p.advance() // Consume ORDER
+	return p.parseOrderByList()
+}
 
+// parseOrderByList parses "BY <expr> [ASC|DESC] ... [, ...]"; the current
+// token is BY.
+func (p *Parser) parseOrderByList() ([]ast.OrderByExpression, error) {
 	if !p.isType(models.TokenTypeBy) {
 		return nil, p.expectedError("BY")
 	}
@@ -536,9 +912,16 @@ func (p *Parser) parseOrderByClause() ([]ast.OrderByExpression, error) {
 
 	var orderByExprs []ast.OrderByExpression
 	for {
-		expr, err := p.parseExpression()
-		if err != nil {
-			return nil, err
+		var expr ast.Expression
+		if p.isOrderByAll() {
+			// ClickHouse ORDER BY ALL: sort by every selected column.
+			expr = &ast.Identifier{Name: p.currentToken.Token.Value, Pos: p.currentLocation()}
+			p.advance() // Consume ALL
+		} else {
+			var err error
+			if expr, err = p.parseExpression(); err != nil {
+				return nil, err
+			}
 		}
 
 		entry := ast.OrderByExpression{
@@ -553,6 +936,16 @@ func (p *Parser) parseOrderByClause() ([]ast.OrderByExpression, error) {
 		} else if p.isType(models.TokenTypeDesc) {
 			entry.Ascending = false
 			p.advance()
+		} else if p.isType(models.TokenTypeUsing) && p.dialect == string(keywords.DialectPostgreSQL) {
+			// PostgreSQL ORDER BY expr USING <op>
+			op := ast.OrderUsingOperatorText(p.peekToken().Token.Value)
+			if op == "" {
+				p.advance() // USING
+				return nil, p.expectedError("sort operator after USING")
+			}
+			p.advance() // USING
+			p.advance() // operator
+			entry.UsingOperator = op
 		}
 
 		nullsFirst, err := p.parseNullsClause()
@@ -563,13 +956,14 @@ func (p *Parser) parseOrderByClause() ([]ast.OrderByExpression, error) {
 
 		// ClickHouse WITH FILL per-entry tail:
 		//   ORDER BY expr [ASC|DESC] WITH FILL [FROM x] [TO y] [STEP z]
-		// Consume permissively; the clause is not modeled on the AST yet.
 		if p.dialect == string(keywords.DialectClickHouse) &&
 			p.isType(models.TokenTypeWith) &&
 			strings.EqualFold(p.peekToken().Token.Value, "FILL") {
-			p.advance() // WITH
-			p.advance() // FILL
-			p.skipClickHouseWithFillTail()
+			fill, err := p.parseClickHouseWithFill()
+			if err != nil {
+				return nil, err
+			}
+			entry.WithFill = fill
 		}
 
 		orderByExprs = append(orderByExprs, entry)
@@ -582,85 +976,41 @@ func (p *Parser) parseOrderByClause() ([]ast.OrderByExpression, error) {
 	return orderByExprs, nil
 }
 
-// skipClickHouseWithFillTail consumes the optional FROM / TO / STEP arguments
-// of a ClickHouse "ORDER BY expr WITH FILL" modifier. Each argument is a
-// single expression (possibly an INTERVAL). The tail ends at the next comma
-// (more ORDER BY items), next clause keyword, ';', or EOF.
-func (p *Parser) skipClickHouseWithFillTail() {
+// parseClickHouseWithFill consumes "WITH FILL [FROM x] [TO y] [STEP z]" and
+// models it into a *ast.WithFillClause so it can round-trip.
+func (p *Parser) parseClickHouseWithFill() (*ast.WithFillClause, error) {
+	pos := p.currentLocation()
+	p.advance() // WITH
+	p.advance() // FILL
+	fill := &ast.WithFillClause{Pos: pos}
 	for {
-		val := strings.ToUpper(p.currentToken.Token.Value)
-		if val != "FROM" && val != "TO" && val != "STEP" {
-			return
-		}
-		p.advance() // FROM / TO / STEP
-		// Consume one expression; ignore parse errors so unusual forms
-		// (INTERVAL '1 day', expressions with function calls, etc.) don't
-		// surface as parser errors for this permissive skip.
-		if _, err := p.parseExpression(); err != nil {
-			return
-		}
-	}
-}
-
-// parseLimitOffsetClause parses optional LIMIT and/or OFFSET clauses.
-// Supports standard "LIMIT n OFFSET m", MySQL "LIMIT offset, count", and
-// SQL-99 "OFFSET n ROWS" (ROW/ROWS consumed but value stored).
-// Returns (limit, offset, error); either or both pointers may be nil.
-func (p *Parser) parseLimitOffsetClause() (limit *int, offset *int, err error) {
-	// LIMIT clause
-	if p.isType(models.TokenTypeLimit) {
-		// Reject LIMIT in SQL Server and Oracle - these dialects use TOP/OFFSET-FETCH or ROWNUM/FETCH FIRST.
-		if p.dialect == string(keywords.DialectSQLServer) || p.dialect == string(keywords.DialectOracle) {
-			msg := "LIMIT clause is not supported in SQL Server; use TOP or OFFSET/FETCH NEXT instead"
-			if p.dialect == string(keywords.DialectOracle) {
-				msg = "LIMIT clause is not supported in Oracle; use ROWNUM or FETCH FIRST … ROWS ONLY instead"
+		v := p.currentToken.Token.Value
+		switch {
+		case equalsUpper(v, "FROM"):
+			p.advance()
+			e, err := p.parseExpression()
+			if err != nil {
+				return nil, err
 			}
-			return nil, nil, goerrors.UnsupportedFeatureError(msg, p.currentLocation(), "")
-		}
-		p.advance() // Consume LIMIT
-
-		if !p.isNumericLiteral() {
-			return nil, nil, p.expectedError("integer for LIMIT")
-		}
-		firstVal := 0
-		_, _ = fmt.Sscanf(p.currentToken.Token.Value, "%d", &firstVal)
-		p.advance()
-
-		// MySQL / ClickHouse: LIMIT offset, count
-		if (p.dialect == "mysql" || p.dialect == string(keywords.DialectMariaDB) || p.dialect == string(keywords.DialectClickHouse)) && p.isType(models.TokenTypeComma) {
+			fill.From = e
+		case equalsUpper(v, "TO"):
 			p.advance()
-			if !p.isNumericLiteral() {
-				return nil, nil, p.expectedError("integer for LIMIT count")
+			e, err := p.parseExpression()
+			if err != nil {
+				return nil, err
 			}
-			secondVal := 0
-			_, _ = fmt.Sscanf(p.currentToken.Token.Value, "%d", &secondVal)
+			fill.To = e
+		case equalsUpper(v, "STEP"):
 			p.advance()
-			offset = &firstVal
-			limit = &secondVal
-		} else {
-			limit = &firstVal
+			e, err := p.parseExpression()
+			if err != nil {
+				return nil, err
+			}
+			fill.Step = e
+		default:
+			return fill, nil
 		}
 	}
-
-	// OFFSET clause
-	if p.isType(models.TokenTypeOffset) {
-		p.advance()
-
-		if !p.isNumericLiteral() {
-			return nil, nil, p.expectedError("integer for OFFSET")
-		}
-		offsetVal := 0
-		_, _ = fmt.Sscanf(p.currentToken.Token.Value, "%d", &offsetVal)
-		offset = &offsetVal
-		p.advance()
-
-		// SQL-99: OFFSET n ROWS
-		if p.isAnyType(models.TokenTypeRow, models.TokenTypeRows) {
-			p.advance()
-		}
-	}
-
-	return limit, offset, nil
 }
 
 // parseFetchClause parses the SQL-99 FETCH FIRST/NEXT clause (F861, F862).
@@ -689,16 +1039,19 @@ func (p *Parser) parseFetchClause() (*ast.FetchClause, error) {
 		return nil, p.expectedError("FIRST or NEXT after FETCH")
 	}
 
-	// Parse the count value
-	if !p.isNumericLiteral() {
-		return nil, p.expectedError("integer for FETCH count")
+	// Parse the count value: optional (FETCH FIRST ROW ONLY), a plain
+	// integer, or an expression (FETCH NEXT @n ROWS ONLY).
+	if !p.isAnyType(models.TokenTypeRow, models.TokenTypeRows) {
+		n, e, err := p.parseRowCountValue()
+		if err != nil {
+			return nil, err
+		}
+		if n != nil {
+			fetchVal := int64(*n)
+			fetchClause.FetchValue = &fetchVal
+		}
+		fetchClause.FetchExpr = e
 	}
-
-	// Convert string to int64
-	var fetchVal int64
-	_, _ = fmt.Sscanf(p.currentToken.Token.Value, "%d", &fetchVal)
-	fetchClause.FetchValue = &fetchVal
-	p.advance()
 
 	// Check for PERCENT (optional)
 	if p.isType(models.TokenTypePercent) {
@@ -800,10 +1153,11 @@ func (p *Parser) parseForClause() (*ast.ForClause, error) {
 		}
 	}
 
-	// Parse NOWAIT or SKIP LOCKED
-	if p.isTokenMatch("NOWAIT") {
-		forClause.NoWait = true
-		p.advance()
+	// Parse NOWAIT, WAIT n (Oracle / MariaDB) or SKIP LOCKED
+	if p.isTokenMatch("NOWAIT") || p.isUnquotedWord("WAIT") {
+		if err := p.parseLockWaitOption(forClause); err != nil {
+			return nil, err
+		}
 	} else if p.isTokenMatch("SKIP") {
 		p.advance() // Consume SKIP
 		if !p.isTokenMatch("LOCKED") {
@@ -873,4 +1227,20 @@ func (p *Parser) parseArrayJoinClause() (*ast.ArrayJoinClause, error) {
 		p.advance() // Consume comma
 	}
 	return clause, nil
+}
+
+// isOrderByAll reports whether the current token is the ALL of ClickHouse's
+// ORDER BY ALL (sort by all selected columns), as opposed to the start of an
+// expression: it is followed by ASC, DESC, NULLS, a comma or the end of the
+// clause.
+func (p *Parser) isOrderByAll() bool {
+	if !p.isType(models.TokenTypeAll) || p.dialect != string(keywords.DialectClickHouse) {
+		return false
+	}
+	switch p.peekToken().Token.Type {
+	case models.TokenTypeAsc, models.TokenTypeDesc, models.TokenTypeComma, models.TokenTypeSemicolon,
+		models.TokenTypeEOF, models.TokenTypeRParen, models.TokenTypeLimit, models.TokenTypeOffset:
+		return true
+	}
+	return equalsUpper(p.peekToken().Token.Value, "NULLS")
 }

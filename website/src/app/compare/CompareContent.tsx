@@ -1,46 +1,54 @@
-'use client';
-
 import Link from 'next/link';
 import { FadeIn } from '@/components/ui/FadeIn';
 import { GlassCard } from '@/components/ui/GlassCard';
 import { Button } from '@/components/ui/Button';
+import { PROJECT } from '@/data/metrics';
+import { COMPETITOR_PAGES } from './competitors';
 
 /* ------------------------------------------------------------------ */
 /*  Data                                                               */
 /* ------------------------------------------------------------------ */
 
-const LIBRARIES = ['GoSQLX', 'pg_query_go', 'vitess-sqlparser', 'sqlparser (xwb1989)'] as const;
+const LIBRARIES = [
+  { label: 'GoSQLX', slug: null },
+  { label: 'pg_query_go', slug: 'pg-query-go' },
+  { label: 'vitess-sqlparser', slug: 'vitess-sqlparser' },
+  { label: 'sqlparser (xwb1989)', slug: 'xwb1989-sqlparser' },
+  { label: 'TiDB parser', slug: 'tidb-parser' },
+  { label: 'SQLFluff (Python)', slug: 'sqlfluff' },
+] as const;
+
+// Build-time guard: every per-competitor page must have a column in this table.
+for (const page of COMPETITOR_PAGES) {
+  if (!LIBRARIES.some((lib) => lib.slug === page.slug)) {
+    throw new Error(`Compare table has no column for competitor page "${page.slug}"`);
+  }
+}
+
+/** Shown where the claim has not been assessed for that tool. */
+const NA = '\u2014';
+
+type Cell = string | boolean;
 
 type FeatureRow = {
   feature: string;
-  values: [string | boolean, string | boolean, string | boolean, string | boolean];
+  values: [Cell, Cell, Cell, Cell, Cell, Cell];
 };
 
 const FEATURES: FeatureRow[] = [
-  { feature: 'Language',              values: ['Go',     'Go (C via CGo)', 'Go',   'Go'] },
-  { feature: 'Ops/sec',              values: ['1.38M+', '~340K',          '~560K', '~220K'] },
-  { feature: 'Memory/op',            values: ['~800B',  '~12KB',          '~4KB',  '~2KB'] },
-  { feature: 'Zero-copy',            values: [true,  false, false, false] },
-  { feature: 'Dialects',             values: ['8',   '1 (PostgreSQL)', '1 (MySQL)', '1 (MySQL)'] },
-  { feature: 'CGo required',         values: [false, true,  false, false] },
-  { feature: 'WASM support',         values: [true,  false, false, false] },
-  { feature: 'SQL injection detection', values: [true,  false, false, false] },
-  { feature: 'MCP server',           values: [true,  false, false, false] },
-  { feature: 'SQL formatting',       values: [true,  false, false, false] },
-  { feature: 'SQL linting (30 rules)', values: [true,  false, false, false] },
-  { feature: 'LSP server',           values: [true,  false, false, false] },
-  { feature: 'Thread-safe',          values: [true,  true,  true,  true] },
-  { feature: 'Active maintenance',   values: [true,  true,  true,  false] },
+  { feature: 'Language',              values: ['Go',     'Go (C via CGo)', 'Go',   'Go', 'Go', 'Python'] },
+  { feature: 'Zero-copy',            values: [true,  false, false, false, NA, NA] },
+  { feature: 'Dialects',             values: [String(PROJECT.dialectCount),   '1 (PostgreSQL)', '1 (MySQL)', '1 (MySQL)', '1 (MySQL)', 'Many'] },
+  { feature: 'Pure Go (no CGo)',     values: [true,  false, true,  true, true, NA] },
+  { feature: 'WASM support',         values: [true,  false, false, false, NA, NA] },
+  { feature: 'SQL injection detection', values: [true,  false, false, false, false, NA] },
+  { feature: 'MCP server',           values: [true,  false, false, false, false, NA] },
+  { feature: 'SQL formatting',       values: [true,  false, false, false, NA, true] },
+  { feature: 'SQL linting',           values: [`Yes (${PROJECT.lintRuleCount} rules)`, false, false, false, false, 'Yes (own rule set)'] },
+  { feature: 'LSP server',           values: [true,  false, false, false, false, NA] },
+  { feature: 'Thread-safe',          values: [true,  true,  true,  true, NA, NA] },
+  { feature: 'Active maintenance',   values: [true,  true,  true,  false, true, true] },
 ];
-
-const PERF_BARS = [
-  { name: 'GoSQLX',            ops: 1_380_000, label: '1.38M ops/sec', accent: true },
-  { name: 'vitess-sqlparser',  ops: 560_000,   label: '560K ops/sec',  accent: false },
-  { name: 'pg_query_go',       ops: 340_000,   label: '340K ops/sec',  accent: false },
-  { name: 'sqlparser (xwb1989)', ops: 220_000, label: '220K ops/sec',  accent: false },
-];
-
-const MAX_OPS = PERF_BARS[0].ops;
 
 /* ------------------------------------------------------------------ */
 /*  Icons                                                              */
@@ -54,13 +62,14 @@ function CheckIcon() {
       viewBox="0 0 20 20"
       fill="none"
       xmlns="http://www.w3.org/2000/svg"
+      className="text-ok"
       aria-label="Yes"
       role="img"
     >
-      <circle cx="10" cy="10" r="10" fill="rgba(34,197,94,0.15)" />
+      <circle cx="10" cy="10" r="10" style={{ fill: "color-mix(in srgb, currentColor 15%, transparent)" }} />
       <path
         d="M6 10.5L8.5 13L14 7.5"
-        stroke="#22c55e"
+        stroke="currentColor"
         strokeWidth="2"
         strokeLinecap="round"
         strokeLinejoin="round"
@@ -77,13 +86,14 @@ function XIcon() {
       viewBox="0 0 20 20"
       fill="none"
       xmlns="http://www.w3.org/2000/svg"
+      className="text-fg-subtle"
       aria-label="No"
       role="img"
     >
-      <circle cx="10" cy="10" r="10" fill="rgba(113,113,122,0.15)" />
+      <circle cx="10" cy="10" r="10" style={{ fill: "color-mix(in srgb, currentColor 15%, transparent)" }} />
       <path
         d="M7 7L13 13M13 7L7 13"
-        stroke="#71717a"
+        stroke="currentColor"
         strokeWidth="2"
         strokeLinecap="round"
         strokeLinejoin="round"
@@ -98,7 +108,20 @@ function XIcon() {
 
 function CellValue({ value }: { value: string | boolean }) {
   if (typeof value === 'boolean') {
-    return value ? <CheckIcon /> : <XIcon />;
+    return (
+      <span className="inline-flex items-center gap-1.5">
+        {value ? <CheckIcon /> : <XIcon />}
+        <span className="text-xs text-fg-muted">{value ? 'Yes' : 'No'}</span>
+      </span>
+    );
+  }
+  if (value === NA) {
+    return (
+      <span>
+        <span aria-hidden="true">{NA}</span>
+        <span className="sr-only">Not assessed</span>
+      </span>
+    );
   }
   return <span>{value}</span>;
 }
@@ -114,11 +137,11 @@ export function CompareContent() {
       <section className="section-padding pt-24 pb-16 text-center">
         <div className="container-width">
           <FadeIn>
-            <h1 className="text-4xl font-bold tracking-tight text-white">
+            <h1 className="text-4xl font-bold tracking-tight text-fg">
               GoSQLX vs The Competition
             </h1>
-            <p className="mt-4 text-lg text-zinc-400 max-w-2xl mx-auto">
-              See how GoSQLX compares to other Go SQL parsing libraries
+            <p className="mt-4 text-lg text-fg-muted max-w-2xl mx-auto">
+              See how GoSQLX compares to other SQL parsing libraries and tools
             </p>
           </FadeIn>
         </div>
@@ -131,13 +154,13 @@ export function CompareContent() {
             <GlassCard className="p-0 overflow-x-auto" hover={false}>
               <table className="w-full text-sm">
                 <thead>
-                  <tr className="border-b border-white/[0.06]">
-                    <th className="text-left px-5 py-4 text-zinc-400 font-medium">Feature</th>
-                    {LIBRARIES.map((lib) => (
+                  <tr className="border-b border-fg/[0.06]">
+                    <th className="text-left px-5 py-4 text-fg-muted font-medium">Feature</th>
+                    {LIBRARIES.map(({ label: lib }) => (
                       <th
                         key={lib}
                         className={`px-5 py-4 text-center font-medium ${
-                          lib === 'GoSQLX' ? 'text-white' : 'text-zinc-400'
+                          lib === 'GoSQLX' ? 'text-fg' : 'text-fg-muted'
                         }`}
                       >
                         {lib}
@@ -150,17 +173,17 @@ export function CompareContent() {
                     <tr
                       key={row.feature}
                       className={
-                        i < FEATURES.length - 1 ? 'border-b border-white/[0.04]' : ''
+                        i < FEATURES.length - 1 ? 'border-b border-fg/[0.04]' : ''
                       }
                     >
-                      <td className="px-5 py-3.5 text-zinc-300 font-medium whitespace-nowrap">
+                      <td className="px-5 py-3.5 text-fg-muted font-medium whitespace-nowrap">
                         {row.feature}
                       </td>
                       {row.values.map((val, j) => (
                         <td
                           key={`${row.feature}-${j}`}
                           className={`px-5 py-3.5 text-center ${
-                            j === 0 ? 'text-white' : 'text-zinc-400'
+                            j === 0 ? 'text-fg' : 'text-fg-muted'
                           }`}
                         >
                           <span className="inline-flex justify-center">
@@ -173,60 +196,44 @@ export function CompareContent() {
                 </tbody>
               </table>
             </GlassCard>
+            <p className="mt-3 text-xs text-fg-subtle">
+              {NA} means not assessed for that tool. SQLFluff is a Python linter and formatter, not a Go parser,
+              so it is listed for feature context only and has no benchmark figures.
+            </p>
           </FadeIn>
         </div>
       </section>
 
-      {/* Performance Comparison */}
+      {/* Performance comparison lives on /benchmarks/, fed by the harness JSON (#673) */}
       <section className="section-padding pb-16">
         <div className="container-width">
-          <FadeIn delay={0.2}>
-            <h2 className="text-2xl font-bold text-white mb-2">Performance Comparison</h2>
-            <p className="text-sm text-zinc-400 mb-8">
-              Operations per second parsing a standard SELECT query (higher is better)
-            </p>
-            <GlassCard className="p-6 sm:p-8" hover={false}>
-              <div className="space-y-6">
-                {PERF_BARS.map((bar) => {
-                  const pct = Math.round((bar.ops / MAX_OPS) * 100);
-                  return (
-                    <div key={bar.name}>
-                      <div className="flex items-baseline justify-between mb-2">
-                        <span
-                          className={`text-sm font-medium ${
-                            bar.accent ? 'text-white' : 'text-zinc-400'
-                          }`}
-                        >
-                          {bar.name}
-                        </span>
-                        <span
-                          className={`text-sm font-mono ${
-                            bar.accent ? 'text-green-400' : 'text-zinc-500'
-                          }`}
-                        >
-                          {bar.label}
-                        </span>
-                      </div>
-                      <div className="h-3 w-full rounded-full bg-white/[0.04]">
-                        <div
-                          className={`h-3 rounded-full transition-all duration-700 ${
-                            bar.accent
-                              ? 'bg-gradient-to-r from-green-500 to-emerald-400'
-                              : 'bg-zinc-600'
-                          }`}
-                          style={{ width: `${pct}%` }}
-                        />
-                      </div>
-                    </div>
-                  );
-                })}
-              </div>
-              <p className="mt-6 text-xs text-zinc-500">
-                Benchmarked on Apple Silicon with Go 1.26+, object pooling enabled, race detector off.
-                Results averaged over 5 runs.
-              </p>
-            </GlassCard>
-          </FadeIn>
+          <p className="text-sm text-fg-muted">
+            For measured, reproducible performance numbers against pg_query_go, Vitess, TiDB and
+            xwb1989/sqlparser, with hardware, Go version and pinned library versions, see the{' '}
+            <Link href="/benchmarks/#competitors" className="text-accent underline underline-offset-2">
+              competitor benchmarks
+            </Link>
+            .
+          </p>
+        </div>
+      </section>
+
+      {/* Per-competitor alternative pages (#675) */}
+      <section className="section-padding pb-16">
+        <div className="container-width">
+          <h2 className="text-2xl font-bold text-fg mb-4">Compare one library in detail</h2>
+          <ul className="grid gap-3 sm:grid-cols-2">
+            {COMPETITOR_PAGES.map((c) => (
+              <li key={c.slug}>
+                <Link
+                  href={`/compare/${c.slug}/`}
+                  className="text-accent underline underline-offset-2"
+                >
+                  GoSQLX vs {c.short}
+                </Link>
+              </li>
+            ))}
+          </ul>
         </div>
       </section>
 
@@ -235,12 +242,12 @@ export function CompareContent() {
         <div className="container-width text-center">
           <FadeIn delay={0.3}>
             <GlassCard className="p-10" hover={false}>
-              <h2 className="text-2xl font-bold text-white">
-                Ready to switch to the fastest Go SQL parser?
+              <h2 className="text-2xl font-bold text-fg">
+                Ready to try GoSQLX?
               </h2>
-              <p className="mt-3 text-zinc-400 max-w-xl mx-auto">
+              <p className="mt-3 text-fg-muted max-w-xl mx-auto">
                 Get started in under a minute with a single{' '}
-                <code className="font-mono text-xs bg-white/[0.06] px-1.5 py-0.5 rounded">
+                <code className="font-mono text-xs text-fg bg-fg/[0.06] px-1.5 py-0.5 rounded">
                   go get
                 </code>{' '}
                 command.

@@ -28,11 +28,44 @@ type QueryExpression interface {
 // SetOperation represents set operations (UNION, EXCEPT, INTERSECT) between two statements.
 // It supports the ALL modifier (e.g., UNION ALL) and proper left-associative parsing.
 // Phase 2 Complete: Full parser support with left-associative precedence.
+//
+// LeftParenthesized and RightParenthesized record that an operand was written
+// in its own parentheses, as in (SELECT 1) UNION (SELECT 2). Renderers emit
+// those parentheses because they can change the meaning: A EXCEPT (B UNION C)
+// groups differently from A EXCEPT B UNION C, and in
+// A UNION (B ORDER BY x LIMIT n) the ORDER BY/LIMIT applies to B only.
+// Renderers also parenthesize an operand that is itself a *SetOperation
+// whenever standard precedence (INTERSECT binds tighter than UNION and
+// EXCEPT) would otherwise regroup it; see SetOperandNeedsParens.
+//
+// The parser applies that precedence, so A UNION B INTERSECT C is
+// A UNION (B INTERSECT C) with the INTERSECT in Right. SQLite and Oracle
+// give all set operators equal precedence and build a left-deep tree.
 type SetOperation struct {
 	Left     Statement
 	Operator string // UNION, EXCEPT, INTERSECT
 	Right    Statement
 	All      bool // UNION ALL vs UNION
+	// LeftParenthesized reports that Left was written as "(query)".
+	LeftParenthesized bool
+	// LeftWithHoisted reports that the WITH clause of Left's first SELECT was
+	// written before the parenthesized Left ("WITH c AS (...) (A UNION B)
+	// INTERSECT C"), so it scopes over the whole set operation; see
+	// HoistLeadingWith.
+	LeftWithHoisted bool
+	// RightParenthesized reports that Right was written as "(query)".
+	RightParenthesized bool
+	// Tail holds an ORDER BY / LIMIT / OFFSET / FETCH that follows the whole
+	// operation when it cannot be stored on the last SELECT (see QueryTail);
+	// nil otherwise.
+	Tail *QueryTail
+	// Distinct reports an explicit DISTINCT quantifier (UNION DISTINCT,
+	// INTERSECT DISTINCT). It means the same as no quantifier.
+	Distinct bool
+	// Minus reports that an EXCEPT was written with the Oracle / Snowflake
+	// synonym MINUS. Operator is still EXCEPT; renderers write MINUS unless
+	// the target dialect is known not to accept it.
+	Minus bool
 }
 
 func (s *SetOperation) statementNode()       {}
@@ -45,6 +78,9 @@ func (s SetOperation) Children() []Node {
 	}
 	if s.Right != nil {
 		nodes = append(nodes, s.Right)
+	}
+	if s.Tail != nil {
+		nodes = append(nodes, s.Tail)
 	}
 	return nodes
 }
@@ -144,27 +180,83 @@ type SelectStatement struct {
 	Offset    *int
 	Fetch     *FetchClause    // SQL-99 FETCH FIRST/NEXT clause (F861, F862)
 	For       *ForClause      // Row-level locking clause (SQL:2003, PostgreSQL, MySQL)
+	Settings  []QuerySetting  // ClickHouse trailing SETTINGS name = value, ... (query-level settings)
 	Pos       models.Location // Source position of the SELECT keyword (1-based line and column)
+
+	// Extras holds the rarer dialect-specific clauses (select modifiers,
+	// INTO, INTERPOLATE, LIMIT BY, FOR JSON/XML, OPTION hints, FORMAT); nil
+	// when the statement has none of them. See SelectExtras.
+	Extras *SelectExtras
 }
 
 func (s *SelectStatement) statementNode()       {}
 func (s *SelectStatement) queryExpressionNode() {}
 func (s SelectStatement) TokenLiteral() string  { return "SELECT" }
 
+// Children returns the statement's child nodes in source order. The slice is
+// sized up front, and value-typed children (From, Joins, Windows, OrderBy) are
+// returned as pointers into this statement's slices: the receiver is a copy,
+// but its slice headers share the parser-owned backing arrays, so mutations
+// through these pointers reach the AST and nothing is heap-copied (#557).
 func (s SelectStatement) Children() []Node {
-	children := make([]Node, 0)
+	n := len(s.DistinctOnColumns) + len(s.Columns) + len(s.From) + len(s.Joins) +
+		len(s.GroupBy) + len(s.Windows) + len(s.OrderBy)
+	if s.With != nil {
+		n++
+	}
+	if s.Sample != nil {
+		n++
+	}
+	if s.PrewhereClause != nil {
+		n++
+	}
+	if s.Where != nil {
+		n++
+	}
+	if s.Having != nil {
+		n++
+	}
+	if s.Qualify != nil {
+		n++
+	}
+	if s.Fetch != nil {
+		n++
+	}
+	if s.For != nil {
+		n++
+	}
+	if s.StartWith != nil {
+		n++
+	}
+	if s.ConnectBy != nil {
+		n++
+	}
+	n += len(s.Settings)
+	children := make([]Node, 0, n)
 	if s.With != nil {
 		children = append(children, s.With)
 	}
-	children = append(children, nodifyExpressions(s.DistinctOnColumns)...)
-	children = append(children, nodifyExpressions(s.Columns)...)
-	for _, from := range s.From {
-		from := from // G601: Create local copy to avoid memory aliasing
-		children = append(children, &from)
+	if s.Top != nil {
+		children = append(children, s.Top)
 	}
-	for _, join := range s.Joins {
-		join := join // G601: Create local copy to avoid memory aliasing
-		children = append(children, &join)
+	for _, e := range s.DistinctOnColumns {
+		children = append(children, e)
+	}
+	for _, e := range s.Columns {
+		children = append(children, e)
+	}
+	for i := range s.From {
+		children = append(children, &s.From[i])
+	}
+	for i := range s.Joins {
+		children = append(children, &s.Joins[i])
+	}
+	if s.ArrayJoin != nil {
+		for i := range s.ArrayJoin.Elements {
+			if e := s.ArrayJoin.Elements[i].Expr; e != nil {
+				children = append(children, e)
+			}
+		}
 	}
 	if s.Sample != nil {
 		children = append(children, s.Sample)
@@ -175,20 +267,20 @@ func (s SelectStatement) Children() []Node {
 	if s.Where != nil {
 		children = append(children, s.Where)
 	}
-	children = append(children, nodifyExpressions(s.GroupBy)...)
+	for _, e := range s.GroupBy {
+		children = append(children, e)
+	}
 	if s.Having != nil {
 		children = append(children, s.Having)
 	}
 	if s.Qualify != nil {
 		children = append(children, s.Qualify)
 	}
-	for _, window := range s.Windows {
-		window := window // G601: Create local copy to avoid memory aliasing
-		children = append(children, &window)
+	for i := range s.Windows {
+		children = append(children, &s.Windows[i])
 	}
-	for _, orderBy := range s.OrderBy {
-		orderBy := orderBy // G601: Create local copy to avoid memory aliasing
-		children = append(children, &orderBy)
+	for i := range s.OrderBy {
+		children = append(children, &s.OrderBy[i])
 	}
 	if s.Fetch != nil {
 		children = append(children, s.Fetch)
@@ -202,7 +294,12 @@ func (s SelectStatement) Children() []Node {
 	if s.ConnectBy != nil {
 		children = append(children, s.ConnectBy)
 	}
-	return children
+	for i := range s.Settings {
+		if v := s.Settings[i].Value; v != nil {
+			children = append(children, v)
+		}
+	}
+	return s.appendSelectExtChildren(children)
 }
 
 // InsertStatement represents an INSERT SQL statement
@@ -217,38 +314,75 @@ type InsertStatement struct {
 	OnConflict     *OnConflict
 	OnDuplicateKey *UpsertClause   // MySQL: ON DUPLICATE KEY UPDATE
 	Pos            models.Location // Source position of the INSERT keyword (1-based line and column)
+	// DefaultValues marks INSERT INTO t DEFAULT VALUES (no Columns, Values or Query).
+	DefaultValues bool
+	// SetSyntax marks the MySQL/MariaDB INSERT INTO t SET col = expr, ... form.
+	// The assignments are stored as Columns plus a single Values row
+	// (Columns[i] = Values[0][i]); renderers emit SET when the shapes match.
+	SetSyntax bool
+	// Extras holds the dialect-specific INSERT clauses
+	// (modifiers, OVERRIDING, row alias, OUTPUT INTO, RETURNING INTO,
+	// ClickHouse SETTINGS / FUNCTION / FORMAT, Oracle INSERT ALL/FIRST).
+	Extras *InsertDialectFields
 }
 
 func (i *InsertStatement) statementNode()      {}
 func (i InsertStatement) TokenLiteral() string { return "INSERT" }
 
 func (i InsertStatement) Children() []Node {
-	children := make([]Node, 0)
+	n := len(i.Columns) + len(i.Output) + len(i.Returning)
+	for _, row := range i.Values {
+		n += len(row)
+	}
+	if i.With != nil {
+		n++
+	}
+	if i.Query != nil {
+		n++
+	}
+	if i.OnConflict != nil {
+		n++
+	}
+	if i.OnDuplicateKey != nil {
+		n++
+	}
+	children := make([]Node, 0, n)
 	if i.With != nil {
 		children = append(children, i.With)
 	}
-	children = append(children, nodifyExpressions(i.Columns)...)
-	children = append(children, nodifyExpressions(i.Output)...)
+	for _, e := range i.Columns {
+		children = append(children, e)
+	}
+	for _, e := range i.Output {
+		children = append(children, e)
+	}
 	// Flatten multi-row values for Children()
 	for _, row := range i.Values {
-		children = append(children, nodifyExpressions(row)...)
+		for _, e := range row {
+			children = append(children, e)
+		}
 	}
 	if i.Query != nil {
 		children = append(children, i.Query)
 	}
-	children = append(children, nodifyExpressions(i.Returning)...)
+	for _, e := range i.Returning {
+		children = append(children, e)
+	}
 	if i.OnConflict != nil {
 		children = append(children, i.OnConflict)
 	}
 	if i.OnDuplicateKey != nil {
 		children = append(children, i.OnDuplicateKey)
 	}
-	return children
+	return i.DialectExtras().insertDialectChildren(children)
 }
 
 // Values represents VALUES clause
 type Values struct {
 	Rows [][]Expression
+	// RowConstructor reports the MySQL form VALUES ROW(1, 2), ROW(3, 4),
+	// used when VALUES is a query (derived table, set operand, CTE body).
+	RowConstructor bool
 }
 
 func (v *Values) statementNode()      {}
@@ -271,6 +405,14 @@ type UpdateStatement struct {
 	Where       Expression
 	Returning   []Expression
 	Pos         models.Location // Source position of the UPDATE keyword (1-based line and column)
+	// TableNameQuote and AliasQuote record the delimiters of TableName and
+	// Alias when they must be kept (see NameQuote).
+	TableNameQuote NameQuote
+	AliasQuote     NameQuote
+	// Extras holds modifiers, TOP, ONLY, extra targets, joins, OUTPUT,
+	// ORDER BY, LIMIT and RETURNING INTO; nil when the statement has none
+	// of them. See DMLTargetFields.
+	Extras *DMLTargetFields
 }
 
 // GetUpdates returns Assignments for backward compatibility.
@@ -288,19 +430,20 @@ func (u UpdateStatement) Children() []Node {
 	if u.With != nil {
 		children = append(children, u.With)
 	}
-	for _, assignment := range u.Assignments {
-		assignment := assignment // G601: Create local copy to avoid memory aliasing
-		children = append(children, &assignment)
+	for i := range u.Assignments {
+		children = append(children, &u.Assignments[i])
 	}
-	for _, from := range u.From {
-		from := from // G601: Create local copy to avoid memory aliasing
-		children = append(children, &from)
+	for i := range u.From {
+		children = append(children, &u.From[i])
 	}
 	if u.Where != nil {
 		children = append(children, u.Where)
 	}
 	children = append(children, nodifyExpressions(u.Returning)...)
-	return children
+	if u.Extras == nil {
+		return children
+	}
+	return u.Extras.dmlTargetChildren(children)
 }
 
 // CreateTableStatement represents a CREATE TABLE statement
@@ -323,28 +466,46 @@ type CreateTableStatement struct {
 	// PeriodDefinitions holds PERIOD FOR clauses for application-time or system-time periods.
 	// Example: PERIOD FOR app_time (start_col, end_col)
 	PeriodDefinitions []*PeriodDefinition
+
+	// CreateTableExtras holds AS query, LIKE, CLONE, PARTITION OF, the
+	// table kind and ClickHouse engine clauses (see ddl_objects.go).
+	CreateTableExtras
+	// NameQuote records the delimiters of Name when they must be kept
+	// (see NameQuote).
+	NameQuote NameQuote
 }
 
 func (c *CreateTableStatement) statementNode()      {}
 func (c CreateTableStatement) TokenLiteral() string { return "CREATE TABLE" }
 func (c CreateTableStatement) Children() []Node {
 	children := make([]Node, 0)
-	for _, col := range c.Columns {
-		col := col // G601: Create local copy to avoid memory aliasing
-		children = append(children, &col)
+	for i := range c.Columns {
+		children = append(children, &c.Columns[i])
 	}
-	for _, constraint := range c.Constraints {
-		constraint := constraint // G601: Create local copy to avoid memory aliasing
-		children = append(children, &constraint)
+	for i := range c.Constraints {
+		children = append(children, &c.Constraints[i])
 	}
 	if c.PartitionBy != nil {
 		children = append(children, c.PartitionBy)
 	}
-	for _, p := range c.Partitions {
-		p := p // G601: Create local copy
-		children = append(children, &p)
+	for i := range c.Partitions {
+		children = append(children, &c.Partitions[i])
 	}
-	return children
+	if c.AsQuery != nil {
+		children = append(children, c.AsQuery)
+	}
+	for _, pd := range c.PeriodDefinitions {
+		if pd == nil {
+			continue
+		}
+		for _, id := range []*Identifier{pd.Name, pd.StartCol, pd.EndCol} {
+			if id != nil {
+				children = append(children, id)
+			}
+		}
+	}
+	children = appendTableOptionChildren(children, c.Options)
+	return c.CreateTableExtras.appendChildren(children)
 }
 
 // DeleteStatement represents a DELETE SQL statement
@@ -356,6 +517,22 @@ type DeleteStatement struct {
 	Where     Expression
 	Returning []Expression
 	Pos       models.Location // Source position of the DELETE keyword (1-based line and column)
+	// From is the source table list of the multi-table form
+	// DELETE t1[, t2] FROM t1 JOIN t2 ... (MySQL, SQL Server). When set, the
+	// targets (TableName/Alias and Tables) are written before FROM.
+	From []TableReference
+	// BeforeSystemTime is the point of MariaDB's DELETE HISTORY FROM t
+	// BEFORE SYSTEM_TIME point; nil when the statement has none. DELETE
+	// HISTORY itself is the HISTORY modifier.
+	BeforeSystemTime Expression
+	// TableNameQuote and AliasQuote record the delimiters of TableName and
+	// Alias when they must be kept (see NameQuote).
+	TableNameQuote NameQuote
+	AliasQuote     NameQuote
+	// Extras holds modifiers, TOP, ONLY, extra targets, joins, OUTPUT,
+	// ORDER BY, LIMIT and RETURNING INTO; nil when the statement has none
+	// of them. See DMLTargetFields.
+	Extras *DMLTargetFields
 }
 
 func (d *DeleteStatement) statementNode()      {}
@@ -366,15 +543,23 @@ func (d DeleteStatement) Children() []Node {
 	if d.With != nil {
 		children = append(children, d.With)
 	}
-	for _, using := range d.Using {
-		using := using // G601: Create local copy to avoid memory aliasing
-		children = append(children, &using)
+	for i := range d.Using {
+		children = append(children, &d.Using[i])
+	}
+	for i := range d.From {
+		children = append(children, &d.From[i])
+	}
+	if d.BeforeSystemTime != nil {
+		children = append(children, d.BeforeSystemTime)
 	}
 	if d.Where != nil {
 		children = append(children, d.Where)
 	}
 	children = append(children, nodifyExpressions(d.Returning)...)
-	return children
+	if d.Extras == nil {
+		return children
+	}
+	return d.Extras.dmlTargetChildren(children)
 }
 
 // AlterTableStatement represents an ALTER TABLE statement.
@@ -403,9 +588,8 @@ func (a *AlterTableStatement) statementNode()      {}
 func (a AlterTableStatement) TokenLiteral() string { return "ALTER TABLE" }
 func (a AlterTableStatement) Children() []Node {
 	children := make([]Node, len(a.Actions))
-	for i, action := range a.Actions {
-		action := action // G601: Create local copy to avoid memory aliasing
-		children[i] = &action
+	for i := range a.Actions {
+		children[i] = &a.Actions[i]
 	}
 	return children
 }
@@ -440,15 +624,22 @@ type CreateIndexStatement struct {
 	Columns     []IndexColumn
 	Using       string
 	Where       Expression
+
+	// CreateIndexExtras holds the index kind, CONCURRENTLY, INCLUDE and
+	// trailing options (see ddl_objects.go).
+	CreateIndexExtras
+	// NameQuote and TableQuote record the delimiters of Name and Table
+	// when they must be kept (see NameQuote).
+	NameQuote  NameQuote
+	TableQuote NameQuote
 }
 
 func (c *CreateIndexStatement) statementNode()      {}
 func (c CreateIndexStatement) TokenLiteral() string { return "CREATE INDEX" }
 func (c CreateIndexStatement) Children() []Node {
 	children := make([]Node, 0)
-	for _, col := range c.Columns {
-		col := col // G601: Create local copy to avoid memory aliasing
-		children = append(children, &col)
+	for i := range c.Columns {
+		children = append(children, &c.Columns[i])
 	}
 	if c.Where != nil {
 		children = append(children, c.Where)
@@ -470,20 +661,48 @@ type MergeStatement struct {
 	OnCondition Expression         // The join/match condition
 	WhenClauses []*MergeWhenClause // List of WHEN clauses
 	Output      []Expression       // SQL Server OUTPUT clause columns
+	OutputInto  *OutputInto        // SQL Server OUTPUT ... INTO target
+	Returning   []Expression       // PostgreSQL 17 RETURNING list
+	// TargetAliasQuote and SourceAliasQuote record the delimiters of
+	// TargetAlias and SourceAlias when they must be kept (see NameQuote).
+	TargetAliasQuote NameQuote
+	SourceAliasQuote NameQuote
 }
 
 func (m *MergeStatement) statementNode()      {}
 func (m MergeStatement) TokenLiteral() string { return "MERGE" }
-func (m MergeStatement) Children() []Node {
-	children := []Node{&m.TargetTable, &m.SourceTable}
+
+// Children returns TargetTable, SourceTable, OnCondition, the WHEN clauses and
+// the OUTPUT columns, in that order.
+//
+// The value receiver is kept for API compatibility. Called on a value it
+// returns addresses into the receiver copy (one heap copy per call), while
+// Walk and Inspect use childrenInPlace and visit the stored fields in place
+// (#557).
+func (m MergeStatement) Children() []Node { return m.childrenInPlace() }
+
+// childrenInPlace is Children for a MergeStatement reached through a pointer:
+// TargetTable and SourceTable are returned as pointers into *m itself.
+func (m *MergeStatement) childrenInPlace() []Node {
+	n := 3 + len(m.WhenClauses) + len(m.Output)
+	if m.OnCondition != nil {
+		n++
+	}
+	children := make([]Node, 0, n)
+	children = append(children, &m.TargetTable, &m.SourceTable)
 	if m.OnCondition != nil {
 		children = append(children, m.OnCondition)
 	}
 	for _, when := range m.WhenClauses {
 		children = append(children, when)
 	}
-	children = append(children, nodifyExpressions(m.Output)...)
-	return children
+	for _, e := range m.Output {
+		children = append(children, e)
+	}
+	if m.OutputInto != nil {
+		children = append(children, m.OutputInto)
+	}
+	return append(children, nodifyExpressions(m.Returning)...)
 }
 
 // MergeWhenClause represents a WHEN clause in a MERGE statement
@@ -515,18 +734,31 @@ type MergeAction struct {
 	Columns       []string     // For INSERT: column list
 	Values        []Expression // For INSERT: value list
 	DefaultValues bool         // For INSERT: use DEFAULT VALUES
+	// Where is the Oracle action predicate: UPDATE SET ... WHERE cond or
+	// INSERT ... VALUES (...) WHERE cond.
+	Where Expression
+	// DeleteWhere is the Oracle UPDATE SET ... DELETE WHERE cond predicate.
+	DeleteWhere Expression
+	// ColumnQuotes records the delimiters of each Columns entry by index
+	// (nil when no column keeps delimiters); see NameQuote.
+	ColumnQuotes []NameQuote
 }
 
 func (a *MergeAction) expressionNode()     {}
 func (a MergeAction) TokenLiteral() string { return a.ActionType }
 func (a MergeAction) Children() []Node {
 	children := make([]Node, 0)
-	for _, set := range a.SetClauses {
-		set := set // G601: Create local copy
-		children = append(children, &set)
+	for i := range a.SetClauses {
+		children = append(children, &a.SetClauses[i])
 	}
 	for _, val := range a.Values {
 		children = append(children, val)
+	}
+	if a.Where != nil {
+		children = append(children, a.Where)
+	}
+	if a.DeleteWhere != nil {
+		children = append(children, a.DeleteWhere)
 	}
 	return children
 }
@@ -535,6 +767,9 @@ func (a MergeAction) Children() []Node {
 type SetClause struct {
 	Column string
 	Value  Expression
+	// ColumnQuote records the delimiters of Column's parts when they must
+	// be kept (see NameQuote).
+	ColumnQuote NameQuote
 }
 
 func (s *SetClause) expressionNode()     {}
@@ -556,6 +791,15 @@ type CreateViewStatement struct {
 	Columns     []string  // Optional column list
 	Query       Statement // The SELECT statement
 	WithOption  string    // PostgreSQL: WITH (CHECK OPTION | CASCADED | LOCAL)
+
+	// ViewExtras holds OR ALTER, SECURE / FORCE modifiers and WITH READ
+	// ONLY (see ddl_objects.go).
+	ViewExtras
+	// NameQuote records the delimiters of Name when they must be kept, and
+	// ColumnQuotes those of each Columns entry by index (nil when no column
+	// keeps delimiters); see NameQuote.
+	NameQuote    NameQuote
+	ColumnQuotes []NameQuote
 }
 
 func (c *CreateViewStatement) statementNode()      {}
@@ -576,15 +820,33 @@ type CreateMaterializedViewStatement struct {
 	Query       Statement // The SELECT statement
 	WithData    *bool     // nil = default, true = WITH DATA, false = WITH NO DATA
 	Tablespace  string    // Optional tablespace (PostgreSQL)
+
+	// ViewExtras holds OR REPLACE, the ClickHouse TO target, column
+	// definitions, ENGINE clauses and POPULATE, and the Oracle BUILD /
+	// REFRESH clauses (see ddl_objects.go).
+	ViewExtras
+	// OrReplace is CREATE OR REPLACE MATERIALIZED VIEW.
+	OrReplace bool
+	// NameQuote records the delimiters of Name, and ColumnQuotes those of
+	// each Columns entry by index (nil when none keeps delimiters); see
+	// NameQuote.
+	NameQuote    NameQuote
+	ColumnQuotes []NameQuote
 }
 
 func (c *CreateMaterializedViewStatement) statementNode()      {}
 func (c CreateMaterializedViewStatement) TokenLiteral() string { return "CREATE MATERIALIZED VIEW" }
 func (c CreateMaterializedViewStatement) Children() []Node {
-	if c.Query != nil {
-		return []Node{c.Query}
+	var children []Node
+	for i := range c.ColumnDefs {
+		children = append(children, &c.ColumnDefs[i])
 	}
-	return nil
+	children = appendTableOptionChildren(children, c.EngineOptions)
+	children = appendEngineChildren(children, c.Engine)
+	if c.Query != nil {
+		children = append(children, c.Query)
+	}
+	return children
 }
 
 // RefreshMaterializedViewStatement represents a REFRESH MATERIALIZED VIEW statement
@@ -606,6 +868,13 @@ type DropStatement struct {
 	IfExists    bool
 	Names       []string // Can drop multiple objects
 	CascadeType string   // CASCADE, RESTRICT, or empty
+
+	// DropExtras holds DROP INDEX ... ON table, CONCURRENTLY, TEMPORARY,
+	// PURGE and ClickHouse ON CLUSTER / SYNC (see ddl_objects.go).
+	DropExtras
+	// NameQuotes records the delimiters of each Names entry by index (nil
+	// when none keeps delimiters); see NameQuote.
+	NameQuotes []NameQuote
 }
 
 func (d *DropStatement) statementNode()      {}
@@ -619,6 +888,12 @@ type TruncateStatement struct {
 	RestartIdentity  bool     // RESTART IDENTITY - reset sequences
 	ContinueIdentity bool     // CONTINUE IDENTITY - keep sequences (default)
 	CascadeType      string   // CASCADE, RESTRICT, or empty
+	// Storage is Oracle DROP STORAGE / REUSE STORAGE (or DROP ALL STORAGE),
+	// or empty.
+	Storage string
+	// TableQuotes records the delimiters of each Tables entry by index (nil
+	// when none keeps delimiters); see NameQuote.
+	TableQuotes []NameQuote
 }
 
 func (t *TruncateStatement) statementNode()      {}
@@ -631,6 +906,8 @@ type PragmaStatement struct {
 	Name  string // Pragma name, e.g. "table_info"
 	Arg   string // Optional: parenthesized arg, e.g. "users"
 	Value string // Optional: assigned value, e.g. "WAL"
+
+	Schema string // Optional: schema qualifier, e.g. "main" in PRAGMA main.synchronous
 }
 
 func (p *PragmaStatement) statementNode()      {}
@@ -651,11 +928,33 @@ func (s ShowStatement) Children() []Node     { return nil }
 // DescribeStatement represents MySQL DESCRIBE/DESC/EXPLAIN table commands
 type DescribeStatement struct {
 	TableName string
+
+	Keyword    string // DESCRIBE, DESC or EXPLAIN as written; "" renders DESCRIBE
+	ObjectKind string // object kind written before the name (TABLE, VIEW, STAGE, ...), upper-cased
 }
 
 func (d *DescribeStatement) statementNode()      {}
 func (d DescribeStatement) TokenLiteral() string { return "DESCRIBE" }
 func (d DescribeStatement) Children() []Node     { return nil }
+
+// ExplainStatement represents EXPLAIN / DESCRIBE / DESC applied to a
+// statement, e.g. "EXPLAIN ANALYZE SELECT ...", "EXPLAIN (FORMAT JSON) ...",
+// "EXPLAIN QUERY PLAN ..." (SQLite) or "DESCRIBE PIPELINE ..." (ClickHouse).
+// DESCRIBE of a table name is a DescribeStatement instead.
+type ExplainStatement struct {
+	Keyword   string    // EXPLAIN, DESCRIBE or DESC, upper-cased
+	Options   string    // text between the keyword and the statement, e.g. "ANALYZE VERBOSE"
+	Statement Statement // the explained statement
+}
+
+func (e *ExplainStatement) statementNode()      {}
+func (e ExplainStatement) TokenLiteral() string { return e.Keyword }
+func (e ExplainStatement) Children() []Node {
+	if e.Statement == nil {
+		return nil
+	}
+	return []Node{e.Statement}
+}
 
 // UnsupportedStatement represents a SQL statement that was parsed but not
 // fully modeled in the AST. The parser consumed and validated the tokens
@@ -679,6 +978,12 @@ type ReplaceStatement struct {
 	TableName string
 	Columns   []Expression
 	Values    [][]Expression
+	// Query is the source of REPLACE ... SELECT.
+	Query QueryExpression
+	// SetSyntax marks REPLACE t SET col = expr, ... (Columns plus one Values row).
+	SetSyntax bool
+	// Returning is the MariaDB RETURNING list.
+	Returning []Expression
 }
 
 func (r *ReplaceStatement) statementNode()      {}
@@ -689,7 +994,10 @@ func (r ReplaceStatement) Children() []Node {
 	for _, row := range r.Values {
 		children = append(children, nodifyExpressions(row)...)
 	}
-	return children
+	if r.Query != nil {
+		children = append(children, r.Query)
+	}
+	return append(children, nodifyExpressions(r.Returning)...)
 }
 
 // ── MariaDB SEQUENCE DDL (10.3+) ───────────────────────────────────────────

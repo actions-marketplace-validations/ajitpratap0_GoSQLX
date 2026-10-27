@@ -100,6 +100,11 @@ func (p *Parser) isStatementStartingKeyword() bool {
 // either past a semicolon or to a statement-starting keyword.
 func (p *Parser) synchronize() {
 	for p.currentPos < len(p.tokens) && !p.isType(models.TokenTypeEOF) {
+		// Leave GO for the statement loop so recovery preserves batch scope
+		// even when the statement immediately before it was malformed.
+		if _, ok := p.batchSeparatorEnd(p.currentPos); ok {
+			return
+		}
 		// If we hit a semicolon, consume it and stop
 		if p.isType(models.TokenTypeSemicolon) {
 			p.advance()
@@ -138,7 +143,7 @@ func ParseMultiWithRecovery(tokens []token.Token) *RecoveryResult {
 		wrapped[i] = models.WrapToken(models.Token{Type: t.Type, Value: t.Literal})
 	}
 	p := GetParser()
-	stmts, errs := p.parseWithRecovery(preprocessTokens(wrapped))
+	stmts, errs := p.parseWithRecovery(p.preprocess(wrapped))
 	return &RecoveryResult{
 		Statements: stmts,
 		Errors:     errs,
@@ -166,19 +171,22 @@ func (p *Parser) ParseWithRecovery(tokens []token.Token) ([]ast.Statement, []err
 	for i, t := range tokens {
 		wrapped[i] = models.WrapToken(models.Token{Type: t.Type, Value: t.Literal})
 	}
-	return p.parseWithRecovery(preprocessTokens(wrapped))
+	return p.parseWithRecovery(p.preprocess(wrapped))
 }
 
 // ParseWithRecoveryFromModelTokens parses tokenizer output with error recovery.
 func (p *Parser) ParseWithRecoveryFromModelTokens(tokens []models.TokenWithSpan) ([]ast.Statement, []error) {
-	return p.parseWithRecovery(preprocessTokens(tokens))
+	return p.parseWithRecovery(p.preprocess(tokens))
 }
 
 // parseWithRecovery is the internal implementation shared by both public APIs.
-// It expects a preprocessed []models.TokenWithSpan (output of preprocessTokens).
+// It expects a preprocessed []models.TokenWithSpan (output of preprocessTokens or the parser-owned preprocess buffer;
+// nothing may retain p.tokens beyond the call).
 func (p *Parser) parseWithRecovery(tokens []models.TokenWithSpan) ([]ast.Statement, []error) {
 	p.tokens = tokens
 	p.currentPos = 0
+	p.implicitEnd = 0
+	p.openBlockWork = 0
 	if len(tokens) > 0 {
 		p.currentToken = tokens[0]
 	}
@@ -192,9 +200,22 @@ func (p *Parser) parseWithRecovery(tokens []models.TokenWithSpan) ([]ast.Stateme
 			p.advance()
 			continue
 		}
+		if separator, ok := p.parseBatchSeparator(); ok {
+			statements = append(statements, separator)
+			continue
+		}
 
 		stmtStartPos := p.currentPos
 		stmt, err := p.parseStatement()
+		if err == nil {
+			// A statement that ran across a GO line is reported, and parsing
+			// resumes at that line so the batch boundary is kept.
+			if at, gerr := p.batchLineError(stmtStartPos, nil); gerr != nil {
+				errors = append(errors, gerr)
+				p.seek(at)
+				continue
+			}
+		}
 		if err != nil {
 			// Create a ParseError with position info, preserving original error
 			loc := p.currentLocation()
@@ -221,6 +242,8 @@ func (p *Parser) parseWithRecovery(tokens []models.TokenWithSpan) ([]ast.Stateme
 			// Optionally consume semicolon after statement
 			if p.isType(models.TokenTypeSemicolon) {
 				p.advance()
+			} else {
+				p.noteStatementEnd()
 			}
 		}
 	}

@@ -16,6 +16,7 @@ package parser
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"sync"
 
@@ -65,7 +66,9 @@ type TokenPosition struct {
 //	ast, err := parser.Parse(tokens)
 var parserPool = sync.Pool{
 	New: func() interface{} {
-		return &Parser{}
+		p := &Parser{}
+		p.resetDialectState()
+		return p
 	},
 }
 
@@ -111,19 +114,62 @@ func PutParser(p *Parser) {
 	}
 }
 
+// resetDialectState puts the typed dialect and its capability cache into the
+// default (dialect.Unknown) state. It is the single initialiser shared by
+// NewParser, the pool's New func and Reset, so a pooled default parser and a
+// freshly constructed one are state-identical. Allocation-free:
+// dialect.Unknown.Capabilities() returns a small struct by value.
+func (p *Parser) resetDialectState() {
+	p.dialectTyped = dialect.Unknown
+	p.capabilitiesCache = dialect.Unknown.Capabilities()
+	p.capabilitiesSet = true
+	p.rawStringLiterals = false // Unknown.StringEscape() is StringEscapeStrict.
+	p.refreshPipesMode()
+}
+
+// refreshPipesMode recomputes pipesAsOr from the dialect capabilities and the
+// PIPES_AS_CONCAT opt-in. It must run after any change to either input, so
+// the expression parser reads a single precomputed bool on its hot path.
+func (p *Parser) refreshPipesMode() {
+	p.pipesAsOr = p.capabilitiesCache.PipesAsLogicalOr && !p.pipesAsConcat
+}
+
+// maxPooledTokenBuf is the largest Parser.tokenBuf capacity (in tokens, about
+// 288 KiB at 72 B per token) that Reset keeps for reuse. Larger buffers are
+// dropped so one huge query does not pin memory in the parser pool.
+const maxPooledTokenBuf = 4096
+
 // Reset clears the parser state for reuse from the pool.
 func (p *Parser) Reset() {
-	p.tokens = p.tokens[:0]
+	// p.tokens may alias a caller-owned slice (ParseWithPositions) or
+	// tokenBuf; drop the reference rather than keeping either alive. Token
+	// values are substrings of the caller's input, so any retained token
+	// would keep the whole previous SQL string alive while the parser sits
+	// in the pool.
+	p.tokens = nil
+	if cap(p.tokenBuf) > maxPooledTokenBuf {
+		p.tokenBuf = nil
+	} else {
+		// Drop the string/Word references into the previous query text.
+		// Only [0:len) needs clearing: tokenBuf[len:cap] is always zero
+		// (see preprocess).
+		clear(p.tokenBuf)
+		p.tokenBuf = p.tokenBuf[:0]
+	}
 	p.currentPos = 0
+	p.implicitEnd = 0
+	p.openBlockWork = 0
 	p.currentToken = models.TokenWithSpan{}
 	p.depth = 0
 	p.ctx = nil
 	p.strict = false
+	p.pipesAsConcat = false
 	p.dialect = ""
 	// INVARIANT: p.dialectTyped must always equal dialect.Parse(p.dialect).
 	// Reset clears both fields in lockstep; see WithDialect for the active path.
-	p.dialectTyped = dialect.Unknown
-	p.capabilitiesCache = dialect.Capabilities{}
+	p.resetDialectState()
+	p.dmlReturning = false
+	p.inConnectBy = false
 }
 
 // currentLocation returns the source location of the current token.
@@ -147,6 +193,11 @@ func (p *Parser) currentLocation() models.Location {
 //   - Legitimate queries rarely exceed depth of 10-15
 //   - Malicious queries can reach thousands without this limit
 //
+// What counts: every nested level of parentheses, subqueries (including
+// derived tables in FROM and JOIN), CTEs, and each prefix operator (unary +
+// and -, NOT) adds one level. Chains such as NOT NOT NOT x or - - - 1 are
+// therefore limited like nested parentheses.
+//
 // Error: Exceeding this depth returns goerrors.RecursionDepthLimitError
 const MaxRecursionDepth = 100
 
@@ -165,6 +216,8 @@ const MaxRecursionDepth = 100
 //
 // Internal State:
 //   - tokens: Token stream from the tokenizer (converted to parser tokens)
+//   - tokenBuf: Parser-owned scratch buffer holding the preprocessed stream,
+//     reused across parses and scrubbed (or dropped when large) by Reset
 //   - currentPos: Current position in token stream
 //   - currentToken: Current token being examined
 //   - depth: Recursion depth counter (DoS protection via MaxRecursionDepth)
@@ -215,6 +268,25 @@ func WithDialect(newDialect string) ParserOption {
 		p.dialect = newDialect
 		p.dialectTyped = dialect.Parse(newDialect)
 		p.capabilitiesCache = p.dialectTyped.Capabilities()
+		p.capabilitiesSet = true
+		p.rawStringLiterals = p.dialectTyped.StringEscape() == dialect.StringEscapeNone
+		p.refreshPipesMode()
+	}
+}
+
+// WithPipesAsConcat mirrors the MySQL / MariaDB PIPES_AS_CONCAT SQL mode:
+// || is parsed as string concatenation instead of logical OR.
+//
+// By default the MySQL and MariaDB dialects parse || as logical OR, with OR
+// precedence, and produce the same AST as the OR keyword
+// (BinaryExpression{Operator: "OR"}), with PipesOr set so SQL() writes ||
+// back. Every other dialect, including the
+// default (no dialect), already parses || as concatenation, so this option
+// has no effect there. It may be passed before or after WithDialect.
+func WithPipesAsConcat() ParserOption {
+	return func(p *Parser) {
+		p.pipesAsConcat = true
+		p.refreshPipesMode()
 	}
 }
 
@@ -240,7 +312,11 @@ func (p *Parser) Dialect() string {
 // For dialect-aware parsing or strict mode, use NewParser with options, or call
 // ApplyOptions on a pooled instance before parsing.
 type Parser struct {
-	tokens       []models.TokenWithSpan
+	tokens []models.TokenWithSpan
+	// tokenBuf is parser-owned scratch holding the preprocessed token stream
+	// (see preprocess). It is reused across parses and never exposed to
+	// callers. INVARIANT: tokenBuf[len:cap] is always zeroed.
+	tokenBuf     []models.TokenWithSpan
 	currentPos   int
 	currentToken models.TokenWithSpan
 	depth        int             // Current recursion depth
@@ -268,6 +344,35 @@ type Parser struct {
 	// dialectTyped. It is refreshed alongside dialectTyped in WithDialect
 	// and Reset so that Capabilities() is a single struct-field read.
 	capabilitiesCache dialect.Capabilities
+	// capabilitiesSet reports whether capabilitiesCache has been populated.
+	// It is false only for a zero-value &Parser{} that never went through
+	// NewParser, GetParser, Reset or WithDialect; Capabilities() then derives
+	// the matrix from dialectTyped so the zero value is a valid parser.
+	capabilitiesSet bool
+	// dmlReturning is true while parsing an INSERT source query or an
+	// UPDATE ... FROM list, where an unquoted RETURNING starts the RETURNING
+	// clause and must not be taken as an implicit alias (#610).
+	dmlReturning bool
+	// inConnectBy is true while parsing a CONNECT BY condition, where PRIOR
+	// is a prefix operator binding to its operand (#783).
+	inConnectBy bool
+	// pipesAsConcat is the PIPES_AS_CONCAT opt-in set by WithPipesAsConcat.
+	pipesAsConcat bool
+	// pipesAsOr is true when || is logical OR: the dialect has
+	// Capabilities.PipesAsLogicalOr (MySQL, MariaDB) and pipesAsConcat is
+	// unset. Derived by refreshPipesMode; never set it directly.
+	pipesAsOr bool
+	// rawStringLiterals caches the dialect's string escape mode for each
+	// literal, avoiding repeated dialect dispatch on the expression path.
+	rawStringLiterals bool
+	// implicitEnd is one more than the token index at which a T-SQL utility
+	// statement ended without a ';' because the next statement began there
+	// (0: none). See utility_implicit_end.go.
+	implicitEnd int
+	// openBlockWork counts the tokens that block-tracking statement scans
+	// examined before running into the end of the input inside an unclosed
+	// block. It bounds that wasted work (see utilityStatementEnd).
+	openBlockWork int
 }
 
 // Deprecated: Parse is provided for backward compatibility only and is scheduled for
@@ -291,16 +396,29 @@ func (p *Parser) Parse(tokens []token.Token) (*ast.AST, error) {
 		wrapped[i] = models.WrapToken(models.Token{Type: t.Type, Value: t.Literal})
 	}
 	// Preprocessing still normalises compound tokens and keyword types.
-	preprocessed := preprocessTokens(wrapped)
-	return p.parseTokens(preprocessed)
+	return p.parseTokens(p.preprocess(wrapped))
+}
+
+// preprocess normalises tokens into the parser-owned tokenBuf and returns it.
+// The result is only valid until the next preprocess or Reset on p, so it must
+// never be handed to a caller; parse methods are not re-entrant on one Parser.
+func (p *Parser) preprocess(tokens []models.TokenWithSpan) []models.TokenWithSpan {
+	// Keep tokenBuf[len:cap] zeroed. After Reset len == 0, so this is a no-op
+	// on the pooled path; on a parser reused without Reset it scrubs the
+	// previous stream so a shorter one cannot leave stale strings in the tail.
+	clear(p.tokenBuf)
+	p.tokenBuf = preprocessTokensInto(p.tokenBuf, tokens)
+	return p.tokenBuf
 }
 
 // parseTokens is the core parsing routine. It takes a preprocessed
-// []models.TokenWithSpan (already normalised by preprocessTokens) and returns
+// []models.TokenWithSpan (already normalised by preprocessTokens or p.preprocess) and returns
 // the parsed AST.
 func (p *Parser) parseTokens(tokens []models.TokenWithSpan) (*ast.AST, error) {
 	p.tokens = tokens
 	p.currentPos = 0
+	p.implicitEnd = 0
+	p.openBlockWork = 0
 	if len(tokens) > 0 {
 		p.currentToken = tokens[0]
 	}
@@ -313,7 +431,12 @@ func (p *Parser) parseTokens(tokens []models.TokenWithSpan) (*ast.AST, error) {
 	if len(tokens) > 100 {
 		estimatedStmts = 2 // For larger inputs, allocate more
 	}
-	result.Statements = make([]ast.Statement, 0, estimatedStmts)
+	if cap(result.Statements) < estimatedStmts {
+		result.Statements = make([]ast.Statement, 0, estimatedStmts)
+	} else {
+		result.Statements = result.Statements[:0]
+	}
+	result.StatementStarts = result.StatementStarts[:0]
 
 	// Parse statements using Type (int) comparisons for speed
 	for p.currentPos < len(tokens) && !p.isType(models.TokenTypeEOF) {
@@ -326,18 +449,33 @@ func (p *Parser) parseTokens(tokens []models.TokenWithSpan) (*ast.AST, error) {
 			p.advance()
 			continue
 		}
+		start := p.currentToken.Start
+		if separator, ok := p.parseBatchSeparator(); ok {
+			result.Statements = append(result.Statements, separator)
+			result.StatementStarts = append(result.StatementStarts, start)
+			continue
+		}
 
+		startPos := p.currentPos
 		stmt, err := p.parseStatement()
+		if err == nil {
+			result.Statements = append(result.Statements, stmt)
+			result.StatementStarts = append(result.StatementStarts, start)
+		}
+		if p.IsSQLServer() { // batchLineError returns err unchanged elsewhere
+			_, err = p.batchLineError(startPos, err)
+		}
 		if err != nil {
 			// Clean up the AST on error
 			ast.ReleaseAST(result)
 			return nil, err
 		}
-		result.Statements = append(result.Statements, stmt)
 
 		// Optionally consume semicolon after statement
 		if p.isType(models.TokenTypeSemicolon) {
 			p.advance()
+		} else if !p.isType(models.TokenTypeEOF) { // noteStatementEnd has nothing to do at the end
+			p.noteStatementEnd()
 		}
 	}
 
@@ -362,8 +500,7 @@ func (p *Parser) parseTokens(tokens []models.TokenWithSpan) (*ast.AST, error) {
 // Issue #322: token_conversion.go has been removed; preprocessing is now a
 // lightweight normalisation step that works entirely with models.TokenWithSpan.
 func (p *Parser) ParseFromModelTokens(tokens []models.TokenWithSpan) (*ast.AST, error) {
-	preprocessed := preprocessTokens(tokens)
-	return p.parseTokens(preprocessed)
+	return p.parseTokens(p.preprocess(tokens))
 }
 
 // ParseFromModelTokensWithPositions is identical to ParseFromModelTokens.
@@ -376,8 +513,7 @@ func (p *Parser) ParseFromModelTokensWithPositions(tokens []models.TokenWithSpan
 
 // ParseContextFromModelTokens parses tokenizer output with context support for cancellation.
 func (p *Parser) ParseContextFromModelTokens(ctx context.Context, tokens []models.TokenWithSpan) (*ast.AST, error) {
-	preprocessed := preprocessTokens(tokens)
-	return p.parseContextTokens(ctx, preprocessed)
+	return p.parseContextTokens(ctx, p.preprocess(tokens))
 }
 
 // ParseWithPositions parses tokens with position tracking for enhanced error reporting.
@@ -471,8 +607,7 @@ func (p *Parser) ParseContext(ctx context.Context, tokens []token.Token) (*ast.A
 	for i, t := range tokens {
 		wrapped[i] = models.WrapToken(models.Token{Type: t.Type, Value: t.Literal})
 	}
-	preprocessed := preprocessTokens(wrapped)
-	return p.parseContextTokens(ctx, preprocessed)
+	return p.parseContextTokens(ctx, p.preprocess(wrapped))
 }
 
 // parseContextTokens is the core context-aware parsing routine. It takes
@@ -489,6 +624,8 @@ func (p *Parser) parseContextTokens(ctx context.Context, tokens []models.TokenWi
 
 	p.tokens = tokens
 	p.currentPos = 0
+	p.implicitEnd = 0
+	p.openBlockWork = 0
 	if len(tokens) > 0 {
 		p.currentToken = tokens[0]
 	}
@@ -501,7 +638,12 @@ func (p *Parser) parseContextTokens(ctx context.Context, tokens []models.TokenWi
 	if len(tokens) > 100 {
 		estimatedStmts = 2 // For larger inputs, allocate more
 	}
-	result.Statements = make([]ast.Statement, 0, estimatedStmts)
+	if cap(result.Statements) < estimatedStmts {
+		result.Statements = make([]ast.Statement, 0, estimatedStmts)
+	} else {
+		result.Statements = result.Statements[:0]
+	}
+	result.StatementStarts = result.StatementStarts[:0]
 
 	// Parse statements using Type (int) comparisons for speed
 	for p.currentPos < len(tokens) && !p.isType(models.TokenTypeEOF) {
@@ -519,18 +661,33 @@ func (p *Parser) parseContextTokens(ctx context.Context, tokens []models.TokenWi
 			p.advance()
 			continue
 		}
+		start := p.currentToken.Start
+		if separator, ok := p.parseBatchSeparator(); ok {
+			result.Statements = append(result.Statements, separator)
+			result.StatementStarts = append(result.StatementStarts, start)
+			continue
+		}
 
+		startPos := p.currentPos
 		stmt, err := p.parseStatement()
+		if err == nil {
+			result.Statements = append(result.Statements, stmt)
+			result.StatementStarts = append(result.StatementStarts, start)
+		}
+		if p.IsSQLServer() { // batchLineError returns err unchanged elsewhere
+			_, err = p.batchLineError(startPos, err)
+		}
 		if err != nil {
 			// Clean up the AST on error
 			ast.ReleaseAST(result)
 			return nil, err
 		}
-		result.Statements = append(result.Statements, stmt)
 
 		// Optionally consume semicolon after statement
 		if p.isType(models.TokenTypeSemicolon) {
 			p.advance()
+		} else if !p.isType(models.TokenTypeEOF) { // noteStatementEnd has nothing to do at the end
+			p.noteStatementEnd()
 		}
 	}
 
@@ -547,6 +704,7 @@ func (p *Parser) parseContextTokens(ctx context.Context, tokens []models.TokenWi
 func (p *Parser) Release() {
 	// Reset internal state to avoid memory leaks
 	p.tokens = nil
+	p.tokenBuf = nil
 	p.currentPos = 0
 	p.currentToken = models.TokenWithSpan{}
 	p.depth = 0
@@ -627,20 +785,43 @@ func (p *Parser) parseStatement() (ast.Statement, error) {
 				ss.Pos = stmtPos
 			}
 		}
-		// ClickHouse trailing SETTINGS k=v [, k=v]... on SELECT. Parse-only;
-		// the settings are consumed but not modeled on the AST.
+		// ClickHouse trailing SETTINGS k = v [, k = v]... on SELECT; stored on
+		// the (rightmost) SelectStatement (#600).
 		if p.dialect == string(keywords.DialectClickHouse) && p.isTokenMatch("SETTINGS") {
-			p.advance() // SETTINGS
-			for {
-				t := p.currentToken.Token.Type
-				if t == models.TokenTypeEOF || t == models.TokenTypeSemicolon ||
-					t == models.TokenTypeRParen {
-					break
-				}
-				p.advance()
+			if err := p.parseTrailingSelectSettings(stmt); err != nil {
+				return nil, err
 			}
 		}
 		return stmt, nil
+	case models.TokenTypeLParen:
+		// Parenthesized query expression: (SELECT 1) UNION (SELECT 2),
+		// (SELECT 1) ORDER BY 1. Any other "(" keeps the generic error.
+		switch p.peekToken().Token.Type {
+		case models.TokenTypeSelect, models.TokenTypeWith, models.TokenTypeLParen:
+		default:
+			return nil, p.expectedError("statement")
+		}
+		stmtPos := p.currentLocation()
+		q, err := p.parseParenthesizedQuery("SELECT in parenthesized query")
+		if err != nil {
+			return nil, err
+		}
+		stmt, err := p.parseSetOperationChain(q, true)
+		if err != nil {
+			return nil, err
+		}
+		if ss, ok := stmt.(*ast.SelectStatement); ok && ss.Pos.IsZero() {
+			ss.Pos = stmtPos
+		}
+		return stmt, nil
+	case models.TokenTypeValues:
+		// Stand-alone table value constructor: VALUES (1, 'a'), (2, 'b'),
+		// optionally combined with set operations.
+		v, err := p.parseValuesQuery()
+		if err != nil {
+			return nil, err
+		}
+		return p.parseSetOperationChain(v, false)
 	case models.TokenTypeInsert:
 		stmtPos := p.currentLocation()
 		p.advance()
@@ -655,6 +836,13 @@ func (p *Parser) parseStatement() (ast.Statement, error) {
 		}
 		return stmt, nil
 	case models.TokenTypeUpdate:
+		// SQL Server UPDATE STATISTICS table [index | (stats, ...)] [WITH ...]
+		// is a maintenance command, not a DML statement.
+		if p.dialect == string(keywords.DialectSQLServer) && p.atStatementBoundary() &&
+			p.utilityWord(p.currentPos+1) == "STATISTICS" {
+			stmt, _, err := p.parseVerbatimStatement("UPDATE STATISTICS")
+			return stmt, err
+		}
 		stmtPos := p.currentLocation()
 		p.advance()
 		stmt, err := p.parseUpdateStatement()
@@ -725,13 +913,13 @@ func (p *Parser) parseStatement() (ast.Statement, error) {
 		p.advance()
 		return p.parseTruncateStatement()
 	case models.TokenTypeShow:
-		p.advance()
-		return p.parseShowStatement()
+		return p.parseShowOrUtility()
 	case models.TokenTypeDescribe, models.TokenTypeExplain, models.TokenTypeDesc:
 		// DESC is the ORDER-BY sort-direction token but also a synonym for
 		// DESCRIBE at statement position (Oracle, Snowflake, MySQL).
+		keyword := strings.ToUpper(p.currentToken.Token.Value)
 		p.advance()
-		return p.parseDescribeStatement()
+		return p.parseDescribeStatement(keyword)
 	case models.TokenTypeReplace:
 		p.advance()
 		return p.parseReplaceStatement()
@@ -760,12 +948,6 @@ func (p *Parser) parseStatement() (ast.Statement, error) {
 			p.advance()
 			return p.parsePragmaStatement()
 		}
-		// Snowflake session-context switches: USE [WAREHOUSE|DATABASE|SCHEMA|ROLE] <name>.
-		// USE is not tokenized as a keyword; dispatch by value in the Snowflake dialect.
-		if p.dialect == string(keywords.DialectSnowflake) &&
-			strings.EqualFold(p.currentToken.Token.Value, "USE") {
-			return p.parseSnowflakeUseStatement()
-		}
 		// Snowflake stage operations: COPY INTO, PUT, GET, LIST, REMOVE.
 		// All tokenize as identifiers; parse-only stubs that consume the
 		// rest of the statement body.
@@ -777,38 +959,15 @@ func (p *Parser) parseStatement() (ast.Statement, error) {
 			}
 		}
 	}
+	// Utility statements (BEGIN, COMMIT, SET, USE, CALL, GRANT, ...) are
+	// dispatched by value, after every typed statement has been ruled out.
+	if stmt, ok, err := p.parseUtilityStatement(); ok {
+		return stmt, err
+	}
 	return nil, p.expectedError("statement")
 }
 
-// parseSnowflakeUseStatement parses:
-//
-//	USE [WAREHOUSE | DATABASE | SCHEMA | ROLE] <name>
-//
-// The object-kind keyword is optional (plain "USE <name>" switches the current
-// database). Returned as an UnsupportedStatement until a dedicated UseStatement
-// node is introduced.
-func (p *Parser) parseSnowflakeUseStatement() (ast.Statement, error) {
-	p.advance() // Consume USE
-	var rawParts []string
-	rawParts = append(rawParts, "USE")
-	// Optional object kind.
-	switch strings.ToUpper(p.currentToken.Token.Value) {
-	case "WAREHOUSE", "DATABASE", "SCHEMA", "ROLE":
-		rawParts = append(rawParts, strings.ToUpper(p.currentToken.Token.Value))
-		p.advance()
-	}
-	name, err := p.parseQualifiedName()
-	if err != nil {
-		return nil, p.expectedError("name after USE")
-	}
-	rawParts = append(rawParts, name)
-	stmt := ast.GetUnsupportedStatement()
-	stmt.Kind = "USE"
-	stmt.RawSQL = strings.Join(rawParts, " ")
-	return stmt, nil
-}
-
-// parseSnowflakeStageStatement parses Snowflake stage operations as stubs:
+// parseSnowflakeStageStatement parses Snowflake stage operations:
 //
 //	COPY INTO <target> FROM <source> [options]
 //	PUT file://<path> @<stage>
@@ -816,52 +975,17 @@ func (p *Parser) parseSnowflakeUseStatement() (ast.Statement, error) {
 //	LIST @<stage>   (or LS)
 //	REMOVE @<stage>/<path>
 //
-// The statement is consumed token-by-token (tracking balanced parens) until
-// ';' or EOF and returned as an UnsupportedStatement tagged with the
-// operation kind. No full AST modeling yet; follow-up work.
+// The statement is kept verbatim as a UtilityStatement tagged with the
+// operation kind; its text re-parses to the same statement.
 func (p *Parser) parseSnowflakeStageStatement(kind string) (ast.Statement, error) {
-	p.advance() // Consume leading kind token
-
-	var rawParts []string
-	rawParts = append(rawParts, kind)
-
-	// COPY INTO: consume the INTO keyword if present.
-	if kind == "COPY" && p.isType(models.TokenTypeInto) {
-		rawParts = append(rawParts, "INTO")
-		p.advance()
-	}
-
-	// Consume the rest of the statement body, capturing tokens for RawSQL.
-	depth := 0
-	for {
-		t := p.currentToken.Token.Type
-		if t == models.TokenTypeEOF {
-			break
-		}
-		if t == models.TokenTypeSemicolon && depth == 0 {
-			break
-		}
-		if p.currentToken.Token.Value != "" {
-			rawParts = append(rawParts, p.currentToken.Token.Value)
-		}
-		if t == models.TokenTypeLParen {
-			depth++
-		} else if t == models.TokenTypeRParen {
-			depth--
-		}
-		p.advance()
-	}
-	stub := ast.GetUnsupportedStatement()
-	stub.Kind = kind
-	stub.RawSQL = strings.Join(rawParts, " ")
-	return stub, nil
+	stmt, _, err := p.parseVerbatimStatement(kind)
+	return stmt, err
 }
 
 // NewParser creates a new parser with optional configuration.
 func NewParser(opts ...ParserOption) *Parser {
-	p := &Parser{
-		capabilitiesCache: dialect.Unknown.Capabilities(),
-	}
+	p := &Parser{}
+	p.resetDialectState()
 	for _, opt := range opts {
 		opt(p)
 	}
@@ -882,8 +1006,8 @@ func (p *Parser) checkStrictEmpty() error {
 		return goerrors.InvalidSyntaxError(
 			"empty statement not allowed in strict mode",
 			p.currentLocation(),
-			"provide at least one SQL statement",
-		)
+			"",
+		).WithHint("provide at least one SQL statement")
 	}
 	return nil
 }
@@ -894,8 +1018,8 @@ func (p *Parser) checkStrictEmptySemicolon() error {
 		return goerrors.InvalidSyntaxError(
 			"empty statement not allowed in strict mode",
 			p.currentLocation(),
-			"remove extra semicolons or disable strict mode",
-		)
+			"",
+		).WithHint("remove extra semicolons or disable strict mode")
 	}
 	return nil
 }
@@ -1015,7 +1139,8 @@ func (p *Parser) parseIdent() *ast.Identifier {
 		return nil
 	}
 	pos := p.currentLocation()
-	ident := &ast.Identifier{Name: p.currentToken.Token.Value, Pos: pos}
+	q := p.currentIdentQuote()
+	ident := &ast.Identifier{Name: p.currentToken.Token.Value, Pos: pos, Quoted: q == '"', QuoteStyle: q, Quotes: p.appendNamePartQuoted(0, q)}
 	p.advance()
 	return ident
 }
@@ -1027,6 +1152,16 @@ func (p *Parser) parseIdentAsString() string {
 		return ""
 	}
 	return ident.Name
+}
+
+// parseIdentAsStringQuoted is parseIdentAsString that also returns how the
+// name was delimited (see ast.NameQuote).
+func (p *Parser) parseIdentAsStringQuoted() (string, ast.NameQuote) {
+	ident := p.parseIdent()
+	if ident == nil {
+		return "", 0
+	}
+	return ident.Name, ident.Quotes
 }
 
 // parseBareWordAsString parses any word-like token (identifier or keyword) and
@@ -1053,15 +1188,6 @@ func (p *Parser) parseBareWordAsString() string {
 	return val
 }
 
-// parseObjectName parses an object name (possibly qualified)
-func (p *Parser) parseObjectName() ast.ObjectName {
-	ident := p.parseIdent()
-	if ident == nil {
-		return ast.ObjectName{}
-	}
-	return ast.ObjectName{Name: ident.Name}
-}
-
 // parseStringLiteral parses a string literal
 func (p *Parser) parseStringLiteral() string {
 	if !p.isStringLiteral() {
@@ -1072,35 +1198,51 @@ func (p *Parser) parseStringLiteral() string {
 	return value
 }
 
-// parseQualifiedName parses a potentially schema-qualified name (e.g., schema.table or db.schema.table).
-// Returns the full dotted name as a string. Supports up to 3-part names.
+// maxQualifiedNameParts caps the number of dot-separated parts in a qualified
+// object (table, view, index, schema) name. Four parts cover the longest form
+// any supported dialect accepts (SQL Server server.database.schema.table); the
+// limit matches maxColumnRefParts so object and column references agree.
+const maxQualifiedNameParts = maxColumnRefParts
+
+// errQualifiedNameTooLong is the Cause of the E2004 that parseQualifiedName
+// returns for a name with more than maxQualifiedNameParts parts.
+var errQualifiedNameTooLong = errors.New("qualified name has too many parts")
+
+// isQualifiedNameTooLong reports whether err is the part-limit error from
+// parseQualifiedName. Callers that re-report a bad name in their own words
+// ("expected table name") must pass this error through unchanged: it is raised
+// after the extra '.' is consumed, so a generic message would point at a
+// valid identifier.
+func isQualifiedNameTooLong(err error) bool {
+	return errors.Is(err, errQualifiedNameTooLong)
+}
+
+// qualifiedNameError returns err when it is the part-limit error from
+// parseQualifiedName and p.expectedError(expected) otherwise.
+func (p *Parser) qualifiedNameError(err error, expected string) error {
+	if isQualifiedNameTooLong(err) {
+		return err
+	}
+	return p.expectedError(expected)
+}
+
+// parseQualifiedName parses a possibly qualified object name (table,
+// schema.table, db.schema.table, server.db.schema.table) and returns it as a
+// dotted string. The parts are collected and joined once, so the cost is
+// linear in the input, and names with more than maxQualifiedNameParts parts
+// are rejected with E2004.
 func (p *Parser) parseQualifiedName() (string, error) {
-	if !p.isIdentifier() && !p.isNonReservedKeyword() {
-		return "", p.expectedError("identifier")
-	}
-	name := p.currentToken.Token.Value
-	p.advance()
-
-	// Check for schema.table or db.schema.table
-	for p.isType(models.TokenTypePeriod) {
-		p.advance() // Consume .
-		if !p.isIdentifier() && !p.isNonReservedKeyword() {
-			return "", p.expectedError("identifier after .")
-		}
-		name = name + "." + p.currentToken.Token.Value
-		p.advance()
-	}
-
-	return name, nil
+	name, _, err := p.parseQualifiedNameQuoted()
+	return name, err
 }
 
 // Accepts IDENT or non-reserved keywords that can be used as table names
 func (p *Parser) parseTableReference() (*ast.TableReference, error) {
-	name, err := p.parseQualifiedName()
+	name, q, err := p.parseTableNameQuoted()
 	if err != nil {
 		return nil, err
 	}
-	return &ast.TableReference{Name: name}, nil
+	return &ast.TableReference{Name: name, NameQuote: q}, nil
 }
 
 // isNonReservedKeyword checks if current token is a non-reserved keyword
@@ -1111,6 +1253,13 @@ func (p *Parser) isNonReservedKeyword() bool {
 	// the generic TokenTypeKeyword.
 	switch p.currentToken.Token.Type {
 	case models.TokenTypeTarget, models.TokenTypeSource, models.TokenTypeMatched:
+		return true
+	case models.TokenTypeOwner, models.TokenTypeUrl, models.TokenTypeMember,
+		models.TokenTypeConnector, models.TokenTypePolicy, models.TokenTypeUntil,
+		models.TokenTypeValid, models.TokenTypeDcproperties, models.TokenTypeNologin,
+		models.TokenTypeNocreatedb, models.TokenTypeNocreaterole, models.TokenTypeNosuperuser:
+		// Role-option words (ALTER ... OWNER TO, VALID UNTIL) are keyword
+		// tokens only so those statements can match them by type.
 		return true
 	case models.TokenTypeTable, models.TokenTypeIndex, models.TokenTypeView,
 		models.TokenTypeKey, models.TokenTypeColumn, models.TokenTypeDatabase,
@@ -1126,6 +1275,10 @@ func (p *Parser) isNonReservedKeyword() bool {
 		case "TARGET", "SOURCE", "MATCHED", "VALUE", "NAME", "TYPE", "STATUS",
 			"TABLES", "DATABASES":
 			return true
+		case "FINAL":
+			// A table modifier only in ClickHouse; a plain name elsewhere
+			// (dbt's WITH final AS (...) SELECT * FROM final).
+			return !p.IsClickHouse()
 		}
 	}
 	return false
@@ -1150,6 +1303,11 @@ func (p *Parser) isOraclePseudoColumn2(name string) bool {
 // keyword that starts a named window clause (SQL:2003). Must not be consumed
 // as a table alias.
 func (p *Parser) isWindowClauseKeyword() bool {
+	return len(p.currentToken.Token.Value) >= len("WINDOW") && p.isWindowClauseKeywordAt()
+}
+
+// isWindowClauseKeywordAt is isWindowClauseKeyword past its inline screen (a matching word is at least as long as WINDOW).
+func (p *Parser) isWindowClauseKeywordAt() bool {
 	return p.isIdentifier() && strings.EqualFold(p.currentToken.Token.Value, "WINDOW")
 }
 
@@ -1160,12 +1318,104 @@ func (p *Parser) isSettingsKeyword() bool {
 		p.isTokenMatch("SETTINGS")
 }
 
+// isReturningKeyword reports whether the current token is an unquoted
+// RETURNING keyword (any case). Quoted identifiers named returning are names,
+// not the keyword: quoting is the only way to use a keyword as an identifier.
+func (p *Parser) isReturningKeyword() bool {
+	t := p.currentToken.Token.Type
+	return (t == models.TokenTypeReturning || t == models.TokenTypeIdentifier) && p.isReturningKeywordAt()
+}
+
+// isReturningKeywordAt is isReturningKeyword past its inline screen (RETURNING is a keyword or identifier token).
+func (p *Parser) isReturningKeywordAt() bool {
+	if p.isType(models.TokenTypeReturning) {
+		return true
+	}
+	return p.isType(models.TokenTypeIdentifier) &&
+		strings.EqualFold(p.currentToken.Token.Value, "RETURNING") &&
+		!p.isQuotedIdentifierToken()
+}
+
+// isQuotedIdentifierToken reports whether the current identifier token was
+// written with delimiters. Bracket identifiers record Token.Quote = '['; the
+// tokenizer leaves Quote zero for backtick identifiers, so a source span wider
+// than the value also counts as quoted. Tokens without spans (Start == End)
+// are treated as unquoted.
+func (p *Parser) isQuotedIdentifierToken() bool {
+	tok := p.currentToken
+	if tok.Token.Quote != 0 {
+		return true
+	}
+	return tok.Start.Line == tok.End.Line && tok.End.Column-tok.Start.Column > len(tok.Token.Value)
+}
+
+// isDMLReturningKeyword reports whether the current token is RETURNING inside
+// an INSERT source query or UPDATE ... FROM list, where it starts the
+// statement's RETURNING clause rather than naming an alias (#610).
+//
+// A RETURNING list cannot begin with a join keyword (including ON and USING),
+// a clause keyword, a comma, a dot, a closing parenthesis or the end of the
+// statement, nor with any clause that may follow a table reference in the
+// current dialect, so when one of those follows, the token is an ordinary
+// alias (FROM s JOIN r returning ON ..., FROM s returning LEFT JOIN ...), as
+// it is in dialects that do not reserve the word.
+func (p *Parser) isDMLReturningKeyword() bool {
+	return p.dmlReturning && p.isDMLReturningKeywordAt()
+}
+
+// isDMLReturningKeywordAt is isDMLReturningKeyword past its inline screen (only inside an INSERT source or UPDATE FROM).
+func (p *Parser) isDMLReturningKeywordAt() bool {
+	if !p.dmlReturning || !p.isReturningKeyword() {
+		return false
+	}
+	next := p.peekToken().Token.Type
+	if next.IsJoinKeyword() {
+		return false
+	}
+	switch next {
+	case models.TokenTypeComma, models.TokenTypePeriod, models.TokenTypeRParen,
+		models.TokenTypeEOF, models.TokenTypeSemicolon,
+		models.TokenTypeWhere, models.TokenTypeGroup, models.TokenTypeHaving,
+		models.TokenTypeOrder, models.TokenTypeLimit, models.TokenTypeOffset,
+		models.TokenTypeFetch, models.TokenTypeFor, models.TokenTypeWith,
+		models.TokenTypeUnion, models.TokenTypeExcept, models.TokenTypeIntersect:
+		return false
+	}
+	return !p.nextStartsTableClause()
+}
+
+// nextStartsTableClause reports whether the token after the current one
+// starts a dialect-specific clause that may follow a table reference (WINDOW,
+// QUALIFY, PIVOT, START WITH / CONNECT BY, SAMPLE, MATCH_RECOGNIZE, time
+// travel, ClickHouse FINAL / PREWHERE / ARRAY JOIN / SETTINGS, MINUS). It
+// evaluates the same dialect-gated predicates that guard FROM aliases, one
+// token ahead, and restores the parser position before returning.
+func (p *Parser) nextStartsTableClause() bool {
+	savedPos, savedTok := p.currentPos, p.currentToken
+	p.advance()
+	defer func() { p.currentPos, p.currentToken = savedPos, savedTok }()
+	if p.isWindowClauseKeyword() || p.isQualifyKeyword() || p.isMinusSetOp() ||
+		p.isPivotKeyword() || p.isUnpivotKeyword() || p.isMariaDBClauseStart() ||
+		p.isSampleKeyword() || p.isMatchRecognizeKeyword() ||
+		p.isSnowflakeTimeTravelStart() || p.isSettingsKeyword() {
+		return true
+	}
+	return p.dialect == string(keywords.DialectClickHouse) &&
+		(p.isTokenMatch("FINAL") || p.isTokenMatch("PREWHERE") ||
+			(p.isType(models.TokenTypeArray) && p.peekToken().Token.Type == models.TokenTypeJoin))
+}
+
 // canBeAlias checks if current token can be used as an alias.
 // Aliases can be IDENT, double-quoted identifiers, or certain non-reserved keywords,
 // but NOT contextual clause keywords that would be consumed as aliases by mistake
 // (e.g. MINUS in Snowflake/Oracle, QUALIFY in Snowflake/BigQuery, WINDOW).
 func (p *Parser) canBeAlias() bool {
-	if p.isMinusSetOp() || p.isQualifyKeyword() || p.isWindowClauseKeyword() || p.isSettingsKeyword() {
+	// Neither isIdentifier nor isNonReservedKeyword holds at an operand end,
+	// such as the "," or FROM after a select item.
+	if p.atOperandEnd() {
+		return false
+	}
+	if p.isMinusSetOp() || p.isQualifyKeyword() || p.isWindowClauseKeyword() || p.isSettingsKeyword() || p.isDMLReturningKeyword() || p.isSelectExtClauseStart() || p.isTSQLStatementStart() {
 		return false
 	}
 	return p.isIdentifier() || p.isNonReservedKeyword()
@@ -1208,7 +1458,7 @@ func (p *Parser) isJoinKeyword() bool {
 		(p.isType(models.TokenTypeAny) || p.isType(models.TokenTypeAll)) {
 		return true
 	}
-	return false
+	return p.isExtJoinStart()
 }
 
 // parseWithStatement parses a WITH statement (Common Table Expression).

@@ -117,7 +117,7 @@ func (r *RedundantOrderByInCTERule) Analyze(stmt ast.Statement) []Suggestion {
 			continue
 		}
 		// ORDER BY without LIMIT/FETCH/TOP is redundant in a CTE
-		hasLimit := cteQuery.Limit != nil || cteQuery.Fetch != nil || cteQuery.Top != nil
+		hasLimit := cteQuery.Limit != nil || cteQuery.DialectExtras().LimitExpr != nil || cteQuery.Fetch != nil || cteQuery.Top != nil
 		if len(cteQuery.OrderBy) > 0 && !hasLimit {
 			suggestions = append(suggestions, Suggestion{
 				RuleID:   r.ID(),
@@ -176,6 +176,10 @@ func containsCastExprInWhere(expr ast.Expression) bool {
 		return containsCastExprInWhere(v.Left) || containsCastExprInWhere(v.Right)
 	case *ast.UnaryExpression:
 		return containsCastExprInWhere(v.Expr)
+	case *ast.ParenthesizedExpression:
+		return containsCastExprInWhere(v.Expr)
+	case *ast.FieldAccessExpression:
+		return containsCastExprInWhere(v.Expr)
 	}
 	return false
 }
@@ -216,6 +220,9 @@ func (r *OrToInConversionRule) Analyze(stmt ast.Statement) []Suggestion {
 // if all equality conditions in the OR chain reference the same column.
 // Returns ("", 0) if conditions are on different columns or the pattern is not matched.
 func collectOrEqualityColumn(expr ast.Expression) (string, int) {
+	if paren, ok := expr.(*ast.ParenthesizedExpression); ok {
+		return collectOrEqualityColumn(paren.Expr)
+	}
 	bin, ok := expr.(*ast.BinaryExpression)
 	if !ok {
 		return "", 0
@@ -289,6 +296,10 @@ func containsNotInSubquery(expr ast.Expression) bool {
 		return containsNotInSubquery(v.Left) || containsNotInSubquery(v.Right)
 	case *ast.UnaryExpression:
 		return containsNotInSubquery(v.Expr)
+	case *ast.ParenthesizedExpression:
+		return containsNotInSubquery(v.Expr)
+	case *ast.FieldAccessExpression:
+		return containsNotInSubquery(v.Expr)
 	}
 	return false
 }
@@ -312,7 +323,7 @@ func (r *MissingLimitRule) Analyze(stmt ast.Statement) []Suggestion {
 	if !ok {
 		return nil
 	}
-	hasLimit := sel.Limit != nil || sel.Fetch != nil || sel.Top != nil
+	hasLimit := sel.Limit != nil || sel.DialectExtras().LimitExpr != nil || sel.Fetch != nil || sel.Top != nil
 	if len(sel.OrderBy) > 0 && !hasLimit {
 		return []Suggestion{{
 			RuleID:       r.ID(),
@@ -395,6 +406,10 @@ func markAliasUsed(expr ast.Expression, aliases map[string]bool) {
 		markAliasUsed(v.Left, aliases)
 		markAliasUsed(v.Right, aliases)
 	case *ast.UnaryExpression:
+		markAliasUsed(v.Expr, aliases)
+	case *ast.ParenthesizedExpression:
+		markAliasUsed(v.Expr, aliases)
+	case *ast.FieldAccessExpression:
 		markAliasUsed(v.Expr, aliases)
 	case *ast.FunctionCall:
 		for _, arg := range v.Arguments {

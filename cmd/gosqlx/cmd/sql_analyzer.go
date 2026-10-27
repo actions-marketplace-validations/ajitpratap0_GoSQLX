@@ -227,8 +227,8 @@ func (a *SQLAnalyzer) analyzeDeleteStatement(stmt *ast.DeleteStatement) {
 func (a *SQLAnalyzer) analyzeJoinClause(join *ast.JoinClause) {
 	a.joinCount++
 
-	// Check for JOIN without ON condition
-	if join.Condition == nil {
+	// Check for JOIN without ON condition (USING counts as a condition)
+	if join.Condition == nil && len(join.Using) == 0 {
 		a.hasCartesian = true
 		a.addPerformanceIssue("JOIN_WITHOUT_CONDITION", "HIGH",
 			"JOIN without ON condition creates cartesian product",
@@ -507,6 +507,9 @@ func (a *SQLAnalyzer) buildQueryInfo(astObj *ast.AST, sql string) QueryInfo {
 
 	for _, stmt := range astObj.Statements {
 		switch stmt.(type) {
+		case *ast.BatchSeparator:
+			// A GO line is a client directive, not a statement.
+			continue
 		case *ast.SelectStatement:
 			stmtTypes = append(stmtTypes, "SELECT")
 		case *ast.InsertStatement:
@@ -535,7 +538,7 @@ func (a *SQLAnalyzer) buildQueryInfo(astObj *ast.AST, sql string) QueryInfo {
 	return QueryInfo{
 		Size:           size,
 		Lines:          lines,
-		StatementCount: len(astObj.Statements),
+		StatementCount: len(stmtTypes),
 		StatementTypes: stmtTypes,
 	}
 }

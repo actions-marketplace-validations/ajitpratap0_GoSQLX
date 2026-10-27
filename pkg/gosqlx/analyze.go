@@ -66,7 +66,7 @@ func Analyze(sql string) (*AnalysisResult, error) {
 	tkz := tokenizer.GetTokenizer()
 	defer tokenizer.PutTokenizer(tkz)
 
-	tokens, err := tkz.Tokenize([]byte(sql))
+	tokens, err := tkz.TokenizeString(sql)
 	if err != nil {
 		return nil, fmt.Errorf("tokenization failed: %w", err)
 	}
@@ -78,6 +78,10 @@ func Analyze(sql string) (*AnalysisResult, error) {
 	if err != nil {
 		return nil, fmt.Errorf("parsing failed: %w", err)
 	}
+	// The tree is pooled on return, so analyzeStatement and
+	// classifyQueryComplexity must not retain AST node references (they copy
+	// strings and ints only).
+	defer ast.ReleaseAST(tree)
 
 	var suggestions []AnalysisSuggestion
 

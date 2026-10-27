@@ -1,36 +1,31 @@
-# GoSQLX
-
 <div align="center">
 
-<img src="https://raw.githubusercontent.com/ajitpratap0/GoSQLX/main/.github/logo.png" alt="GoSQLX Logo" width="180"/>
+<img src=".github/assets/logo.png" alt="GoSQLX: a gopher mascot with a magnifying glass, a database and a rising arrow" width="240">
 
-### Parse SQL at the speed of Go
+# GoSQLX
 
-[![Go Version](https://img.shields.io/badge/Go-1.26+-00ADD8?style=for-the-badge&logo=go)](https://go.dev)
-[![Release](https://img.shields.io/github/v/release/ajitpratap0/GoSQLX?style=for-the-badge&color=orange)](https://github.com/ajitpratap0/GoSQLX/releases)
-[![License](https://img.shields.io/badge/License-Apache--2.0-blue.svg?style=for-the-badge)](LICENSE)
-[![PRs Welcome](https://img.shields.io/badge/PRs-welcome-brightgreen.svg?style=for-the-badge)](http://makeapullrequest.com)
+**Pure-Go SQL parser, formatter, linter and security scanner for 8 dialects.**
 
-[![Website](https://img.shields.io/badge/gosqlx.dev-Website-blue?style=for-the-badge&logo=google-chrome)](https://gosqlx.dev)
-[![VS Code](https://img.shields.io/visual-studio-marketplace/v/ajitpratap0.gosqlx?style=for-the-badge&logo=visual-studio-code&label=VS%20Code)](https://marketplace.visualstudio.com/items?itemName=ajitpratap0.gosqlx)
-[![MCP](https://img.shields.io/badge/MCP-Remote%20Server-blue?style=for-the-badge&logo=cloud)](https://mcp.gosqlx.dev/health)
-[![Glama MCP Server](https://glama.ai/mcp/servers/ajitpratap0/GoSQLX/badges/score.svg)](https://glama.ai/mcp/servers/ajitpratap0/GoSQLX)
-[![Lint Action](https://img.shields.io/badge/Lint%20Action-GitHub-blue?style=for-the-badge&logo=github)](https://github.com/marketplace/actions/gosqlx-lint-action)
+[![CI](https://img.shields.io/github/actions/workflow/status/ajitpratap0/GoSQLX/test.yml?branch=main&label=CI&style=flat-square)](https://github.com/ajitpratap0/GoSQLX/actions/workflows/test.yml)
+[![Go Reference](https://img.shields.io/badge/pkg.go.dev-reference-007d9c?style=flat-square&logo=go&logoColor=white)](https://pkg.go.dev/github.com/ajitpratap0/GoSQLX)
+[![Release](https://img.shields.io/github/v/release/ajitpratap0/GoSQLX?style=flat-square)](https://github.com/ajitpratap0/GoSQLX/releases)
+[![License](https://img.shields.io/github/license/ajitpratap0/GoSQLX?style=flat-square)](LICENSE)
+[![OpenSSF Scorecard](https://img.shields.io/ossf-scorecard/github.com/ajitpratap0/GoSQLX?style=flat-square&label=OpenSSF%20Scorecard)](https://securityscorecards.dev/viewer/?uri=github.com/ajitpratap0/GoSQLX)
 
-[![Tests](https://img.shields.io/github/actions/workflow/status/ajitpratap0/GoSQLX/test.yml?branch=main&label=Tests&style=flat-square)](https://github.com/ajitpratap0/GoSQLX/actions)
-[![Go Report](https://goreportcard.com/badge/github.com/ajitpratap0/GoSQLX?style=flat-square)](https://goreportcard.com/report/github.com/ajitpratap0/GoSQLX)
-[![GoDoc](https://pkg.go.dev/badge/github.com/ajitpratap0/GoSQLX?style=flat-square)](https://pkg.go.dev/github.com/ajitpratap0/GoSQLX)
-[![Stars](https://img.shields.io/github/stars/ajitpratap0/GoSQLX?style=social)](https://github.com/ajitpratap0/GoSQLX)
-[![OpenSSF Scorecard](https://api.securityscorecards.dev/projects/github.com/ajitpratap0/GoSQLX/badge)](https://securityscorecards.dev/viewer/?uri=github.com/ajitpratap0/GoSQLX)
+**[Playground](https://gosqlx.dev/playground/)** &nbsp;·&nbsp; **[Docs](https://gosqlx.dev/docs/)** &nbsp;·&nbsp; **[Benchmarks](https://gosqlx.dev/benchmarks/)** &nbsp;·&nbsp; **[VS Code](https://marketplace.visualstudio.com/items?itemName=ajitpratap0.gosqlx)** &nbsp;·&nbsp; **[MCP server](#mcp-server)**
 
 <br/>
 
-**[🌐 Try the Playground](https://gosqlx.dev/playground/)** &nbsp;·&nbsp; **[📖 Read the Docs](https://gosqlx.dev/docs/)** &nbsp;·&nbsp; **[🚀 Get Started](docs/GETTING_STARTED.md)** &nbsp;·&nbsp; **[📊 Benchmarks](https://gosqlx.dev/benchmarks/)**
-
-<br/>
-
-| **1.38M+ ops/sec** | **<1μs latency** | **85% SQL-99** | **8 dialects** | **0 race conditions** |
+<!-- metrics:start -->
+| **~2.9M parses/sec†** | **349 ns parse latency†** | **~80–85% SQL-99 (est.)** | **8 dialects** | **0 race conditions** |
 |:---:|:---:|:---:|:---:|:---:|
+
+<sub>† Parse stage only (pre-tokenized input to AST), `SELECT id, name FROM users`, Apple M4, Go 1.27, median of 20 runs of `BenchmarkPerformanceBaseline`. Complex queries take longer (see `performance_baselines.json`). Reproduce: `go test -run ^$ -bench BenchmarkPerformanceBaseline -benchmem -count=20 ./pkg/sql/parser/`.</sub>
+<!-- metrics:end -->
+
+<br/>
+
+<img src=".github/assets/demo.gif" alt="Terminal demo: gosqlx validate, format and lint on one query, then the WASM playground" width="720">
 
 </div>
 
@@ -38,16 +33,7 @@
 
 ## What is GoSQLX?
 
-GoSQLX is a **production-ready SQL parsing SDK** for Go. It tokenizes, parses, and generates ASTs from SQL with zero-copy optimizations and intelligent object pooling - handling **1.38M+ operations per second** with sub-microsecond latency.
-
-```go
-// v1.15+ recommended entry point: ParseTree returns an opaque Tree,
-// so you don't need to import pkg/sql/ast just to get started.
-tree, _ := gosqlx.ParseTree(ctx, "SELECT u.name, COUNT(*) FROM users u JOIN orders o ON u.id = o.user_id GROUP BY u.name",
-    gosqlx.WithDialect("postgresql"))
-fmt.Println("Tables:", tree.Tables())
-fmt.Println(tree.Format(gosqlx.WithIndent(2), gosqlx.WithUppercaseKeywords(true)))
-```
+GoSQLX is a **production-ready SQL parsing SDK** for Go. It tokenizes, parses, and generates ASTs from SQL with zero-copy optimizations and intelligent object pooling - parsing a simple SELECT in about <!-- metrics-inline:start -->**349 ns (~2.9M parses/sec)**<!-- metrics-inline:end -->.
 
 ### Why GoSQLX?
 
@@ -58,122 +44,145 @@ fmt.Println(tree.Format(gosqlx.WithIndent(2), gosqlx.WithUppercaseKeywords(true)
 
 <br/>
 
-## Get Started in 60 Seconds
+## Install
+
+### Go library
 
 ```bash
 go get github.com/ajitpratap0/GoSQLX
 ```
+
+### CLI
+
+```bash
+go install github.com/ajitpratap0/GoSQLX/cmd/gosqlx@latest
+```
+
+### VS Code
+
+```bash
+code --install-extension ajitpratap0.gosqlx
+```
+
+The extension bundles the binary, so there is no extra setup. [Learn more](https://gosqlx.dev/vscode/).
+
+### MCP server
+
+```bash
+claude mcp add --transport http gosqlx https://mcp.gosqlx.dev/mcp
+```
+
+7 SQL tools in Claude, Cursor, or any MCP client. [MCP guide](https://gosqlx.dev/docs/integrations/mcp/).
+
+**Claude Code plugin** (skills, slash commands, SQL reviewer agent): `/plugin marketplace add ajitpratap0/GoSQLX` then `/plugin install gosqlx@gosqlx` - [details](plugins/gosqlx/README.md).
+
+**ChatGPT app**: add `https://mcp.gosqlx.dev/mcp` as a connector in developer mode for an interactive analysis widget - [details](integrations/chatgpt/README.md).
+
+[![MCP](https://img.shields.io/badge/MCP-Remote%20Server-blue?style=flat-square)](https://mcp.gosqlx.dev/health)
+[![Glama MCP Server](https://glama.ai/mcp/servers/ajitpratap0/GoSQLX/badges/score.svg)](https://glama.ai/mcp/servers/ajitpratap0/GoSQLX)
+
+### GitHub Action
+
+```yaml
+- uses: ajitpratap0/GoSQLX@v1
+  with:
+    files: '**/*.sql'
+    validate: true
+```
+
+<br/>
+
+## Quick start
+
+Source: [`examples/readme_quickstart/main.go`](examples/readme_quickstart/main.go), compiled in CI against HEAD and the latest release.
 
 ```go
 package main
 
 import (
-    "fmt"
-    "github.com/ajitpratap0/GoSQLX/pkg/gosqlx"
+	"context"
+	"errors"
+	"fmt"
+	"log"
+
+	"github.com/ajitpratap0/GoSQLX/pkg/gosqlx"
+	"github.com/ajitpratap0/GoSQLX/pkg/sql/ast"
 )
 
 func main() {
-    ctx := context.Background()
+	ctx := context.Background()
 
-    // ParseTree (v1.15+) is the recommended entry point. It returns an
-    // opaque handle with built-in helpers — no need to import pkg/sql/ast.
-    tree, err := gosqlx.ParseTree(ctx, "SELECT id, name FROM users WHERE active = true",
-        gosqlx.WithDialect("postgresql"))
-    if err != nil {
-        // Sentinel errors work with errors.Is
-        if errors.Is(err, gosqlx.ErrSyntax) {
-            log.Fatalf("syntax error: %v", err)
-        }
-        log.Fatal(err)
-    }
-    fmt.Println("Tables:", tree.Tables())
-    fmt.Println(tree.Format(gosqlx.WithIndent(2), gosqlx.WithUppercaseKeywords(true)))
+	// ParseTree is the recommended entry point. It returns an
+	// opaque handle with built-in helpers.
+	tree, err := gosqlx.ParseTree(ctx, "SELECT id, name FROM users WHERE active = true",
+		gosqlx.WithDialect("postgresql"))
+	if err != nil {
+		// Sentinel errors work with errors.Is
+		if errors.Is(err, gosqlx.ErrSyntax) {
+			log.Fatalf("syntax error: %v", err)
+		}
+		log.Fatal(err)
+	}
+	fmt.Println("Tables:", tree.Tables())
+	fmt.Println(tree.Format(gosqlx.WithIndent(2), gosqlx.WithUppercaseKeywords(true)))
 
-    // Walk the AST — typed walkers avoid the type-assertion dance:
-    tree.WalkSelects(func(s *ast.SelectStatement) bool {
-        fmt.Printf("  SELECT with %d columns\n", len(s.Columns))
-        return true
-    })
+	// Walk the AST - typed walkers avoid the type-assertion dance:
+	tree.WalkSelects(func(s *ast.SelectStatement) bool {
+		fmt.Printf("  SELECT with %d columns\n", len(s.Columns))
+		return true
+	})
 
-    // The legacy Parse/Format/Validate API still works for v1.x code.
-    // See docs/MIGRATION.md for the Tree migration guide.
+	// The legacy Parse/Format/Validate API still works for v1.x code.
+	// See docs/MIGRATION.md for the Tree migration guide.
 }
 ```
 
-<br/>
+Output:
 
-## Install Everywhere
-
-<table>
-<tr>
-<td width="50%">
-
-### 📦 Go Library
-```bash
-go get github.com/ajitpratap0/GoSQLX
+```text
+Tables: [users]
+SELECT id, name
+FROM users
+WHERE active = true
+  SELECT with 2 columns
 ```
 
-### 🖥️ CLI Tool
-```bash
-go install github.com/ajitpratap0/GoSQLX/cmd/gosqlx@latest
-gosqlx validate "SELECT * FROM users"
-gosqlx format query.sql
-gosqlx lint query.sql
-```
+Formatting turns one-line SQL into a readable query:
 
-</td>
-<td width="50%">
-
-### 💻 VS Code Extension
-```bash
-code --install-extension ajitpratap0.gosqlx
-```
-Bundles the binary - zero setup. [Learn more →](https://gosqlx.dev/vscode/)
-
-### 🤖 MCP Server (AI Integration)
-```bash
-claude mcp add --transport http gosqlx \
-  https://mcp.gosqlx.dev/mcp
-```
-7 SQL tools in Claude, Cursor, or any MCP client. [Guide →](https://gosqlx.dev/docs/mcp_guide/)
-
-</td>
-</tr>
-</table>
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset=".github/assets/format-before-after-dark.png">
+  <img src=".github/assets/format-before-after.png" alt="Before: one-line lowercase SQL. After gosqlx format: SELECT, FROM, INNER JOIN, WHERE, GROUP BY, HAVING, ORDER BY and LIMIT each on their own line" width="900">
+</picture>
 
 <br/>
 
-## Features at a Glance
+## Features
 
-<table>
-<tr>
-<td align="center" width="33%"><h3>⚡ Parser</h3>Zero-copy tokenizer<br/>Recursive descent parser<br/>Full AST generation<br/>Multi-dialect engine</td>
-<td align="center" width="33%"><h3>🛡️ Analysis</h3>SQL injection scanner<br/>30 lint rules (L001–L030)<br/>20 optimizer rules<br/>Metadata extraction</td>
-<td align="center" width="33%"><h3>🔧 Tooling</h3>AST-based formatter<br/>Query transforms API<br/>VS Code extension<br/>GitHub Action</td>
-</tr>
-<tr>
-<td align="center"><h3>🌐 Multi-Dialect</h3>PostgreSQL · MySQL · MariaDB<br/>SQL Server · Oracle<br/>SQLite · Snowflake · ClickHouse</td>
-<td align="center"><h3>🤖 AI-Ready</h3>MCP server (7 tools)<br/>Public remote endpoint<br/>Streamable HTTP</td>
-<td align="center"><h3>🧪 Battle-Tested</h3>20K+ concurrent ops<br/>Zero race conditions<br/>~85% SQL-99 compliance</td>
-</tr>
-</table>
+<picture>
+  <img src=".github/assets/architecture.svg" alt="Architecture: SQL bytes go through the tokenizer to TokenWithSpan, the parser builds an AST, and the formatter, linter, security scanner, transpiler and fingerprinter consume it" width="900">
+</picture>
+
+- **[Parser](https://gosqlx.dev/docs/concepts/architecture/)** - zero-copy tokenizer, recursive descent parser and full AST generation.
+- **[Analysis](https://gosqlx.dev/docs/reference/linting-rules/)** - SQL injection scanner, 30 lint rules (L001-L030), 20 optimizer rules and metadata extraction.
+- **[Tooling](https://gosqlx.dev/docs/cli-guide/)** - AST-based formatter, query transforms API, VS Code extension and GitHub Action.
+- **[Syntax highlighting](docs/HIGHLIGHTING.md)** - dialect-aware highlighting for terminals (ANSI), HTML/CSS, JSON spans, LSP semantic tokens and WASM; `gosqlx highlight query.sql` or `gosqlx.HighlightANSI(sql)`.
+- **[Multi-dialect](https://gosqlx.dev/docs/reference/sql-compatibility/)** - 8 dialects with dedicated grammar support: PostgreSQL, MySQL, MariaDB, SQL Server, Oracle, SQLite, Snowflake, ClickHouse. The `--dialect` flag and `WithDialect` accept 11 names: those 8 (`postgresql`, `mysql`, `mariadb`, `sqlserver`, `oracle`, `sqlite`, `snowflake`, `clickhouse`) plus `generic`, `bigquery` and `redshift`. BigQuery and Redshift have no dialect-specific keyword set (they use the generic keywords) and only capability-gated grammar, such as BigQuery's `QUALIFY`, `PIVOT`/`UNPIVOT`, `UNNEST` in `FROM` and `(struct).field` access.
+- **[AI-ready](https://gosqlx.dev/docs/integrations/mcp/)** - MCP server with 7 tools, public remote endpoint, Streamable HTTP.
+- **[Tested](https://gosqlx.dev/docs/reference/sql-compatibility/)** - race-detector clean in CI, ~80-85% SQL-99 (estimated).
 
 <br/>
 
 ## Documentation
 
-| | Resource | Description |
-|---|---|---|
-| 🌐 | **[gosqlx.dev](https://gosqlx.dev)** | Website with interactive playground |
-| 🚀 | **[Getting Started](https://gosqlx.dev/docs/getting_started/)** | Parse your first SQL in 5 minutes |
-| 📖 | **[Usage Guide](https://gosqlx.dev/docs/usage_guide/)** | Comprehensive patterns and examples |
-| 📄 | **[API Reference](https://gosqlx.dev/docs/api_reference/)** | Complete API documentation |
-| 🖥️ | **[CLI Guide](https://gosqlx.dev/docs/cli_guide/)** | Command-line tool reference |
-| 🌍 | **[SQL Compatibility](https://gosqlx.dev/docs/sql_compatibility/)** | Dialect support matrix |
-| 🤖 | **[MCP Guide](https://gosqlx.dev/docs/mcp_guide/)** | AI assistant integration |
-| 🏗️ | **[Architecture](https://gosqlx.dev/docs/architecture/)** | System design deep-dive |
-| 📊 | **[Benchmarks](https://gosqlx.dev/benchmarks/)** | Performance data and methodology |
-| 📝 | **[Release Notes](https://gosqlx.dev/blog/)** | What's new in each version |
+- **[Getting Started](https://gosqlx.dev/docs/getting-started/)** - parse your first SQL in 5 minutes
+- **[Usage Guide](https://gosqlx.dev/docs/usage-guide/)** - comprehensive patterns and examples
+- **[API Reference](https://gosqlx.dev/docs/reference/api/)** - complete API documentation
+- **[CLI Guide](https://gosqlx.dev/docs/cli-guide/)** - command-line tool reference
+- **[SQL Compatibility](https://gosqlx.dev/docs/reference/sql-compatibility/)** - dialect support matrix
+- **[MCP Guide](https://gosqlx.dev/docs/integrations/mcp/)** - AI assistant integration
+- **[Architecture](https://gosqlx.dev/docs/concepts/architecture/)** - system design deep-dive
+- **[Benchmarks](https://gosqlx.dev/benchmarks/)** - performance data and methodology
+- **[Changelog](CHANGELOG.md)** - what changed in each version
 
 <br/>
 
@@ -191,33 +200,13 @@ task check    # fmt → vet → lint → test (with race detection)
 3. **Run `task check`** - must pass before PR
 4. **Open a PR** - we review within 24 hours
 
-📋 [Contributing Guide](CONTRIBUTING.md) · 📜 [Code of Conduct](CODE_OF_CONDUCT.md) · 🏛️ [Governance](GOVERNANCE.md)
-
-<br/>
-
-## Who's Using GoSQLX?
-
-GoSQLX is downloaded and cloned by developers worldwide -- 595 unique cloners in just 14 days. If you're using GoSQLX in your project or organization, we'd love to hear about it!
-
-| Project / Company | Use Case |
-|---|---|
-| *Your project here* | [Add yourself via PR](https://github.com/ajitpratap0/GoSQLX/edit/main/README.md) or [tell us in Discussions](https://github.com/ajitpratap0/GoSQLX/discussions) |
-
-Using GoSQLX at work? Building something cool with it? Share your story in [GitHub Discussions](https://github.com/ajitpratap0/GoSQLX/discussions) -- it helps the community grow and motivates continued development.
+[Contributing Guide](CONTRIBUTING.md) · [Code of Conduct](CODE_OF_CONDUCT.md) · [Governance](GOVERNANCE.md)
 
 <br/>
 
 ## Community
 
-<div align="center">
-
-**Got questions? Ideas? Found a bug?**
-
-<a href="https://github.com/ajitpratap0/GoSQLX/discussions"><img src="https://img.shields.io/badge/💬_Discussions-Ask_&_Share-purple?style=for-the-badge" alt="Discussions"></a>
-<a href="https://github.com/ajitpratap0/GoSQLX/issues/new/choose"><img src="https://img.shields.io/badge/🐛_Issues-Report_&_Request-red?style=for-the-badge" alt="Issues"></a>
-<a href="https://gosqlx.dev/blog/"><img src="https://img.shields.io/badge/📝_Blog-Release_Notes-green?style=for-the-badge" alt="Blog"></a>
-
-</div>
+Questions or ideas: [Discussions](https://github.com/ajitpratap0/GoSQLX/discussions). Found a bug or want a feature: [Issues](https://github.com/ajitpratap0/GoSQLX/issues/new/choose).
 
 <br/>
 
@@ -229,12 +218,6 @@ Apache License 2.0 - see [LICENSE](LICENSE) for details.
 
 <div align="center">
 
-<sub>Built with ❤️ by the GoSQLX community</sub>
-
-**[gosqlx.dev](https://gosqlx.dev)** · **[Playground](https://gosqlx.dev/playground/)** · **[Docs](https://gosqlx.dev/docs/)** · **[MCP Server](https://mcp.gosqlx.dev/mcp)** · **[VS Code](https://marketplace.visualstudio.com/items?itemName=ajitpratap0.gosqlx)**
-
-<br/>
-
-If GoSQLX helps your project, consider giving it a ⭐
+**[gosqlx.dev](https://gosqlx.dev)** · **[Playground](https://gosqlx.dev/playground/)** · **[Docs](https://gosqlx.dev/docs/)** · **[MCP Server](https://gosqlx.dev/docs/integrations/mcp/)** · **[VS Code](https://marketplace.visualstudio.com/items?itemName=ajitpratap0.gosqlx)**
 
 </div>

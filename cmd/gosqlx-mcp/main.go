@@ -22,6 +22,14 @@
 //	GOSQLX_MCP_HOST        bind host (default: 127.0.0.1)
 //	GOSQLX_MCP_PORT        bind port (default: 8080)
 //	GOSQLX_MCP_AUTH_TOKEN  bearer token; empty disables auth
+//	GOSQLX_MCP_OPENAI_APPS_CHALLENGE  ChatGPT app domain-verification token
+//	GOSQLX_MCP_TRUSTED_PROXY_HEADER   trusted client-IP header (e.g. CF-Connecting-IP)
+//	GOSQLX_MCP_TRUSTED_PROXY_HOPS     trusted proxies appending to X-Forwarded-For
+//	GOSQLX_MCP_TRUSTED_PROXY_SECRET_HEADER  header carrying the proxy shared secret
+//	GOSQLX_MCP_TRUSTED_PROXY_SECRET   shared secret; forwarded IPs are trusted only
+//	                                  on requests that carry it
+//
+// Pass --stdio to serve MCP over stdin/stdout instead of HTTP.
 //
 // # Usage
 //
@@ -32,17 +40,31 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"log"
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
 	"github.com/ajitpratap0/GoSQLX/pkg/gosqlx"
 	gosqlxmcp "github.com/ajitpratap0/GoSQLX/pkg/mcp"
 	mcpserver "github.com/mark3labs/mcp-go/server"
+)
+
+// HTTP server limits. See runHTTP for why there is no Read/WriteTimeout.
+const (
+	readHeaderTimeout = 10 * time.Second
+	idleTimeout       = 120 * time.Second
+	maxHeaderBytes    = 32 << 10 // 32KB
+	// otherBodyTimeout bounds request-body reads on routes other than /mcp,
+	// which never read a body. net/http drains an unread body (up to 256KB)
+	// before replying, so without a deadline a trickled body holds the
+	// connection open forever. /mcp sets its own deadline in the rate limiter.
+	otherBodyTimeout = 30 * time.Second
 )
 
 func main() {
@@ -88,21 +110,7 @@ func runHTTP() error {
 
 	srv := gosqlxmcp.New(cfg)
 
-	// Build handler chain: MCP → auth → rate limiter
-	handler := gosqlxmcp.RateLimitMiddleware(srv.Handler())
-
-	mux := http.NewServeMux()
-	mux.Handle("/mcp", handler)
-	mux.Handle("/mcp/", handler)
-	mux.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		fmt.Fprintf(w, `{"status":"ok","version":"%s","tools":7}`, gosqlx.Version)
-	})
-
-	httpSrv := &http.Server{
-		Addr:    cfg.Addr(),
-		Handler: mux,
-	}
+	httpSrv := newHTTPServer(cfg, srv)
 
 	go func() {
 		<-ctx.Done()
@@ -111,9 +119,106 @@ func runHTTP() error {
 		_ = httpSrv.Shutdown(shutdownCtx)
 	}()
 
-	log.Printf("gosqlx-mcp: listening on %s (auth=%v)\n", cfg.Addr(), cfg.AuthEnabled())
+	log.Printf("gosqlx-mcp: listening on %s (auth=%v, client-ip=%s)\n", cfg.Addr(), cfg.AuthEnabled(), clientIPSource(cfg))
+	if msg := sharedClientIPWarning(cfg); msg != "" {
+		log.Print(msg)
+	}
 	if err := httpSrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 		return fmt.Errorf("server error: %w", err)
 	}
 	return nil
+}
+
+// newHTTPServer builds the http.Server for runHTTP.
+//
+// No ReadTimeout/WriteTimeout: they would cut off long-lived GET (SSE)
+// streams. POST bodies get their own read deadline in the rate-limit
+// middleware; IdleTimeout closes idle keep-alive connections.
+func newHTTPServer(cfg *gosqlxmcp.Config, srv *gosqlxmcp.Server) *http.Server {
+	return &http.Server{
+		Addr:              cfg.Addr(),
+		Handler:           withBodyDeadline(newMux(cfg, srv), otherBodyTimeout),
+		ReadHeaderTimeout: readHeaderTimeout,
+		IdleTimeout:       idleTimeout,
+		MaxHeaderBytes:    maxHeaderBytes,
+	}
+}
+
+// withBodyDeadline sets a read deadline of timeout on every request outside
+// /mcp, so slow or stalled bodies sent to /health, the challenge route or an
+// unknown path cannot keep connections open. /mcp is left alone: its POST
+// bodies get a deadline in the rate limiter and its GET (SSE) streams must
+// not be cut off.
+func withBodyDeadline(next http.Handler, timeout time.Duration) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/mcp" && !strings.HasPrefix(r.URL.Path, "/mcp/") {
+			_ = http.NewResponseController(w).SetReadDeadline(time.Now().Add(timeout))
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+// clientIPSource describes where rate limiting takes the client IP from. It
+// names the secret header when one gates the forwarded address, but never
+// the secret itself.
+func clientIPSource(cfg *gosqlxmcp.Config) string {
+	var src string
+	switch {
+	case cfg.TrustedProxyHeader != "":
+		src = cfg.TrustedProxyHeader
+	case cfg.TrustedProxyHops > 0:
+		src = fmt.Sprintf("X-Forwarded-For[-%d]", cfg.TrustedProxyHops)
+	default:
+		return "RemoteAddr"
+	}
+	if cfg.TrustedProxySecretHeader != "" {
+		src += " when " + cfg.TrustedProxySecretHeader + " matches, else RemoteAddr"
+	}
+	return src
+}
+
+// sharedClientIPWarning returns the startup warning logged when rate limiting
+// is keyed on RemoteAddr only, or "" when a trusted proxy is configured.
+func sharedClientIPWarning(cfg *gosqlxmcp.Config) string {
+	if cfg.TrustedProxyHeader != "" || cfg.TrustedProxyHops > 0 {
+		return ""
+	}
+	return "gosqlx-mcp: warning: no trusted proxy configured, so rate limits are keyed on the TCP peer address. " +
+		"If this server runs behind a reverse proxy or load balancer, every client shares the proxy's " +
+		"rate-limit bucket and per-client GET (SSE) stream cap. Set GOSQLX_MCP_TRUSTED_PROXY_HEADER " +
+		"or GOSQLX_MCP_TRUSTED_PROXY_HOPS (see docs/MCP_GUIDE.md, \"Client IP and reverse proxies\")."
+}
+
+// newMux builds the HTTP routes:
+//
+//	/mcp, /mcp/  MCP streamable HTTP (rate limit → auth → MCP)
+//	/health      liveness probe with version and tool count
+//	/.well-known/openai-apps-challenge  ChatGPT app domain verification (only when configured)
+//
+// Every other path (including OAuth discovery probes from connector wizards)
+// returns 404, which tells clients that no OAuth is configured.
+func newMux(cfg *gosqlxmcp.Config, srv *gosqlxmcp.Server) *http.ServeMux {
+	handler := gosqlxmcp.NewRateLimitMiddleware(cfg, srv.Handler())
+
+	mux := http.NewServeMux()
+	mux.Handle("/mcp", handler)
+	mux.Handle("/mcp/", handler)
+
+	health, _ := json.Marshal(map[string]any{
+		"status":  "ok",
+		"version": gosqlx.Version,
+		"tools":   srv.ToolCount(),
+	})
+	mux.HandleFunc("/health", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write(health)
+	})
+
+	if token := cfg.OpenAIAppsChallenge; token != "" {
+		mux.HandleFunc("/.well-known/openai-apps-challenge", func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+			_, _ = w.Write([]byte(token))
+		})
+	}
+	return mux
 }

@@ -48,6 +48,15 @@ type CommonTableExpr struct {
 	ScalarExpr   Expression      // ClickHouse: WITH <expr> AS <name> (scalar CTE, no subquery)
 	Materialized *bool           // nil = default, true = MATERIALIZED, false = NOT MATERIALIZED
 	Pos          models.Location // Source position of the CTE name (1-based line and column)
+	// Search and Cycle are the SQL:1999 SEARCH / CYCLE clauses of a
+	// recursive CTE (PostgreSQL 14+, Oracle); nil when absent.
+	Search *CTESearchClause
+	Cycle  *CTECycleClause
+	// NameQuote records the delimiters of Name when they must be kept, and
+	// ColumnQuotes those of each Columns entry by index (nil when no
+	// column keeps delimiters); see NameQuote.
+	NameQuote    NameQuote
+	ColumnQuotes []NameQuote
 }
 
 func (c *CommonTableExpr) statementNode()      {}
@@ -60,26 +69,80 @@ func (c CommonTableExpr) Children() []Node {
 	if c.ScalarExpr != nil {
 		nodes = append(nodes, c.ScalarExpr)
 	}
+	if c.Cycle != nil {
+		nodes = append(nodes, c.Cycle)
+	}
 	return nodes
 }
 
 // JoinClause represents a JOIN clause in SQL
+//
+// Left is a non-owning copy: the parser sets Joins[0].Left to a value copy
+// of From[0] (sharing its pointers) and later Lefts to name-only references.
+// Release code must not Put through Left; From owns those nodes.
+//
+// Condition holds the ON expression. A JOIN ... USING (col, ...) clause is
+// stored in Using instead, one *Identifier per column, and leaves Condition
+// nil. CROSS, NATURAL and APPLY joins have neither.
 type JoinClause struct {
 	Type      string // INNER, LEFT, RIGHT, FULL
 	Left      TableReference
 	Right     TableReference
-	Condition Expression
+	Condition Expression      // ON condition (nil for USING / CROSS / NATURAL)
+	Using     []Expression    // USING (col, ...) columns; when set, Condition is nil and renderers emit USING
 	Pos       models.Location // Source position of the JOIN keyword (1-based line and column)
+
+	Global         bool       // ClickHouse GLOBAL JOIN
+	Comma          bool       // MySQL ", t" after an explicit join: rendered as a comma, Type is CROSS
+	Strictness     string     // ClickHouse ANY / ALL / ASOF / SEMI / ANTI, Snowflake ASOF
+	Hint           string     // SQL Server HASH / LOOP / MERGE / REMOTE join hint, or MySQL STRAIGHT_JOIN
+	MatchCondition Expression // Snowflake ASOF JOIN ... MATCH_CONDITION (expr)
 }
 
 func (j *JoinClause) expressionNode()     {}
 func (j JoinClause) TokenLiteral() string { return j.Type + " JOIN" }
-func (j JoinClause) Children() []Node {
-	children := []Node{&j.Left, &j.Right}
-	if j.Condition != nil {
-		children = append(children, j.Condition)
+
+// Children returns Left, Right, Condition when present, and then the USING
+// columns in order.
+//
+// The value receiver is kept for API compatibility. Called on a value it
+// returns addresses into the receiver copy (one heap copy per call), while
+// Walk and Inspect use childrenInPlace and visit the stored fields in place
+// (#557).
+func (j JoinClause) Children() []Node { return j.childrenInPlace() }
+
+// childrenInPlace is Children for a JoinClause reached through a pointer:
+// Left and Right are returned as pointers into *j itself.
+func (j *JoinClause) childrenInPlace() []Node {
+	if j.MatchCondition != nil {
+		nodes := []Node{&j.Left, &j.Right, j.MatchCondition}
+		if j.Condition != nil {
+			nodes = append(nodes, j.Condition)
+		}
+		for _, u := range j.Using {
+			if u != nil {
+				nodes = append(nodes, u)
+			}
+		}
+		return nodes
 	}
-	return children
+	if len(j.Using) == 0 {
+		if j.Condition != nil {
+			return []Node{&j.Left, &j.Right, j.Condition}
+		}
+		return []Node{&j.Left, &j.Right}
+	}
+	nodes := make([]Node, 0, 3+len(j.Using))
+	nodes = append(nodes, &j.Left, &j.Right)
+	if j.Condition != nil {
+		nodes = append(nodes, j.Condition)
+	}
+	for _, u := range j.Using {
+		if u != nil {
+			nodes = append(nodes, u)
+		}
+	}
+	return nodes
 }
 
 // TableReference represents a table reference in a FROM clause.
@@ -91,6 +154,9 @@ func (j JoinClause) Children() []Node {
 //   - Name: Table name (empty if this is a derived table/subquery)
 //   - Alias: Optional table alias (AS alias)
 //   - Subquery: Subquery for derived tables: (SELECT ...) AS alias
+//   - SetSubquery: Derived table whose body is a set operation:
+//     (SELECT ... UNION SELECT ...) AS alias. At most one of Subquery and
+//     SetSubquery is set.
 //   - Lateral: LATERAL keyword for correlated subqueries (PostgreSQL v1.6.0)
 //
 // The Lateral field enables PostgreSQL's LATERAL JOIN feature, which allows
@@ -112,6 +178,14 @@ func (j JoinClause) Children() []Node {
 //	}
 //	// SQL: FROM (SELECT ...) AS recent_orders
 //
+// Example - Derived table whose body is a set operation:
+//
+//	TableReference{
+//	    Alias:       "u",
+//	    SetSubquery: &SetOperation{Left: s1, Operator: "UNION", Right: s2},
+//	}
+//	// SQL: FROM (SELECT ... UNION SELECT ...) u
+//
 // Example - LATERAL JOIN (PostgreSQL v1.6.0):
 //
 //	TableReference{
@@ -123,17 +197,38 @@ func (j JoinClause) Children() []Node {
 //
 // New in v1.6.0: Lateral field for PostgreSQL LATERAL JOIN support.
 type TableReference struct {
-	Name       string           // Table name (empty if this is a derived table)
-	Alias      string           // Optional alias
-	Subquery   *SelectStatement // For derived tables: (SELECT ...) AS alias
-	Lateral    bool             // LATERAL keyword for correlated subqueries (PostgreSQL)
-	TableHints []string         // SQL Server table hints: WITH (NOLOCK), WITH (ROWLOCK, UPDLOCK), etc.
-	Final      bool             // ClickHouse FINAL modifier: forces MergeTree part merge
+	Name     string           // Table name (empty if this is a derived table)
+	Alias    string           // Optional alias
+	Subquery *SelectStatement // For derived tables: (SELECT ...) AS alias
+	Lateral  bool             // LATERAL keyword for correlated subqueries (PostgreSQL)
+	Final    bool             // ClickHouse FINAL modifier: forces MergeTree part merge
+	// WithOrdinality is the PostgreSQL WITH ORDINALITY modifier on a
+	// table function: unnest(arr) WITH ORDINALITY appends a bigint column
+	// numbering the function's output rows. Only set when TableFunc is set.
+	//
+	// The three flags are kept together so they share one word of padding;
+	// TableReference is copied by value on the parser hot path.
+	WithOrdinality bool
+	// Only is the PostgreSQL ONLY modifier (FROM ONLY parent): the table's
+	// inheritance children are excluded.
+	Only bool
+	// NameQuote and AliasQuote record the parts of Name and Alias the
+	// source delimited and that must stay delimited (see NameQuote). They
+	// share the flags' word of padding.
+	NameQuote  NameQuote
+	AliasQuote NameQuote
+	TableHints []string // SQL Server table hints: WITH (NOLOCK), WITH (ROWLOCK, UPDLOCK), etc.
 	// TableFunc is a function-call table reference such as
 	// Snowflake LATERAL FLATTEN(input => col), TABLE(my_func(1,2)),
 	// IDENTIFIER('t'), or PostgreSQL unnest(array_col). When set, Name
 	// holds the function name and TableFunc carries the call itself.
 	TableFunc *FunctionCall
+	// ColumnAliases is the column alias list of a table function's alias:
+	// unnest(arr) AS g(elem) or generate_series(1, 3) WITH ORDINALITY
+	// AS s(n, idx). It is nil unless TableFunc and Alias are set. It is a
+	// pointer so the many references without a list cost one word instead
+	// of a slice header.
+	ColumnAliases *ColumnAliasList
 	// TimeTravel is the Snowflake time-travel clause applied to this table
 	// reference: AT / BEFORE (TIMESTAMP|OFFSET|STATEMENT => expr) or
 	// CHANGES (INFORMATION => DEFAULT|APPEND_ONLY).
@@ -149,6 +244,29 @@ type TableReference struct {
 	Unpivot *UnpivotClause
 	// MatchRecognize is the SQL:2016 row-pattern recognition clause (Snowflake, Oracle).
 	MatchRecognize *MatchRecognizeClause
+	// SetSubquery is a derived table whose body is a set operation:
+	// FROM (SELECT 1 UNION SELECT 2) t. At most one of Subquery and
+	// SetSubquery is set; a body that is a single SELECT (including one
+	// with a WITH clause or extra parentheses) is always held in Subquery.
+	SetSubquery *SetOperation
+	// Modifiers holds the rarer table modifiers: TABLESAMPLE / SAMPLE,
+	// Oracle flashback and @dblink, MySQL PARTITION selection and index
+	// hints, SQLite INDEXED BY, SQL Server OPENJSON WITH schema. It is one
+	// pointer because TableReference is copied by value on the parser hot
+	// path.
+	Modifiers *TableModifiers
+}
+
+// ColumnAliasList is the column alias list that follows a table alias, as
+// in unnest(arr) AS g(a, b). Names holds the column names in order.
+type ColumnAliasList struct {
+	Names []string
+	// Types holds a column type per name for PostgreSQL record-returning
+	// functions (jsonb_to_recordset(j) AS t(a int, b text)); nil otherwise.
+	Types []string
+	// Quotes holds the NameQuote of each name by index; it is nil when no
+	// name keeps delimiters.
+	Quotes []NameQuote
 }
 
 func (t *TableReference) statementNode() {}
@@ -166,6 +284,9 @@ func (t TableReference) Children() []Node {
 	if t.Subquery != nil {
 		nodes = append(nodes, t.Subquery)
 	}
+	if t.SetSubquery != nil {
+		nodes = append(nodes, t.SetSubquery)
+	}
 	if t.TableFunc != nil {
 		nodes = append(nodes, t.TableFunc)
 	}
@@ -181,6 +302,26 @@ func (t TableReference) Children() []Node {
 	if t.MatchRecognize != nil {
 		nodes = append(nodes, t.MatchRecognize)
 	}
+	if t.ForSystemTime != nil {
+		nodes = append(nodes, t.ForSystemTime)
+	}
+	if m := t.Modifiers; m != nil {
+		if m.TableSample != nil {
+			nodes = append(nodes, m.TableSample)
+		}
+		if m.Flashback != nil {
+			nodes = append(nodes, m.Flashback)
+		}
+		if m.PartitionFor != nil {
+			nodes = append(nodes, m.PartitionFor)
+		}
+	}
+	if t.DialectModifiers().Values != nil {
+		nodes = append(nodes, t.DialectModifiers().Values)
+	}
+	if g := t.Modifiers; g != nil && g.Group != nil {
+		nodes = append(nodes, g.Group)
+	}
 	return nodes
 }
 
@@ -189,33 +330,85 @@ type OrderByExpression struct {
 	Expression Expression // The expression to order by
 	Ascending  bool       // true for ASC (default), false for DESC
 	NullsFirst *bool      // nil = default behavior, true = NULLS FIRST, false = NULLS LAST
+	// WithFill — ClickHouse "WITH FILL FROM x TO y STEP z" modifier.
+	// Fields are nil when the corresponding part is absent.
+	WithFill *WithFillClause
+	// UsingOperator is the PostgreSQL ORDER BY expr USING <op> sort
+	// operator (<, >, <=, >=); when set it replaces ASC / DESC.
+	UsingOperator string
+}
+
+// WithFillClause — ClickHouse "WITH FILL [FROM x] [TO y] [STEP z]".
+type WithFillClause struct {
+	From Expression
+	To   Expression
+	Step Expression
+	Pos  models.Location
+}
+
+func (w *WithFillClause) expressionNode()     {}
+func (w WithFillClause) TokenLiteral() string { return "WITH FILL" }
+func (w WithFillClause) Children() []Node {
+	var out []Node
+	if w.From != nil {
+		out = append(out, w.From)
+	}
+	if w.To != nil {
+		out = append(out, w.To)
+	}
+	if w.Step != nil {
+		out = append(out, w.Step)
+	}
+	return out
 }
 
 func (*OrderByExpression) expressionNode()        {}
 func (o *OrderByExpression) TokenLiteral() string { return "ORDER BY" }
 func (o *OrderByExpression) Children() []Node {
+	var children []Node
 	if o.Expression != nil {
-		return []Node{o.Expression}
+		children = append(children, o.Expression)
 	}
-	return nil
+	if o.WithFill != nil {
+		children = append(children, o.WithFill)
+	}
+	return children
 }
 
 // WindowSpec represents a window specification
 type WindowSpec struct {
-	Name        string
+	// Name is the window name outside the parentheses. In an OVER clause it is
+	// a bare named-window reference (OVER w); in SelectStatement.Windows it is
+	// the definition name (WINDOW w AS (...)). It is never rendered inside the
+	// parentheses of the spec it names.
+	Name string
+	// BaseWindow is the existing window name that a parenthesized spec refines,
+	// e.g. OVER (w ORDER BY z) or WINDOW w2 AS (w1 ORDER BY b)
+	// (SQL:2003 §7.11 <existing window name>). It is rendered first inside the
+	// parentheses.
+	BaseWindow  string
 	PartitionBy []Expression
 	OrderBy     []OrderByExpression
 	FrameClause *WindowFrame
+	// NameQuote and BaseWindowQuote record the delimiters of Name and
+	// BaseWindow when they must be kept (see NameQuote).
+	NameQuote       NameQuote
+	BaseWindowQuote NameQuote
 }
 
 func (w *WindowSpec) statementNode()      {}
 func (w WindowSpec) TokenLiteral() string { return "WINDOW" }
 func (w WindowSpec) Children() []Node {
-	children := make([]Node, 0)
-	children = append(children, nodifyExpressions(w.PartitionBy)...)
-	for _, orderBy := range w.OrderBy {
-		orderBy := orderBy // G601: Create local copy to avoid memory aliasing
-		children = append(children, &orderBy)
+	n := len(w.PartitionBy) + len(w.OrderBy)
+	if w.FrameClause != nil {
+		n++
+	}
+	children := make([]Node, 0, n)
+	for _, e := range w.PartitionBy {
+		children = append(children, e)
+	}
+	for i := range w.OrderBy {
+		children = append(children, &w.OrderBy[i])
 	}
 	if w.FrameClause != nil {
 		children = append(children, w.FrameClause)
@@ -225,20 +418,32 @@ func (w WindowSpec) Children() []Node {
 
 // WindowFrame represents window frame clause
 type WindowFrame struct {
-	Type  string // ROWS, RANGE
+	Type  string // ROWS, RANGE or GROUPS
 	Start WindowFrameBound
 	End   *WindowFrameBound
+	// Exclude is the optional frame exclusion (SQL:2011): "CURRENT ROW",
+	// "GROUP", "TIES" or "NO OTHERS". Empty when absent.
+	Exclude string
 }
 
 func (w *WindowFrame) statementNode()      {}
 func (w WindowFrame) TokenLiteral() string { return w.Type }
-func (w WindowFrame) Children() []Node {
-	// Start is a value type, always include it to support visitor traversal.
-	children := []Node{&w.Start}
+
+// Children returns Start and, when present, End.
+//
+// The value receiver is kept for API compatibility. Called on a value it
+// returns addresses into the receiver copy (one heap copy per call), while
+// Walk and Inspect use childrenInPlace and visit the stored fields in place
+// (#557).
+func (w WindowFrame) Children() []Node { return w.childrenInPlace() }
+
+// childrenInPlace is Children for a WindowFrame reached through a pointer:
+// Start is a value type, always included, and returned as a pointer into *w.
+func (w *WindowFrame) childrenInPlace() []Node {
 	if w.End != nil {
-		children = append(children, w.End)
+		return []Node{&w.Start, w.End}
 	}
-	return children
+	return []Node{&w.Start}
 }
 
 // WindowFrameBound represents window frame bound
@@ -268,6 +473,9 @@ type TopClause struct {
 	Count     Expression // Number of rows (or percentage) as an expression
 	IsPercent bool       // Whether PERCENT keyword was specified
 	WithTies  bool       // Whether WITH TIES was specified (SQL Server)
+	// Parenthesized records TOP (n); renderers keep the parentheses, and add
+	// them for any count that is not a plain number.
+	Parenthesized bool
 }
 
 func (t *TopClause) expressionNode()     {}
@@ -296,11 +504,19 @@ type FetchClause struct {
 	IsPercent bool
 	// WithTies indicates FETCH ... WITH TIES (includes tied rows)
 	WithTies bool
+	// FetchExpr is the row count when it is not a plain integer
+	// (FETCH NEXT @n ROWS ONLY); FetchValue wins when both are set.
+	FetchExpr Expression
 }
 
 func (f *FetchClause) expressionNode()     {}
 func (f FetchClause) TokenLiteral() string { return "FETCH" }
-func (f FetchClause) Children() []Node     { return nil }
+func (f FetchClause) Children() []Node {
+	if f.FetchExpr != nil {
+		return []Node{f.FetchExpr}
+	}
+	return nil
+}
 
 // ForClause represents row-level locking clauses in SELECT statements (SQL:2003, PostgreSQL, MySQL)
 // Syntax: FOR {UPDATE | SHARE | NO KEY UPDATE | KEY SHARE} [OF table_name [, ...]] [NOWAIT | SKIP LOCKED]
@@ -324,17 +540,30 @@ type ForClause struct {
 	NoWait bool
 	// SkipLocked indicates SKIP LOCKED option (skip rows that can't be locked)
 	SkipLocked bool
+	// Wait is the Oracle / MariaDB WAIT n timeout, or nil.
+	Wait Expression
+	// LockInShareMode records MySQL's LOCK IN SHARE MODE spelling of a
+	// SHARE lock (LockType "SHARE").
+	LockInShareMode bool
 }
 
 func (f *ForClause) expressionNode()     {}
 func (f ForClause) TokenLiteral() string { return "FOR" }
-func (f ForClause) Children() []Node     { return nil }
+func (f ForClause) Children() []Node {
+	if f.Wait != nil {
+		return []Node{f.Wait}
+	}
+	return nil
+}
 
 // OnConflict represents ON CONFLICT DO UPDATE/NOTHING clause
 type OnConflict struct {
 	Target     []Expression // Target columns
 	Constraint string       // Optional constraint name
 	Action     OnConflictAction
+	// TargetWhere is the partial-index predicate of the conflict target:
+	// ON CONFLICT (a) WHERE b > 0 DO ...
+	TargetWhere Expression
 }
 
 func (o *OnConflict) expressionNode()     {}
@@ -342,13 +571,15 @@ func (o OnConflict) TokenLiteral() string { return "ON CONFLICT" }
 func (o OnConflict) Children() []Node {
 	children := nodifyExpressions(o.Target)
 	if o.Action.DoUpdate != nil {
-		for _, update := range o.Action.DoUpdate {
-			update := update // G601: Create local copy to avoid memory aliasing
-			children = append(children, &update)
+		for i := range o.Action.DoUpdate {
+			children = append(children, &o.Action.DoUpdate[i])
 		}
 	}
 	if o.Action.Where != nil {
 		children = append(children, o.Action.Where)
+	}
+	if o.TargetWhere != nil {
+		children = append(children, o.TargetWhere)
 	}
 	return children
 }
@@ -369,11 +600,20 @@ func (u *UpsertClause) expressionNode()     {}
 func (u UpsertClause) TokenLiteral() string { return "ON DUPLICATE KEY UPDATE" }
 func (u UpsertClause) Children() []Node {
 	children := make([]Node, len(u.Updates))
-	for i, update := range u.Updates {
-		update := update // G601: Create local copy to avoid memory aliasing
-		children[i] = &update
+	for i := range u.Updates {
+		children[i] = &u.Updates[i]
 	}
 	return children
+}
+
+// QuerySetting is one name = value pair of a ClickHouse query-level SETTINGS
+// clause (SELECT ... SETTINGS max_threads = 4). It is plain data, not a Node:
+// SelectStatement.Children exposes only Value, so setting names are never
+// mistaken for column references.
+type QuerySetting struct {
+	Name  string
+	Value Expression
+	Pos   models.Location
 }
 
 // ColumnDef represents a column definition in CREATE TABLE
@@ -381,15 +621,17 @@ type ColumnDef struct {
 	Name        string
 	Type        string
 	Constraints []ColumnConstraint
+	// NameQuote records the delimiters of Name when they must be kept
+	// (see NameQuote).
+	NameQuote NameQuote
 }
 
 func (c *ColumnDef) expressionNode()     {}
 func (c ColumnDef) TokenLiteral() string { return c.Name }
 func (c ColumnDef) Children() []Node {
 	children := make([]Node, len(c.Constraints))
-	for i, constraint := range c.Constraints {
-		constraint := constraint // G601: Create local copy to avoid memory aliasing
-		children[i] = &constraint
+	for i := range c.Constraints {
+		children[i] = &c.Constraints[i]
 	}
 	return children
 }
@@ -401,6 +643,19 @@ type ColumnConstraint struct {
 	References    *ReferenceDefinition
 	Check         Expression
 	AutoIncrement bool
+
+	// Name is the CONSTRAINT <name> written before the constraint.
+	Name string
+	// Keyword, Value, Expr and Args carry the payload of the dialect
+	// constraint kinds listed in ast_columns.go (COMMENT, COLLATE, ON UPDATE,
+	// generated columns, identity columns, ClickHouse MATERIALIZED / ALIAS /
+	// TTL / CODEC, ...). Keyword is a spelling or mode the source chose
+	// (AUTOINCREMENT, CHARSET, STORED), Value a name or literal text, Expr an
+	// expression and Args the raw text of a parenthesised argument list.
+	Keyword string
+	Value   string
+	Expr    Expression
+	Args    string
 }
 
 func (c *ColumnConstraint) expressionNode()     {}
@@ -416,16 +671,55 @@ func (c ColumnConstraint) Children() []Node {
 	if c.Check != nil {
 		children = append(children, c.Check)
 	}
+	if c.Expr != nil {
+		children = append(children, c.Expr)
+	}
 	return children
 }
 
-// TableConstraint represents a table constraint
+// TableConstraint represents a table constraint. Type is PRIMARY KEY, UNIQUE,
+// FOREIGN KEY or CHECK, or one of the index and dialect element kinds listed
+// in ast_columns.go (KEY, INDEX, FULLTEXT, SPATIAL, LIKE, PROJECTION).
 type TableConstraint struct {
 	Name       string
-	Type       string // PRIMARY KEY, UNIQUE, FOREIGN KEY, CHECK
+	Type       string
 	Columns    []string
 	References *ReferenceDefinition
 	Check      Expression
+
+	// ColumnSuffix holds, parallel to Columns, each key part's prefix length
+	// and sort order as written ("(191)", "DESC", "(10) DESC"); it is empty
+	// when no part has one.
+	ColumnSuffix []string
+	// Keyword is the KEY or INDEX word written after UNIQUE, FULLTEXT or
+	// SPATIAL; IndexName the index name; Using the index method (BTREE,
+	// HASH); Cluster CLUSTERED or NONCLUSTERED; Deferrable the DEFERRABLE
+	// timing clause; Exprs the key parts of a functional index or the
+	// expression of a ClickHouse INDEX; Text the verbatim ClickHouse INDEX
+	// TYPE or PROJECTION body; Granularity the ClickHouse GRANULARITY value;
+	// LikeTable and LikeOptions the PostgreSQL LIKE source and its
+	// INCLUDING / EXCLUDING options.
+	Keyword   string
+	IndexName string
+	// IndexNameQuote records the delimiters of IndexName when they must be
+	// kept (see NameQuote).
+	IndexNameQuote NameQuote
+	Using          string
+	Cluster        string
+	Deferrable     string
+	Exprs          []Expression
+	Text           string
+	Granularity    string
+	LikeTable      string
+	// LikeTableQuote records the delimiters of LikeTable when they must
+	// be kept (see NameQuote).
+	LikeTableQuote NameQuote
+	LikeOptions    []string
+	// NameQuote records the delimiters of Name, and ColumnQuotes those of
+	// each Columns entry by index (nil when none keeps delimiters); see
+	// NameQuote.
+	NameQuote    NameQuote
+	ColumnQuotes []NameQuote
 }
 
 func (t *TableConstraint) expressionNode()     {}
@@ -438,6 +732,11 @@ func (t TableConstraint) Children() []Node {
 	if t.Check != nil {
 		children = append(children, t.Check)
 	}
+	for _, e := range t.Exprs {
+		if e != nil {
+			children = append(children, e)
+		}
+	}
 	return children
 }
 
@@ -448,6 +747,11 @@ type ReferenceDefinition struct {
 	OnDelete string
 	OnUpdate string
 	Match    string
+	// TableQuote records the delimiters of Table, and ColumnQuotes those of
+	// each Columns entry by index (nil when none keeps delimiters); see
+	// NameQuote.
+	TableQuote   NameQuote
+	ColumnQuotes []NameQuote
 }
 
 func (r *ReferenceDefinition) expressionNode()     {}
@@ -459,38 +763,100 @@ type PartitionBy struct {
 	Type     string // RANGE, LIST, HASH
 	Columns  []string
 	Boundary []Expression
+	// Expressions holds the partition key when it is not a plain column
+	// list (RANGE (YEAR(d))); it is written instead of Columns.
+	Expressions []Expression
+	// Partitions is the HASH / KEY partition count (PARTITIONS n).
+	Partitions Expression
+	// Interval is the Oracle INTERVAL (expr) of interval partitioning, or
+	// the MariaDB SYSTEM_TIME INTERVAL n unit.
+	Interval Expression
+	// Linear is MySQL LINEAR HASH / LINEAR KEY.
+	Linear bool
 }
 
 func (p *PartitionBy) expressionNode()     {}
 func (p PartitionBy) TokenLiteral() string { return "PARTITION BY" }
-func (p PartitionBy) Children() []Node     { return nodifyExpressions(p.Boundary) }
+func (p PartitionBy) Children() []Node {
+	nodes := nodifyExpressions(p.Boundary)
+	nodes = append(nodes, nodifyExpressions(p.Expressions)...)
+	if p.Partitions != nil {
+		nodes = append(nodes, p.Partitions)
+	}
+	if p.Interval != nil {
+		nodes = append(nodes, p.Interval)
+	}
+	return nodes
+}
 
 // TableOption represents table options like ENGINE, CHARSET, etc.
 type TableOption struct {
 	Name  string
 	Value string
+	// Form says how the option is written (zero value: Name=Value); see
+	// ddl_objects.go.
+	Form TableOptionForm
+	// ValueKind says how Value is written (zero value: a bare word).
+	ValueKind TableOptionValueKind
+	// Args holds the expressions of a TableOptionArgs option.
+	Args []Expression
+	// ValueArgs holds the argument expressions of a parenthesized word
+	// value (ENGINE = Distributed(cluster, db, t, rand())). Value keeps the
+	// text the renderers write; ValueArgs only lets tree walkers reach the
+	// arguments, so editing it does not change the rendered SQL.
+	ValueArgs []Expression
+	// Sub holds the entries of a TableOptionList option.
+	Sub []OptionParam
 }
 
 func (t *TableOption) expressionNode()     {}
 func (t TableOption) TokenLiteral() string { return t.Name }
-func (t TableOption) Children() []Node     { return nil }
+func (t TableOption) Children() []Node {
+	if len(t.Args) == 0 && len(t.ValueArgs) == 0 {
+		return nil
+	}
+	children := nodifyExpressions(t.Args)
+	return appendExprChildren(children, t.ValueArgs)
+}
 
 // IndexColumn represents a column in an index definition
 type IndexColumn struct {
-	Column    string
-	Collate   string
-	Direction string // ASC, DESC
-	NullsLast bool
+	Column  string
+	Collate string
+	// CollateQuoted records that the collation name was written as a
+	// double-quoted identifier (COLLATE "C"); it is re-quoted on output
+	// because PostgreSQL folds a bare C to c.
+	CollateQuoted bool
+	Direction     string // ASC, DESC
+	NullsLast     bool
+	// NullsFirst is NULLS FIRST.
+	NullsFirst bool
+	// Expr is the indexed expression when it is not a plain column
+	// (lower(email), (a + b), email(10)); it is written instead of Column.
+	Expr Expression
+	// OpClass is the PostgreSQL operator class (jsonb_path_ops).
+	OpClass string
+	// ColumnQuote records the delimiters of Column when they must be kept
+	// (see NameQuote).
+	ColumnQuote NameQuote
 }
 
 func (i *IndexColumn) expressionNode()     {}
 func (i IndexColumn) TokenLiteral() string { return i.Column }
-func (i IndexColumn) Children() []Node     { return nil }
+func (i IndexColumn) Children() []Node {
+	if i.Expr != nil {
+		return []Node{i.Expr}
+	}
+	return nil
+}
 
 // PartitionDefinition represents a partition definition in CREATE TABLE
 // Syntax: PARTITION name VALUES { LESS THAN (expr) | IN (list) | FROM (expr) TO (expr) }
 type PartitionDefinition struct {
-	Name       string
+	Name string
+	// NameQuote records the delimiters of Name when they must be kept (see
+	// NameQuote).
+	NameQuote  NameQuote
 	Type       string       // FOR VALUES, IN, LESS THAN
 	Values     []Expression // Partition values or bounds
 	LessThan   Expression   // For RANGE: LESS THAN (value)
@@ -528,10 +894,11 @@ func (p PartitionDefinition) Children() []Node {
 type SystemTimeClauseType int
 
 const (
-	SystemTimeAsOf    SystemTimeClauseType = iota // FOR SYSTEM_TIME AS OF <point>
-	SystemTimeBetween                             // FOR SYSTEM_TIME BETWEEN <start> AND <end>
-	SystemTimeFromTo                              // FOR SYSTEM_TIME FROM <start> TO <end>
-	SystemTimeAll                                 // FOR SYSTEM_TIME ALL
+	SystemTimeAsOf        SystemTimeClauseType = iota // FOR SYSTEM_TIME AS OF <point>
+	SystemTimeBetween                                 // FOR SYSTEM_TIME BETWEEN <start> AND <end>
+	SystemTimeFromTo                                  // FOR SYSTEM_TIME FROM <start> TO <end>
+	SystemTimeAll                                     // FOR SYSTEM_TIME ALL
+	SystemTimeContainedIn                             // FOR SYSTEM_TIME CONTAINED IN (<start>, <end>) (SQL Server)
 )
 
 // ForSystemTimeClause represents a temporal query on a system-versioned table.
@@ -601,35 +968,68 @@ func (c TimeTravelClause) Children() []Node {
 	return nodes
 }
 
-// PivotClause represents the SQL Server / Oracle PIVOT operator for row-to-column
-// transformation in a FROM clause.
+// PivotClause represents the SQL Server / Oracle / Snowflake / BigQuery PIVOT
+// operator for row-to-column transformation in a FROM clause.
 //
 //	PIVOT (SUM(sales) FOR region IN ([North], [South], [East], [West])) AS pvt
+//	PIVOT (SUM(sales) AS total, COUNT(*) AS n FOR quarter IN ('Q1' AS q1, 'Q2' AS q2))
+//
+// The first aggregate is AggregateFunction (with optional AggregateAlias);
+// Oracle / BigQuery allow further aggregates, which are kept in
+// ExtraAggregates in source order.
 type PivotClause struct {
-	AggregateFunction Expression      // The aggregate function, e.g. SUM(sales)
-	PivotColumn       string          // The column used for pivoting, e.g. region
-	InValues          []string        // The values to pivot on, e.g. [North], [South]
-	Pos               models.Location // Source position of the PIVOT keyword
+	AggregateFunction Expression       // The aggregate function, e.g. SUM(sales)
+	AggregateAlias    string           // Optional alias of AggregateFunction; quoted aliases retain source delimiters
+	ExtraAggregates   []PivotAggregate // Second and later aggregates (Oracle / BigQuery), in source order
+	PivotColumn       string           // The column used for pivoting, e.g. region
+	InValues          []string         // The values to pivot on, e.g. [North], 'Q1' AS q1
+	Pos               models.Location  // Source position of the PIVOT keyword
+	// PivotExtensions holds XML, dynamic IN lists and source aliases.
+	PivotExtensions
+}
+
+// PivotAggregate is an additional aggregate in a multi-aggregate PIVOT, e.g.
+// the "COUNT(*) AS n" in PIVOT (SUM(x) AS total, COUNT(*) AS n FOR ...).
+type PivotAggregate struct {
+	Function Expression // The aggregate function call
+	Alias    string     // Optional alias; quoted aliases retain source delimiters
 }
 
 func (p *PivotClause) expressionNode()     {}
 func (p PivotClause) TokenLiteral() string { return "PIVOT" }
 func (p PivotClause) Children() []Node {
+	var nodes []Node
 	if p.AggregateFunction != nil {
-		return []Node{p.AggregateFunction}
+		nodes = append(nodes, p.AggregateFunction)
 	}
-	return nil
+	for _, a := range p.ExtraAggregates {
+		if a.Function != nil {
+			nodes = append(nodes, a.Function)
+		}
+	}
+	return p.pivotExtensionChildren(nodes)
 }
 
-// UnpivotClause represents the SQL Server / Oracle UNPIVOT operator for column-to-row
-// transformation in a FROM clause.
+// UnpivotClause represents the SQL Server / Oracle / Snowflake / BigQuery
+// UNPIVOT operator for column-to-row transformation in a FROM clause.
 //
 //	UNPIVOT (sales FOR region IN (north_sales, south_sales, east_sales)) AS unpvt
+//	UNPIVOT INCLUDE NULLS ((h1, h2) FOR half IN ((q1, q2) AS 'H1', (q3, q4) AS 'H2'))
+//
+// In the multi-column form (Oracle / BigQuery) ValueColumns holds the value
+// column set and ValueColumn is empty; each InColumns entry is then a
+// parenthesized column set such as "(q1, q2) AS 'H1'".
 type UnpivotClause struct {
-	ValueColumn string          // The target value column, e.g. sales
-	NameColumn  string          // The target name column, e.g. region
-	InColumns   []string        // The source columns to unpivot, e.g. north_sales, south_sales
-	Pos         models.Location // Source position of the UNPIVOT keyword
+	NullHandling string          // "", "INCLUDE NULLS" or "EXCLUDE NULLS" (Oracle / Snowflake / BigQuery)
+	ValueColumn  string          // The target value column; quoted names retain source delimiters
+	ValueColumns []string        // The target value columns; quoted names retain source delimiters
+	NameColumn   string          // The target name column, e.g. region
+	InColumns    []string        // The source columns to unpivot, e.g. north_sales, south_sales
+	Pos          models.Location // Source position of the UNPIVOT keyword
+	// SourceAlias is the alias of the unpivoted source table or derived table.
+	SourceAlias string
+	// SourceAliasQuote records the delimiters of SourceAlias.
+	SourceAliasQuote NameQuote
 }
 
 func (u *UnpivotClause) expressionNode()     {}
@@ -686,9 +1086,8 @@ func (m MatchRecognizeClause) TokenLiteral() string { return "MATCH_RECOGNIZE" }
 func (m MatchRecognizeClause) Children() []Node {
 	var nodes []Node
 	nodes = append(nodes, nodifyExpressions(m.PartitionBy)...)
-	for _, ob := range m.OrderBy {
-		ob := ob
-		nodes = append(nodes, &ob)
+	for i := range m.OrderBy {
+		nodes = append(nodes, &m.OrderBy[i])
 	}
 	for _, md := range m.Measures {
 		if md.Expr != nil {

@@ -1,9 +1,14 @@
-'use client';
-
 import { FadeIn } from '@/components/ui/FadeIn';
 import { GlassCard } from '@/components/ui/GlassCard';
 import { Button } from '@/components/ui/Button';
-import { TerminalMockup } from '@/components/ui/TerminalMockup';
+import { HighlightedCode } from '@/components/ui/CodeBlock';
+import { DIALECT_NAMES } from '@/data/metrics';
+
+
+const SETTINGS_JSON = `{
+  "gosqlx.executablePath": "/usr/local/bin/gosqlx",
+  "gosqlx.forcePathLookup": false
+}`;
 
 const features = [
   {
@@ -15,12 +20,12 @@ const features = [
     description: 'Auto-format SQL files on save or on demand. Consistent, readable output every time.',
   },
   {
-    title: 'Linting L001\u2013L010',
-    description: '10 built-in lint rules covering SELECT *, missing WHERE on UPDATE/DELETE, implicit joins, and more.',
+    title: 'Linting L001\u2013L030',
+    description: '30 built-in lint rules covering SELECT *, missing WHERE on UPDATE/DELETE, implicit joins, and more.',
   },
   {
     title: 'Multi-dialect',
-    description: 'Supports PostgreSQL, MySQL, SQLite, SQL Server, Oracle, Snowflake, and ClickHouse out of the box.',
+    description: `Supports ${DIALECT_NAMES.join(', ')} out of the box.`,
   },
   {
     title: 'Bundled Binary',
@@ -39,10 +44,10 @@ export function VscodeContent() {
       <section className="section-padding pt-24 pb-16 text-center">
         <div className="container-width">
           <FadeIn>
-            <h1 className="text-3xl sm:text-4xl md:text-5xl lg:text-6xl font-bold tracking-tight text-white">
+            <h1 className="text-3xl sm:text-4xl md:text-5xl lg:text-6xl font-bold tracking-tight text-fg">
               GoSQLX for VS Code
             </h1>
-            <p className="mt-4 text-lg text-zinc-400 max-w-2xl mx-auto">
+            <p className="mt-4 text-lg text-fg-muted max-w-2xl mx-auto">
               Real-time SQL validation, formatting, and linting directly in your editor.
               Powered by the GoSQLX parser with multi-dialect support.
             </p>
@@ -68,8 +73,8 @@ export function VscodeContent() {
             {features.map((f, i) => (
               <FadeIn key={f.title} delay={i * 0.08}>
                 <GlassCard className="p-6 h-full">
-                  <h3 className="text-lg font-semibold text-white">{f.title}</h3>
-                  <p className="mt-2 text-sm text-zinc-400">{f.description}</p>
+                  <h3 className="text-lg font-semibold text-fg">{f.title}</h3>
+                  <p className="mt-2 text-sm text-fg-muted">{f.description}</p>
                 </GlassCard>
               </FadeIn>
             ))}
@@ -81,10 +86,10 @@ export function VscodeContent() {
       <section className="section-padding pb-16">
         <div className="container-width max-w-2xl mx-auto">
           <FadeIn>
-            <h2 className="text-2xl font-bold text-white mb-6 text-center">
+            <h2 className="text-2xl font-bold text-fg mb-6 text-center">
               Install via CLI
             </h2>
-            <TerminalMockup command="code --install-extension ajitpratap0.gosqlx" />
+            <HighlightedCode code="code --install-extension ajitpratap0.gosqlx" lang="bash" label="Install command" />
           </FadeIn>
         </div>
       </section>
@@ -93,22 +98,10 @@ export function VscodeContent() {
       <section className="section-padding pb-24">
         <div className="container-width max-w-2xl mx-auto">
           <FadeIn>
-            <h2 className="text-2xl font-bold text-white mb-6 text-center">
+            <h2 className="text-2xl font-bold text-fg mb-6 text-center">
               Key Settings
             </h2>
-            <GlassCard className="p-6" hover={false}>
-              <pre
-                role="region"
-                aria-label="Key Settings JSON"
-                tabIndex={0}
-                className="font-mono text-sm text-zinc-300 whitespace-pre overflow-x-auto"
-              >
-{`{
-  "gosqlx.executablePath": "/usr/local/bin/gosqlx",
-  "gosqlx.forcePathLookup": false
-}`}
-              </pre>
-            </GlassCard>
+            <HighlightedCode code={SETTINGS_JSON} lang="json" label="Key Settings JSON" />
           </FadeIn>
         </div>
       </section>

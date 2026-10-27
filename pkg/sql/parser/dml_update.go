@@ -18,20 +18,42 @@
 package parser
 
 import (
-	"strings"
-
+	goerrors "github.com/ajitpratap0/GoSQLX/pkg/errors"
 	"github.com/ajitpratap0/GoSQLX/pkg/models"
 	"github.com/ajitpratap0/GoSQLX/pkg/sql/ast"
 )
 
-// parseUpdateStatement parses an UPDATE statement
+// parseUpdateStatement parses an UPDATE statement:
+//
+//	UPDATE [modifiers] [TOP (n)] [ONLY] target [alias] [, target ...] [JOIN ...]
+//	SET assignments [OUTPUT ...] [FROM ...] [WHERE ...]
+//	[ORDER BY ...] [LIMIT n] [RETURNING ... [INTO ...]]
 func (p *Parser) parseUpdateStatement() (ast.Statement, error) {
 	// We've already consumed the UPDATE token in matchType
-
-	// Parse table name (supports schema.table qualification and double-quoted identifiers)
-	tableName, err := p.parseQualifiedName()
+	stmt := &ast.UpdateStatement{}
+	// The dialect-specific fields are collected in x and copied to
+	// stmt.Extras only when one of them is set.
+	var x ast.DMLTargetFields
+	q := dmlTargetQuotes{&stmt.TableNameQuote, &stmt.AliasQuote}
+	x.Modifiers = p.parseDMLModifiers(dmlUpdate)
+	top, err := p.parseTopClause()
 	if err != nil {
-		return nil, p.expectedError("table name")
+		return nil, err
+	}
+	x.Top = top
+	// ONLY is followed by the table name.
+	if p.nextIsName() && p.isDMLOnly() {
+		x.Only = true
+		p.advance() // Consume ONLY
+	}
+
+	// Target(s). MySQL/MariaDB allow a multi-table target list with JOINs.
+	if p.isMySQLFamily() {
+		if err := p.parseMultiTableUpdateTargets(stmt, &q, &x); err != nil {
+			return nil, err
+		}
+	} else if _, err := p.parseDMLTargets(&stmt.TableName, &stmt.Alias, &q, &x, false, nil); err != nil {
+		return nil, err
 	}
 
 	// Parse SET
@@ -40,94 +62,102 @@ func (p *Parser) parseUpdateStatement() (ast.Statement, error) {
 	}
 	p.advance() // Consume SET
 
-	// Parse assignments
-	updates := make([]ast.UpdateExpression, 0)
+	stmt.Assignments, err = p.parseAssignments("SET")
+	if err != nil {
+		return nil, err
+	}
+
+	// SQL Server: OUTPUT precedes FROM and WHERE.
+	if p.isDMLOutputKeyword() {
+		x.Output, x.OutputInto, err = p.parseDMLOutputClause()
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	// PostgreSQL / SQL Server / SQLite: UPDATE t SET ... FROM s [, ...] (#610).
+	if p.isType(models.TokenTypeFrom) {
+		if len(x.Joins) > 0 {
+			return nil, goerrors.UnsupportedFeatureError("FROM after a joined UPDATE target", p.currentLocation(), "")
+		}
+		p.advance() // Consume FROM
+		prev := p.dmlReturning
+		p.dmlReturning = true
+		stmt.From, x.Joins, err = p.parseUpdateFromList()
+		p.dmlReturning = prev
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	// Parse WHERE clause if present
+	if p.isType(models.TokenTypeWhere) {
+		p.advance() // Consume WHERE
+		stmt.Where, err = p.parseExpression()
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	// MySQL / MariaDB / SQLite: ORDER BY ... LIMIT n
+	if err := p.parseDMLOrderLimit(&x); err != nil {
+		return nil, err
+	}
+
+	// Parse RETURNING clause if present (PostgreSQL, SQLite, Oracle INTO)
+	if p.isReturningKeyword() {
+		stmt.Returning, x.ReturningInto, err = p.parseReturningClause()
+		if err != nil {
+			return nil, err
+		}
+	}
+	stmt.Extras = finishDMLExtras(&x)
+	return stmt, nil
+}
+
+// parseMultiTableUpdateTargets parses the MySQL / MariaDB UPDATE target
+// list: comma-separated targets, then JOIN clauses joined to the first one.
+func (p *Parser) parseMultiTableUpdateTargets(stmt *ast.UpdateStatement, q *dmlTargetQuotes, x *ast.DMLTargetFields) error {
+	var first ast.TableReference
+	isParen, err := p.parseDMLTargets(&stmt.TableName, &stmt.Alias, q, x, true, &first)
+	if err != nil {
+		return err
+	}
+	if p.isJoinKeyword() {
+		if !isParen {
+			first = ast.TableReference{Name: stmt.TableName, NameQuote: stmt.TableNameQuote, Alias: stmt.Alias, AliasQuote: stmt.AliasQuote}
+		}
+		joins, err := p.parseJoinClauses(first, nil)
+		if err != nil {
+			return err
+		}
+		x.Joins = joins
+	}
+	return nil
+}
+
+// parseUpdateFromList parses the comma-separated table references of
+// UPDATE ... FROM and the JOIN clauses that follow them (SQL Server,
+// PostgreSQL).
+func (p *Parser) parseUpdateFromList() ([]ast.TableReference, []ast.JoinClause, error) {
+	var refs []ast.TableReference
 	for {
-		// Parse column name (supports double-quoted identifiers)
-		if !p.isIdentifier() {
-			return nil, p.expectedError("column name")
+		ref, err := p.parseFromTableReference()
+		if err != nil {
+			return nil, nil, err
 		}
-		columnName := p.currentToken.Token.Value
-		p.advance()
-
-		if !p.isType(models.TokenTypeEq) {
-			return nil, p.expectedError("=")
-		}
-		p.advance() // Consume =
-
-		// Parse value expression
-		var expr ast.Expression
-		if p.isStringLiteral() {
-			expr = &ast.LiteralValue{Value: p.currentToken.Token.Value, Type: "string"}
-			p.advance()
-		} else if p.isNumericLiteral() {
-			litType := "int"
-			if strings.ContainsAny(p.currentToken.Token.Value, ".eE") {
-				litType = "float"
-			}
-			expr = &ast.LiteralValue{Value: p.currentToken.Token.Value, Type: litType}
-			p.advance()
-		} else if p.isBooleanLiteral() {
-			expr = &ast.LiteralValue{Value: p.currentToken.Token.Value, Type: "bool"}
-			p.advance()
-		} else {
-			var err error
-			expr, err = p.parseExpression()
-			if err != nil {
-				return nil, err
-			}
-		}
-
-		// Create update expression
-		columnExpr := &ast.Identifier{Name: columnName}
-		updateExpr := ast.UpdateExpression{
-			Column: columnExpr,
-			Value:  expr,
-		}
-		updates = append(updates, updateExpr)
-
-		// Check if there are more assignments
+		refs = append(refs, ref)
 		if !p.isType(models.TokenTypeComma) {
 			break
 		}
 		p.advance() // Consume comma
 	}
-
-	// Parse WHERE clause if present
-	var whereClause ast.Expression
-	if p.isType(models.TokenTypeWhere) {
-		p.advance() // Consume WHERE
-		var err error
-		whereClause, err = p.parseExpression()
-		if err != nil {
-			return nil, err
-		}
+	if !p.isJoinKeyword() {
+		return refs, nil, nil
 	}
-
-	// Parse LIMIT clause if present (MySQL)
-	if p.isType(models.TokenTypeLimit) {
-		p.advance() // Consume LIMIT
-		if p.isNumericLiteral() {
-			p.advance() // Consume limit value (MySQL UPDATE LIMIT)
-		}
+	joins, err := p.parseJoinClauses(refs[len(refs)-1], nil)
+	if err != nil {
+		return nil, nil, err
 	}
-
-	// Parse RETURNING clause if present (PostgreSQL)
-	var returning []ast.Expression
-	if p.isType(models.TokenTypeReturning) || p.currentToken.Token.Value == "RETURNING" {
-		p.advance() // Consume RETURNING
-		var err error
-		returning, err = p.parseReturningColumns()
-		if err != nil {
-			return nil, err
-		}
-	}
-
-	// Create UPDATE statement
-	return &ast.UpdateStatement{
-		TableName:   tableName,
-		Assignments: updates,
-		Where:       whereClause,
-		Returning:   returning,
-	}, nil
+	return refs, joins, nil
 }

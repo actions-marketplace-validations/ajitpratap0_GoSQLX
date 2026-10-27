@@ -1,21 +1,32 @@
 import { GlassCard } from '@/components/ui/GlassCard';
 import { FadeIn } from '@/components/ui/FadeIn';
-import { AnimatedCounter } from '@/components/ui/AnimatedCounter';
+import { BENCH_ENV, HEADLINE_OPS_PER_SEC, PARSE_BENCHMARKS, formatOps, opsPerSec } from '@/data/metrics';
 import { AnimatedBars } from './AnimatedBars';
+import { ReproduceSnippet } from './ReproduceSnippet';
 
-const stats = [
-  { value: 1380000, suffix: '+', label: 'ops/sec', color: 'text-accent-orange' },
-  { value: 1, suffix: '\u00B5s', label: 'latency', color: 'text-accent-indigo', prefix: '<' },
-  { value: 85, suffix: '%', label: 'SQL-99', color: 'text-accent-green' },
-  { value: 8, suffix: '', label: 'Dialects', color: 'text-accent-purple' },
+interface Stat {
+  /** Compact display string, short enough to fit a narrow card. */
+  display: string;
+  label: string;
+}
+
+const [simpleSelect] = PARSE_BENCHMARKS;
+const complexQuery = PARSE_BENCHMARKS.find((b) => b.name === 'Complex Query') ?? PARSE_BENCHMARKS[PARSE_BENCHMARKS.length - 1];
+
+/* Every figure is parse stage only (pre-tokenized input -> AST); hardware and Go version are in the caption. */
+const stats: Stat[] = [
+  { display: `~${formatOps(HEADLINE_OPS_PER_SEC)}`, label: 'parses/sec, simple SELECT (parse stage)' },
+  { display: `${simpleSelect.nsPerOp.toLocaleString('en-US')}ns`, label: 'latency, simple SELECT (parse stage)' },
+  { display: `~${formatOps(opsPerSec(complexQuery.nsPerOp))}`, label: 'parses/sec, complex query (parse stage)' },
+  { display: `${complexQuery.nsPerOp.toLocaleString('en-US')}ns`, label: 'latency, complex query (parse stage)' },
 ];
 
-const benchmarks = [
-  { name: 'GoSQLX', ops: 1380000, label: '1.38M ops/sec', highlight: true },
-  { name: 'vitess', ops: 560000, label: '560K ops/sec', highlight: false },
-  { name: 'pg_query', ops: 340000, label: '340K ops/sec', highlight: false },
-  { name: 'sqlparser', ops: 220000, label: '220K ops/sec', highlight: false },
-];
+const benchmarks = PARSE_BENCHMARKS.map((b) => ({
+  name: b.name,
+  ops: opsPerSec(b.nsPerOp),
+  label: `${formatOps(opsPerSec(b.nsPerOp))} ops/sec`,
+  highlight: true,
+}));
 
 const maxOps = Math.max(...benchmarks.map((b) => b.ops));
 
@@ -24,23 +35,20 @@ export function PerformanceSection() {
     <section className="py-20">
       <div className="max-w-6xl mx-auto px-4">
         <FadeIn viewport>
-          <h2 className="text-2xl sm:text-3xl font-bold text-center text-white mb-12">
+          <h2 className="text-2xl sm:text-3xl font-bold text-center text-fg mb-12">
             Performance That Speaks for Itself
           </h2>
         </FadeIn>
 
         {/* Stat cards */}
-        <div className="grid grid-cols-2 sm:grid-cols-4 gap-4 md:gap-8">
+        <div className="grid grid-cols-2 lg:grid-cols-4 gap-4 md:gap-6">
           {stats.map((stat, i) => (
-            <FadeIn viewport key={stat.label} delay={i * 0.1}>
-              <GlassCard className="p-6 text-center w-full">
-                <div className="flex items-baseline justify-center gap-0.5">
-                  {stat.prefix && (
-                    <span className={`text-3xl sm:text-4xl font-bold ${stat.color}`}>{stat.prefix}</span>
-                  )}
-                  <AnimatedCounter value={stat.value} suffix={stat.suffix} color={stat.color} />
+            <FadeIn viewport key={stat.label} delay={i * 0.1} className="h-full">
+              <GlassCard className="p-4 sm:p-6 text-center w-full h-full">
+                <div className="text-2xl sm:text-3xl xl:text-4xl font-bold tabular-nums text-fg whitespace-nowrap">
+                  {stat.display}
                 </div>
-                <p className="text-sm text-zinc-200 mt-1">{stat.label}</p>
+                <p className="text-sm text-fg mt-1">{stat.label}</p>
               </GlassCard>
             </FadeIn>
           ))}
@@ -50,9 +58,14 @@ export function PerformanceSection() {
         <FadeIn viewport delay={0.5}>
           <GlassCard className="mt-12 p-6 sm:p-8" hover={false}>
             <AnimatedBars benchmarks={benchmarks} maxOps={maxOps} />
-            <p className="text-xs text-zinc-400 mt-6 text-center">
-              Based on BenchmarkParse, Apple M4, Go 1.26
+            <p className="text-xs text-fg-muted mt-6 text-center">
+              Parse stage only (not tokenize or end-to-end), {BENCH_ENV.hardware}, {BENCH_ENV.goVersion}.
+              Source: {BENCH_ENV.source}.
             </p>
+            <div className="mt-6">
+              <h3 className="text-sm font-semibold text-fg mb-2">Reproduce</h3>
+              <ReproduceSnippet command={BENCH_ENV.command} />
+            </div>
           </GlassCard>
         </FadeIn>
       </div>

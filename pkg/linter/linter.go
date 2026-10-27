@@ -20,6 +20,8 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/ajitpratap0/GoSQLX/pkg/models"
+	"github.com/ajitpratap0/GoSQLX/pkg/sql/keywords"
 	"github.com/ajitpratap0/GoSQLX/pkg/sql/parser"
 	"github.com/ajitpratap0/GoSQLX/pkg/sql/tokenizer"
 )
@@ -46,13 +48,31 @@ type Result struct {
 //   - Filename: Path to the file that was linted
 //   - Violations: All rule violations found in this file
 //   - Error: Any error encountered during linting (file read, rule execution)
+//   - TokenizeError: The tokenizer error, when the content could not be tokenized
+//   - ParseError: The parser error, when the content tokenized but did not parse
 //
 // A FileResult with non-nil Error may still contain partial violations
 // from rules that executed successfully before the error occurred.
+//
+// TokenizeError and ParseError describe invalid SQL, not a failed lint run:
+// the text and token rules still run and their violations are reported, so
+// callers that must not accept invalid SQL (CI gates, the CLI) check
+// SyntaxError.
 type FileResult struct {
-	Filename   string
-	Violations []Violation
-	Error      error
+	Filename      string
+	Violations    []Violation
+	Error         error
+	TokenizeError error
+	ParseError    error
+}
+
+// SyntaxError returns the tokenizer or parser error for content that is not
+// valid SQL, or nil when the content tokenized and parsed.
+func (r FileResult) SyntaxError() error {
+	if r.TokenizeError != nil {
+		return r.TokenizeError
+	}
+	return r.ParseError
 }
 
 // Linter performs SQL linting with configurable rules.
@@ -72,6 +92,11 @@ type FileResult struct {
 type Linter struct {
 	rules  []Rule
 	ignore IgnoreMatcher
+
+	// dialect selects the SQL dialect used when tokenizing and parsing SQL for
+	// AST- and token-based rules. The zero value (empty string / DialectUnknown)
+	// uses the default dialect (PostgreSQL). Set via SetDialect.
+	dialect keywords.SQLDialect
 }
 
 // IgnoreMatcher reports whether a given filename should be skipped during
@@ -125,6 +150,37 @@ func (l *Linter) Rules() []Rule {
 	return l.rules
 }
 
+// SetDialect selects the SQL dialect used when tokenizing and parsing SQL for
+// rules that inspect tokens or the AST. An empty string or DialectUnknown
+// restores the default dialect (PostgreSQL).
+//
+// This affects dialect-specific syntax such as the MySQL/SQLite `?` positional
+// parameter placeholder or MySQL `LIMIT offset, count`.
+func (l *Linter) SetDialect(dialect keywords.SQLDialect) {
+	l.dialect = dialect
+}
+
+// acquireTokenizerAndParser returns a tokenizer, a release function for it, and
+// a parser configured for the linter's dialect.
+//
+// For the default dialect a pooled tokenizer is used (and returned to the pool
+// via the release function). For an explicit dialect a fresh, non-pooled
+// tokenizer is created so dialect-specific keyword state can't leak into pooled
+// tokenizers used by other callers. The caller owns releasing the parser via
+// (*parser.Parser).Release.
+func (l *Linter) acquireTokenizerAndParser() (*tokenizer.Tokenizer, func(), *parser.Parser) {
+	if l.dialect == "" || l.dialect == keywords.DialectUnknown {
+		tkz := tokenizer.GetTokenizer()
+		return tkz, func() { tokenizer.PutTokenizer(tkz) }, parser.NewParser()
+	}
+	if tkz, err := tokenizer.NewWithDialect(l.dialect); err == nil {
+		return tkz, func() {}, parser.NewParser(parser.WithDialect(string(l.dialect)))
+	}
+	// Fall back to the pooled default if the dialect tokenizer can't be built.
+	tkz := tokenizer.GetTokenizer()
+	return tkz, func() { tokenizer.PutTokenizer(tkz) }, parser.NewParser()
+}
+
 // LintFile lints a single SQL file.
 //
 // The file is read from disk and processed through all configured rules.
@@ -173,7 +229,8 @@ func (l *Linter) LintFile(filename string) FileResult {
 // This allows partial linting of syntactically invalid SQL.
 //
 // Returns a FileResult containing violations. The Error field is only set if
-// a rule execution fails, not for tokenization/parsing failures.
+// a rule execution fails. Tokenization and parsing failures are recorded in
+// TokenizeError and ParseError (see FileResult.SyntaxError).
 //
 // Example:
 //
@@ -189,19 +246,32 @@ func (l *Linter) LintString(sql string, filename string) FileResult {
 	// Create linting context
 	ctx := NewContext(sql, filename)
 
-	// Attempt tokenization (best effort - some rules don't need it)
-	tkz := tokenizer.GetTokenizer()
-	defer tokenizer.PutTokenizer(tkz)
+	// Attempt tokenization (best effort - some rules don't need it).
+	//
+	// For a non-default dialect use a fresh tokenizer/parser: the tokenizer
+	// pool's Reset does not clear dialect/keyword state, so a pooled tokenizer
+	// configured for a dialect would leak that state to later callers.
+	tkz, releaseTkz, p := l.acquireTokenizerAndParser()
+	defer releaseTkz()
 
-	tokens, tokenErr := tkz.Tokenize([]byte(sql))
+	tokens, tokenErr := tkz.TokenizeString(sql)
 	if tokenErr == nil {
 		ctx.WithTokens(tokens)
 
-		// Attempt parsing with position tracking (best effort - some rules are token-only)
-		p := parser.NewParser()
-		defer p.Release()
-		astObj, parseErr := p.ParseFromModelTokens(tokens)
-		ctx.WithAST(astObj, parseErr)
+		if hasStatementTokens(tokens) {
+			// Attempt parsing with position tracking (best effort - some rules are token-only)
+			defer p.Release()
+			astObj, parseErr := p.ParseFromModelTokens(tokens)
+			ctx.WithAST(astObj, parseErr)
+			result.ParseError = parseErr
+		} else {
+			// Empty, whitespace-only and comment-only content has no
+			// statements: nothing to parse, and not a syntax error.
+			p.Release()
+		}
+	} else {
+		result.TokenizeError = tokenErr
+		p.Release()
 	}
 
 	// Run all rules
@@ -215,6 +285,17 @@ func (l *Linter) LintString(sql string, filename string) FileResult {
 	}
 
 	return result
+}
+
+// hasStatementTokens reports whether tokens holds anything besides the
+// end-of-input marker.
+func hasStatementTokens(tokens []models.TokenWithSpan) bool {
+	for i := range tokens {
+		if tokens[i].Token.Type != models.TokenTypeEOF {
+			return true
+		}
+	}
+	return false
 }
 
 // LintFiles lints multiple files in batch.
@@ -382,6 +463,10 @@ func FormatResult(result Result) string {
 		if fileResult.Error != nil {
 			sb.WriteString(fmt.Sprintf("\n%s: ERROR: %v\n", fileResult.Filename, fileResult.Error))
 			continue
+		}
+
+		if synErr := fileResult.SyntaxError(); synErr != nil {
+			sb.WriteString(fmt.Sprintf("\n%s: SYNTAX ERROR: %v\n", fileResult.Filename, synErr))
 		}
 
 		if len(fileResult.Violations) == 0 {

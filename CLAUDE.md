@@ -8,11 +8,11 @@ GoSQLX is a **production-ready**, **race-free**, high-performance SQL parsing SD
 
 **Requirements**: Go 1.26+ (upgraded from 1.23 to fix stdlib vulnerabilities; `mark3labs/mcp-go` requires 1.23)
 
-**Production Status**: ✅ Validated for production deployment (v1.6.0+, current: v1.14.0)
+**Production Status**: ✅ Validated for production deployment (v1.6.0+, current: v1.16.0)
 - Thread-safe with zero race conditions (20,000+ concurrent operations tested)
 - 1.38M+ ops/sec sustained, 1.5M peak with memory-efficient object pooling
 - ~80-85% SQL-99 compliance (window functions, CTEs, set operations, MERGE, etc.)
-- Multi-dialect support: PostgreSQL, MySQL, MariaDB, SQL Server, Oracle, SQLite, Snowflake, ClickHouse (8 dialects)
+- Multi-dialect support: PostgreSQL, MySQL, MariaDB, SQL Server, Oracle, SQLite, Snowflake, ClickHouse (8 dialects with dedicated grammar); `--dialect` also accepts `generic`, `bigquery`, `redshift` (11 names)
 
 ## Architecture
 
@@ -27,6 +27,7 @@ GoSQLX is a **production-ready**, **race-free**, high-performance SQL parsing SD
 - **Metrics** (`pkg/metrics/`): Production performance monitoring
 - **Security** (`pkg/sql/security/`): SQL injection detection with severity classification
 - **Linter** (`pkg/linter/`): SQL linting engine with 30 built-in rules (L001-L030)
+- **Highlight** (`pkg/highlight/`): Dialect-aware SQL syntax highlighting (spans, ANSI/HTML/CSS renderers, themes)
 - **LSP** (`pkg/lsp/`): Language Server Protocol for IDE integration
 - **GoSQLX** (`pkg/gosqlx/`): High-level simple API (recommended for most users)
 - **Compatibility** (`pkg/compatibility/`): API stability testing
@@ -67,8 +68,11 @@ fingerprint→ formatter, sql/ast, sql/parser, sql/tokenizer
 security   → sql/ast            (scanner; tests also pull parser, tokenizer)
 linter     → sql/parser, sql/tokenizer
            # rule sub-packages additionally import: linter, models, sql/ast
+highlight  → models, errors, sql/keywords, sql/tokenizer
 lsp        → errors, models, gosqlx, sql/keywords, sql/parser, sql/tokenizer
-cbinding   → gosqlx, sql/ast    (requires CGO; excluded from task test:race)
+cbinding   → gosqlx, errors, formatter, linter (+ rule sub-packages), sql/ast,
+             sql/keywords, sql/parser, sql/security
+             (requires CGO; excluded from task test:race)
 
 # High-level wrapper
 gosqlx     → all of the above (top-level convenience API)

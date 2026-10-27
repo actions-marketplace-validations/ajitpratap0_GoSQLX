@@ -60,6 +60,10 @@ func (a *AlterColumnOperation) TokenLiteral() string {
 		return "SET NOT NULL"
 	case AlterColumnDropNotNull:
 		return "DROP NOT NULL"
+	case AlterColumnSetDataType:
+		return "SET DATA TYPE"
+	case AlterColumnOther:
+		return "ALTER COLUMN"
 	default:
 		return "UNKNOWN"
 	}
@@ -120,6 +124,9 @@ type Setting struct {
 // Ident represents an identifier in SQL (table name, column name, etc.)
 type Ident struct {
 	Name string
+	// Quote records the delimiters of Name when they must be kept (see
+	// NameQuote).
+	Quote NameQuote
 }
 
 func (i *Ident) String() string { return i.Name }
@@ -339,14 +346,16 @@ func (*CreateTable) statementNode() {}
 
 // Children implements Node and returns all child nodes: the table name, column
 // definitions, constraints, optional subquery, LIKE/CLONE targets, comment, and
-// CLUSTERED BY / ROW ACCESS POLICY clauses.
+// CLUSTERED BY / ROW ACCESS POLICY clauses. Name, Columns and Constraints are
+// returned as pointers into c, so edits made through Walk/Inspect reach the
+// statement (#617).
 func (c *CreateTable) Children() []Node {
-	nodes := []Node{c.Name}
-	for _, col := range c.Columns {
-		nodes = append(nodes, col)
+	nodes := []Node{&c.Name}
+	for i := range c.Columns {
+		nodes = append(nodes, &c.Columns[i])
 	}
-	for _, con := range c.Constraints {
-		nodes = append(nodes, con)
+	for i := range c.Constraints {
+		nodes = append(nodes, &c.Constraints[i])
 	}
 	if c.Query != nil {
 		nodes = append(nodes, c.Query)

@@ -19,6 +19,7 @@ import (
 	"errors"
 	"fmt"
 
+	"github.com/ajitpratap0/GoSQLX/internal/tokscratch"
 	"github.com/ajitpratap0/GoSQLX/pkg/formatter"
 	"github.com/ajitpratap0/GoSQLX/pkg/models"
 	"github.com/ajitpratap0/GoSQLX/pkg/sql/ast"
@@ -259,6 +260,10 @@ func (t *Tree) Clone() *Tree {
 // reachable via errors.As or the ErrorCode / ErrorLocation / ErrorHint
 // helpers in this package.
 //
+// Retention: strings reachable from the Tree (via Raw, Statements or Walk)
+// are substrings of sql and keep it alive; strings.Clone values you retain
+// long-term. Tables, Columns and Functions return independent copies.
+//
 // Example:
 //
 //	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
@@ -308,23 +313,14 @@ func parseWithConfig(ctx context.Context, sql string, cfg parseOptions) (*ast.AS
 		return nil, fmt.Errorf("%w: %q", ErrUnsupportedDialect, cfg.dialect)
 	}
 
-	var (
-		tokens []models.TokenWithSpan
-		tokErr error
-	)
+	// PutTokenizer restores the default dialect, so a dialect configured here
+	// never leaks to a later pool user.
+	tkz := tokenizer.GetTokenizer()
+	defer tokenizer.PutTokenizer(tkz)
 	if cfg.dialect != "" {
-		// Dialect-aware tokenizer cannot currently be obtained from the
-		// shared pool; this matches existing ParseBytesWithDialect behaviour.
-		tkz, err := tokenizer.NewWithDialect(keywords.SQLDialect(cfg.dialect))
-		if err != nil {
-			return nil, fmt.Errorf("%w: tokenizer init: %v", ErrTokenize, err)
-		}
-		tokens, tokErr = tkz.TokenizeContext(ctx, []byte(sql))
-	} else {
-		tkz := tokenizer.GetTokenizer()
-		defer tokenizer.PutTokenizer(tkz)
-		tokens, tokErr = tkz.TokenizeContext(ctx, []byte(sql))
+		tkz.SetDialect(keywords.SQLDialect(cfg.dialect))
 	}
+	tokens, tokErr := tokscratch.StringContext(ctx, tkz, sql)
 	if tokErr != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return nil, wrapContextErr(ctxErr)
@@ -340,6 +336,9 @@ func parseWithConfig(ctx context.Context, sql string, cfg parseOptions) (*ast.AS
 	if cfg.dialect != "" {
 		p.ApplyOptions(parser.WithDialect(cfg.dialect))
 	}
+	if cfg.pipesAsConcat {
+		p.ApplyOptions(parser.WithPipesAsConcat())
+	}
 
 	if cfg.recover {
 		stmts, errs := p.ParseWithRecoveryFromModelTokens(tokens)
@@ -349,7 +348,11 @@ func parseWithConfig(ctx context.Context, sql string, cfg parseOptions) (*ast.AS
 			joined := errors.Join(errs...)
 			return &ast.AST{Statements: stmts}, fmt.Errorf("%w: %w", ErrSyntax, joined)
 		}
-		return &ast.AST{Statements: stmts}, nil
+		recovered := &ast.AST{Statements: stmts}
+		if cfg.comments {
+			attachComments(recovered, tkz.Comments)
+		}
+		return recovered, nil
 	}
 
 	astNode, err := p.ParseContextFromModelTokens(ctx, tokens)
@@ -359,7 +362,19 @@ func parseWithConfig(ctx context.Context, sql string, cfg parseOptions) (*ast.AS
 		}
 		return nil, fmt.Errorf("%w: %w", ErrSyntax, err)
 	}
+	if cfg.comments {
+		attachComments(astNode, tkz.Comments)
+	}
 	return astNode, nil
+}
+
+// attachComments copies the tokenizer's comments onto a. The tokenizer reuses
+// its slice, so the AST gets its own.
+func attachComments(a *ast.AST, comments []models.Comment) {
+	if len(comments) == 0 {
+		return
+	}
+	a.Comments = append(a.Comments[:0], comments...)
 }
 
 // wrapContextErr returns the context error wrapped in ErrTimeout so callers
@@ -422,11 +437,8 @@ func WithUppercaseKeywords(on bool) FormatOption {
 // concrete ast.FormatOptions the formatter consumes.
 func buildASTFormatOptions(opts []FormatOption) ast.FormatOptions {
 	cfg := defaultFormatOptions()
-	for _, opt := range opts {
-		if opt == nil {
-			continue
-		}
-		opt(&cfg)
+	if len(opts) > 0 {
+		cfg = applyFormatOptions(cfg, opts)
 	}
 
 	kwCase := ast.KeywordPreserve
@@ -442,6 +454,19 @@ func buildASTFormatOptions(opts []FormatOption) ast.FormatOptions {
 		NewlinePerClause: cfg.indentWidth > 0,
 		AddSemicolon:     false,
 	}
+}
+
+// applyFormatOptions applies opts to cfg. It is separate from
+// buildASTFormatOptions because passing &cfg to an option moves cfg to the
+// heap; this way only calls that pass options pay for that allocation.
+func applyFormatOptions(cfg formatOptions, opts []FormatOption) formatOptions {
+	for _, opt := range opts {
+		if opt == nil {
+			continue
+		}
+		opt(&cfg)
+	}
+	return cfg
 }
 
 // FormatTree renders a Tree back to SQL text using the AST-based formatter.

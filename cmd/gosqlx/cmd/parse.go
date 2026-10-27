@@ -28,6 +28,7 @@ var (
 	parseShowAST    bool
 	parseShowTokens bool
 	parseTreeView   bool
+	parseDialect    string
 )
 
 // parseCmd represents the parse command
@@ -58,6 +59,11 @@ Performance: Direct AST inspection without intermediate representations`,
 }
 
 func parseRun(cmd *cobra.Command, args []string) error {
+	// Reject unknown dialect names early before any parsing.
+	if err := normalizeDialectFlag(&parseDialect); err != nil {
+		return err
+	}
+
 	// Handle stdin input
 	if len(args) == 0 || (len(args) == 1 && args[0] == "-") {
 		if ShouldReadFromStdin(args) {
@@ -91,10 +97,12 @@ func parseRun(cmd *cobra.Command, args []string) error {
 		TreeView:   parseTreeView,
 		Format:     format,
 		Verbose:    verbose,
+		Dialect:    parseDialect,
 	})
 
 	// Create parser with injectable output writers
-	parser := NewParser(cmd.OutOrStdout(), cmd.ErrOrStderr(), opts)
+	out, finish := outputSink(cmd)
+	parser := NewParser(out, cmd.ErrOrStderr(), opts)
 
 	// Run parsing
 	result, err := parser.Parse(args[0])
@@ -108,7 +116,10 @@ func parseRun(cmd *cobra.Command, args []string) error {
 	}
 
 	// Display the result
-	return parser.Display(result)
+	if err := parser.Display(result); err != nil {
+		return err
+	}
+	return finish()
 }
 
 // parseFromStdin handles parsing from stdin input
@@ -148,10 +159,12 @@ func parseFromStdin(cmd *cobra.Command) error {
 		TreeView:   parseTreeView,
 		Format:     format,
 		Verbose:    verbose,
+		Dialect:    parseDialect,
 	})
 
 	// Create parser
-	parser := NewParser(cmd.OutOrStdout(), cmd.ErrOrStderr(), opts)
+	out, finish := outputSink(cmd)
+	parser := NewParser(out, cmd.ErrOrStderr(), opts)
 
 	// Parse the stdin content (Parse accepts string input directly)
 	result, err := parser.Parse(string(content))
@@ -165,7 +178,10 @@ func parseFromStdin(cmd *cobra.Command) error {
 	}
 
 	// Display the result
-	return parser.Display(result)
+	if err := parser.Display(result); err != nil {
+		return err
+	}
+	return finish()
 }
 
 func init() {
@@ -174,4 +190,5 @@ func init() {
 	parseCmd.Flags().BoolVar(&parseShowAST, "ast", false, "show detailed AST structure")
 	parseCmd.Flags().BoolVar(&parseShowTokens, "tokens", false, "show tokenization output")
 	parseCmd.Flags().BoolVar(&parseTreeView, "tree", false, "show tree visualization")
+	parseCmd.Flags().StringVar(&parseDialect, "dialect", "", dialectFlagUsage("default: postgresql"))
 }

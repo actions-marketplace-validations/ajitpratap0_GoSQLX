@@ -274,6 +274,37 @@ func TestCapabilities_KnownFlags(t *testing.T) {
 	}
 }
 
+// TestCapabilities_PipesAsLogicalOr verifies that only MySQL and MariaDB
+// treat || as logical OR by default (#781).
+func TestCapabilities_PipesAsLogicalOr(t *testing.T) {
+	t.Parallel()
+	for _, d := range []Dialect{
+		Unknown, Generic, PostgreSQL, MySQL, MariaDB, SQLServer, Oracle,
+		SQLite, Snowflake, ClickHouse, BigQuery, Redshift,
+	} {
+		want := d == MySQL || d == MariaDB
+		if got := d.Capabilities().PipesAsLogicalOr; got != want {
+			t.Errorf("%q.Capabilities().PipesAsLogicalOr = %v, want %v", d, got, want)
+		}
+	}
+}
+
+// TestCapabilities_CompositeFieldAccess pins which dialects accept
+// (expr).field: those with composite / struct values plus the standard and
+// default dialects (#839).
+func TestCapabilities_CompositeFieldAccess(t *testing.T) {
+	t.Parallel()
+	for _, d := range []Dialect{
+		Unknown, Generic, PostgreSQL, MySQL, MariaDB, SQLServer, Oracle,
+		SQLite, Snowflake, ClickHouse, BigQuery, Redshift,
+	} {
+		want := d == Unknown || d == Generic || d == PostgreSQL || d == BigQuery
+		if got := d.Capabilities().SupportsCompositeFieldAccess; got != want {
+			t.Errorf("%q.Capabilities().SupportsCompositeFieldAccess = %v, want %v", d, got, want)
+		}
+	}
+}
+
 // TestCapabilities_UnknownIsPermissive verifies the Unknown dialect returns
 // the permissive default that enables common standard features. Callers
 // that never pass WithDialect rely on this.

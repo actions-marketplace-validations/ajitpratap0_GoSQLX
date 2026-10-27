@@ -26,8 +26,6 @@ import (
 	"github.com/ajitpratap0/GoSQLX/cmd/gosqlx/internal/output"
 	"github.com/ajitpratap0/GoSQLX/pkg/models"
 	"github.com/ajitpratap0/GoSQLX/pkg/sql/ast"
-	"github.com/ajitpratap0/GoSQLX/pkg/sql/parser"
-	"github.com/ajitpratap0/GoSQLX/pkg/sql/tokenizer"
 )
 
 // CLIParserOptions contains configuration for the SQL parser CLI
@@ -37,6 +35,7 @@ type CLIParserOptions struct {
 	TreeView   bool
 	Format     string
 	Verbose    bool
+	Dialect    string
 }
 
 // Parser provides SQL parsing functionality with injectable output
@@ -73,9 +72,13 @@ func (p *Parser) Parse(input string) (*ParserResult, error) {
 		return result, result.Error
 	}
 
-	// Use pooled tokenizer
-	tkz := tokenizer.GetTokenizer()
-	defer tokenizer.PutTokenizer(tkz)
+	// Acquire a tokenizer for the configured dialect (pooled for the default)
+	tkz, releaseTkz, err := tokenizerForDialect(p.Opts.Dialect)
+	if err != nil {
+		result.Error = fmt.Errorf("tokenizer setup failed: %w", err)
+		return result, result.Error
+	}
+	defer releaseTkz()
 
 	// Tokenize
 	tokens, err := tkz.Tokenize(inputResult.Content)
@@ -91,8 +94,13 @@ func (p *Parser) Parse(input string) (*ParserResult, error) {
 		return result, nil
 	}
 
+	if !hasStatementTokens(tokens) {
+		result.Error = errNoStatements
+		return result, result.Error
+	}
+
 	// Parse to AST with proper error handling for memory management
-	pr := parser.NewParser()
+	pr := parserForDialect(p.Opts.Dialect)
 	defer pr.Release()
 	astObj, err := pr.ParseFromModelTokens(result.Tokens)
 	if err != nil {
@@ -195,8 +203,12 @@ func (p *Parser) displayAST(result *ParserResult) error {
 	}
 
 	var statements []StatementDisplay
+	stmtCount := 0 // GO separators are listed but not counted, as in analyze
 	for _, stmt := range result.AST.Statements {
 		statements = append(statements, convertStatement(stmt))
+		if _, isBatch := stmt.(*ast.BatchSeparator); !isBatch {
+			stmtCount++
+		}
 	}
 
 	display := ASTDisplay{
@@ -222,7 +234,7 @@ func (p *Parser) displayAST(result *ParserResult) error {
 	default:
 		fmt.Fprintf(p.Out, "AST Structure:\n")
 		fmt.Fprintf(p.Out, "  Type: %s\n", display.Type)
-		fmt.Fprintf(p.Out, "  Statements: %d\n", len(display.Statements))
+		fmt.Fprintf(p.Out, "  Statements: %d\n", stmtCount)
 		fmt.Fprintf(p.Out, "  Token Count: %d\n", display.TokenCount)
 		fmt.Fprintf(p.Out, "  SQL Compliance: %s\n", display.Metadata["sql_compliance"])
 		fmt.Fprintf(p.Out, "\nStatements:\n")
@@ -289,7 +301,7 @@ func (p *Parser) displayTree(astObj *ast.AST) error {
 			if len(s.OrderBy) > 0 {
 				fmt.Fprintf(p.Out, "%s├── OrderBy\n", childPrefix)
 			}
-			if s.Limit != nil {
+			if s.HasLimit() {
 				fmt.Fprintf(p.Out, "%s└── Limit\n", childPrefix)
 			}
 		}
@@ -328,7 +340,7 @@ func convertStatement(stmt ast.Statement) StatementDisplay {
 		if len(s.OrderBy) > 0 {
 			details["has_order_by"] = true
 		}
-		if s.Limit != nil {
+		if s.HasLimit() {
 			details["has_limit"] = true
 		}
 		if s.With != nil {
@@ -370,6 +382,7 @@ type ParserFlags struct {
 	TreeView   bool
 	Format     string
 	Verbose    bool
+	Dialect    string
 }
 
 // ParserOptionsFromConfig creates CLIParserOptions from config and CLI flags
@@ -394,6 +407,9 @@ func ParserOptionsFromConfig(cfg *config.Config, flagsChanged map[string]bool, f
 	}
 	if flagsChanged["verbose"] {
 		opts.Verbose = flags.Verbose
+	}
+	if flagsChanged["dialect"] {
+		opts.Dialect = flags.Dialect
 	}
 
 	return opts

@@ -145,6 +145,8 @@
 //
 // The scanner uses pre-compiled regex patterns (initialized once at package load)
 // for optimal performance. Scanning is thread-safe and suitable for concurrent use.
+// Regex groups are guarded by case-fold-aware literal prefilters derived from each
+// pattern at init, so clean input rarely reaches the regex engine.
 //
 // # Production Integration
 //
@@ -223,113 +225,170 @@ var severityOrder = map[Severity]int{
 	SeverityCritical: 3,
 }
 
+// patternGroup is the set of regexes for one PatternType together with the
+// severity, risk and suggestion reported for any of them.
+type patternGroup struct {
+	patterns   []compiledPattern
+	severity   Severity
+	risk       string
+	suggestion string
+}
+
+// commentPattern is a comment-bypass regex with its description and severity.
+type commentPattern struct {
+	compiledPattern
+	description string
+	severity    Severity
+}
+
 // Pre-compiled regex patterns for performance (compiled once at package init)
 var (
-	compiledPatterns     map[PatternType][]*regexp.Regexp
+	// regexGroups is built once by initCompiledPatterns under compiledPatternsOnce
+	// and is read-only afterwards, so it is safe for concurrent use.
+	regexGroups          map[PatternType]*patternGroup
 	compiledPatternsOnce sync.Once
 
 	// Comment detection patterns (pre-compiled)
-	commentPatterns []struct {
-		re          *regexp.Regexp
-		description string
-		severity    Severity
-	}
+	commentPatterns     []commentPattern
 	commentPatternsOnce sync.Once
 
 	// tautologyCapturePatterns are used by detectTautologyInSQL to find candidate
 	// equality pairs. Each pattern captures a left-hand value; the caller verifies
 	// that the right-hand value matches. Go RE2 does not support backreferences so
 	// the two-step approach is used instead.
-	tautologyCapturePatterns []*regexp.Regexp
+	tautologyCapturePatterns []compiledPattern
 	tautologyCaptureOnce     sync.Once
 )
 
 // initCompiledPatterns initializes all regex patterns once at package level.
 func initCompiledPatterns() {
-	compiledPatterns = make(map[PatternType][]*regexp.Regexp)
+	regexGroups = map[PatternType]*patternGroup{
+		// Time-based blind injection functions
+		PatternTimeBased: {
+			patterns: []compiledPattern{
+				compilePattern(`(?i)\bSLEEP\s*\(`),
+				compilePattern(`(?i)\bWAITFOR\s+DELAY\b`),
+				compilePattern(`(?i)\bpg_sleep\s*\(`),
+				compilePattern(`(?i)\bBENCHMARK\s*\(`),
+				compilePattern(`(?i)\bDBMS_LOCK\.SLEEP\s*\(`),
+			},
+			severity:   SeverityHigh,
+			risk:       "Time-based blind SQL injection",
+			suggestion: "Review and sanitize SQL input",
+		},
 
-	// Time-based blind injection functions
-	compiledPatterns[PatternTimeBased] = []*regexp.Regexp{
-		regexp.MustCompile(`(?i)\bSLEEP\s*\(`),
-		regexp.MustCompile(`(?i)\bWAITFOR\s+DELAY\b`),
-		regexp.MustCompile(`(?i)\bpg_sleep\s*\(`),
-		regexp.MustCompile(`(?i)\bBENCHMARK\s*\(`),
-		regexp.MustCompile(`(?i)\bDBMS_LOCK\.SLEEP\s*\(`),
-	}
+		// Out-of-band / dangerous functions
+		PatternOutOfBand: {
+			patterns: []compiledPattern{
+				compilePattern(`(?i)\bxp_cmdshell\b`),
+				compilePattern(`(?i)\bLOAD_FILE\s*\(`),
+				compilePattern(`(?i)\bINTO\s+OUTFILE\b`),
+				compilePattern(`(?i)\bINTO\s+DUMPFILE\b`),
+				compilePattern(`(?i)\bUTL_HTTP\b`),
+				compilePattern(`(?i)\bDBMS_LDAP\b`),
+				compilePattern(`(?i)\bEXEC\s+master\b`),
+				compilePattern(`(?i)\bsp_oacreate\b`),
+				// ClickHouse table functions that reach files, URLs, object
+				// stores, other servers or external programs.
+				compilePattern(`(?i)\b(?:FROM|JOIN)\s+(?:url|urlCluster|file|fileCluster|remote|remoteSecure|s3|s3Cluster|gcs|azureBlobStorage|hdfs|hdfsCluster|jdbc|odbc|mysql|postgresql|mongodb|redis|sqlite|executable)\s*\(`),
+			},
+			severity:   SeverityCritical,
+			risk:       "Out-of-band data exfiltration or command execution",
+			suggestion: "Review and sanitize SQL input",
+		},
 
-	// Out-of-band / dangerous functions
-	compiledPatterns[PatternOutOfBand] = []*regexp.Regexp{
-		regexp.MustCompile(`(?i)\bxp_cmdshell\b`),
-		regexp.MustCompile(`(?i)\bLOAD_FILE\s*\(`),
-		regexp.MustCompile(`(?i)\bINTO\s+OUTFILE\b`),
-		regexp.MustCompile(`(?i)\bINTO\s+DUMPFILE\b`),
-		regexp.MustCompile(`(?i)\bUTL_HTTP\b`),
-		regexp.MustCompile(`(?i)\bDBMS_LDAP\b`),
-		regexp.MustCompile(`(?i)\bEXEC\s+master\b`),
-		regexp.MustCompile(`(?i)\bsp_oacreate\b`),
-	}
+		// Dangerous functions that might indicate injection
+		PatternDangerousFunc: {
+			patterns: []compiledPattern{
+				compilePattern(`(?i)\bEXEC\s*\(`),
+				compilePattern(`(?i)\bEXECUTE\s+IMMEDIATE\b`),
+				compilePattern(`(?i)\bsp_executesql\b`),
+				compilePattern(`(?i)\bPREPARE\s+\w+\s+FROM\b`),
+			},
+			severity:   SeverityMedium,
+			risk:       "Dynamic SQL execution vulnerability",
+			suggestion: "Review and sanitize SQL input",
+		},
 
-	// Dangerous functions that might indicate injection
-	compiledPatterns[PatternDangerousFunc] = []*regexp.Regexp{
-		regexp.MustCompile(`(?i)\bEXEC\s*\(`),
-		regexp.MustCompile(`(?i)\bEXECUTE\s+IMMEDIATE\b`),
-		regexp.MustCompile(`(?i)\bsp_executesql\b`),
-		regexp.MustCompile(`(?i)\bPREPARE\s+\w+\s+FROM\b`),
-	}
+		// Tautology patterns (always-true conditions used in SQL injection).
+		// Note: Go's RE2 engine does not support backreferences, so equality-based
+		// tautologies (1=1, 'a'='a') are handled by detectTautologyInSQL; only the
+		// simple OR TRUE / || TRUE forms are matched here.
+		PatternTautology: {
+			patterns: []compiledPattern{
+				// OR TRUE
+				compilePattern(`(?i)\bOR\s+TRUE\b`),
+				// || TRUE: || is logical OR in MySQL and MariaDB (#781), so
+				// ' || TRUE -- is the same bypass as ' OR TRUE --.
+				compilePattern(`(?i)\|\|\s*TRUE\b`),
+			},
+			severity:   SeverityCritical,
+			risk:       "Authentication bypass via always-true condition",
+			suggestion: "Use parameterized queries to prevent tautology injection",
+		},
 
-	// Tautology patterns (always-true conditions used in SQL injection).
-	// Note: Go's RE2 engine does not support backreferences, so equality of the
-	// two sides is verified in detectTautologyInSQL (called separately from ScanSQL).
-	// These patterns are intentionally left empty; tautology detection in raw SQL
-	// is handled by the dedicated detectTautologyInSQL helper.
-	compiledPatterns[PatternTautology] = []*regexp.Regexp{
-		// OR TRUE
-		regexp.MustCompile(`(?i)\bOR\s+TRUE\b`),
-	}
+		// UNION injection fingerprints (CRITICAL): system table access or NULL-padding.
+		// Also detects bare references to system catalogs, which are injection fingerprints
+		// regardless of whether a UNION is present.
+		PatternUnionInjection: {
+			patterns: []compiledPattern{
+				// System table access via UNION (injection fingerprint)
+				compilePattern(`(?i)UNION\s+(ALL\s+)?SELECT.*\b(information_schema|pg_catalog|mysql\b|sys\.)\b`),
+				// NULL-padded columns (classic injection to match column count)
+				compilePattern(`(?i)UNION\s+(ALL\s+)?SELECT\s+(?:NULL,?\s*){2,}`),
+				// Bare system catalog references (schema enumeration fingerprint)
+				compilePattern(`(?i)\binformation_schema\b`),
+			},
+			severity:   SeverityCritical,
+			risk:       "UNION-based SQL injection with injection fingerprint (system table or NULL padding)",
+			suggestion: "Use parameterized queries and block system table access",
+		},
 
-	// UNION injection fingerprints (CRITICAL): system table access or NULL-padding.
-	// Also detects bare references to system catalogs, which are injection fingerprints
-	// regardless of whether a UNION is present.
-	compiledPatterns[PatternUnionInjection] = []*regexp.Regexp{
-		// System table access via UNION (injection fingerprint)
-		regexp.MustCompile(`(?i)UNION\s+(ALL\s+)?SELECT.*\b(information_schema|pg_catalog|mysql\b|sys\.)\b`),
-		// NULL-padded columns (classic injection to match column count)
-		regexp.MustCompile(`(?i)UNION\s+(ALL\s+)?SELECT\s+(?:NULL,?\s*){2,}`),
-		// Bare system catalog references (schema enumeration fingerprint)
-		regexp.MustCompile(`(?i)\binformation_schema\b`),
-	}
+		// Generic UNION SELECT (HIGH): may be legitimate or injection
+		PatternUnionGeneric: {
+			patterns: []compiledPattern{
+				compilePattern(`(?i)\bUNION\s+(ALL\s+)?SELECT\b`),
+			},
+			severity:   SeverityHigh,
+			risk:       "Possible UNION-based data extraction; review for legitimacy",
+			suggestion: "Verify UNION is intentional and all inputs are parameterized",
+		},
 
-	// Generic UNION SELECT (HIGH): may be legitimate or injection
-	compiledPatterns[PatternUnionGeneric] = []*regexp.Regexp{
-		regexp.MustCompile(`(?i)\bUNION\s+(ALL\s+)?SELECT\b`),
-	}
-
-	// Stacked query injection patterns (destructive statements after semicolon)
-	compiledPatterns[PatternStackedQuery] = []*regexp.Regexp{
-		regexp.MustCompile(`;\s*(?i)(DROP|DELETE|TRUNCATE|UPDATE|INSERT|ALTER)\b`),
-		regexp.MustCompile(`;\s*(?i)EXEC\b`),
-		regexp.MustCompile(`;\s*(?i)EXECUTE\b`),
+		// Stacked query injection patterns (destructive statements after semicolon)
+		PatternStackedQuery: {
+			patterns: []compiledPattern{
+				compilePattern(`;\s*(?i)(DROP|DELETE|TRUNCATE|UPDATE|INSERT|ALTER)\b`),
+				compilePattern(`;\s*(?i)EXEC\b`),
+				compilePattern(`;\s*(?i)EXECUTE\b`),
+			},
+			severity:   SeverityCritical,
+			risk:       "Stacked query injection with destructive operations",
+			suggestion: "Block semicolons in user input or use parameterized queries",
+		},
 	}
 }
 
 // initCommentPatterns initializes comment detection patterns once.
 func initCommentPatterns() {
-	commentPatterns = []struct {
-		re          *regexp.Regexp
-		description string
-		severity    Severity
-	}{
-		{regexp.MustCompile(`--\s*$`), "Trailing SQL comment may indicate injection", SeverityMedium},
-		{regexp.MustCompile(`--\s*['")\]]`), "Comment after quote/bracket (potential bypass)", SeverityHigh},
-		{regexp.MustCompile(`/\*[^*]*\*+(?:[^/*][^*]*\*+)*/\s*$`), "Unclosed or trailing block comment may indicate injection", SeverityMedium},
-		{regexp.MustCompile(`/\*!.*\*/`), "MySQL conditional comment (version-specific execution)", SeverityMedium},
-		{regexp.MustCompile(`#\s*$`), "Hash comment at end (MySQL)", SeverityMedium},
-		{regexp.MustCompile(`;\s*--`), "Statement terminator followed by comment", SeverityHigh},
+	commentPatterns = []commentPattern{
+		{compilePattern(`--\s*$`), "Trailing SQL comment may indicate injection", SeverityMedium},
+		{compilePattern(`--\s*['")\]]`), "Comment after quote/bracket (potential bypass)", SeverityHigh},
+		{compilePattern(`/\*[^*]*\*+(?:[^/*][^*]*\*+)*/\s*$`), "Unclosed or trailing block comment may indicate injection", SeverityMedium},
+		{compilePattern(`/\*!.*\*/`), "MySQL conditional comment (version-specific execution)", SeverityMedium},
+		{compilePattern(`#\s*$`), "Hash comment at end (MySQL)", SeverityMedium},
+		{compilePattern(`;\s*--`), "Statement terminator followed by comment", SeverityHigh},
 	}
 }
 
 // maxRegexInputLen guards against ReDoS by limiting the input length
 // fed to regexes with nested quantifiers (e.g. the block-comment pattern).
+//
+// The cap applies to the comment and tautology groups only; the other regex
+// groups remain uncapped exactly as before, so findings on inputs longer than
+// 10_000 bytes are unchanged. The literal prefilters always see the whole
+// (dollar-quote-stripped) input, so a prefilter can never hide a match that lies
+// beyond byte 10_000. Go's RE2 engine is linear-time, so this cap is a
+// constant-factor guard rather than a catastrophic-backtracking fix.
 const maxRegexInputLen = 10_000
 
 func safeRegexMatch(re *regexp.Regexp, s string) bool {
@@ -344,13 +403,13 @@ func safeRegexMatch(re *regexp.Regexp, s string) bool {
 // sides of an equality; detectTautologyInSQL then verifies the two captured groups
 // are equal before reporting a finding.
 func initTautologyCapturePatterns() {
-	tautologyCapturePatterns = []*regexp.Regexp{
+	tautologyCapturePatterns = []compiledPattern{
 		// Numeric: two identical digit sequences around '=' (bounded to prevent ReDoS)
-		regexp.MustCompile(`(?i)\b(\d{1,6})\s*=\s*(\d{1,6})\b`),
+		compilePattern(`(?i)\b(\d{1,6})\s*=\s*(\d{1,6})\b`),
 		// String literal: 'value' = 'value' (max 50 chars per side, no backtracking risk)
-		regexp.MustCompile(`(?i)('[^']{0,50}')\s*=\s*('[^']{0,50}')`),
+		compilePattern(`(?i)('[^']{0,50}')\s*=\s*('[^']{0,50}')`),
 		// Identifier: col = col (bounded length, word chars + dots)
-		regexp.MustCompile(`(?i)\b([a-z_][a-z0-9_.]{0,50})\s*=\s*([a-z_][a-z0-9_.]{0,50})\b`),
+		compilePattern(`(?i)\b([a-z_][a-z0-9_.]{0,50})\s*=\s*([a-z_][a-z0-9_.]{0,50})\b`),
 	}
 }
 
@@ -585,7 +644,8 @@ func (s *Scanner) Scan(tree *ast.AST) *ScanResult {
 // The method uses pre-compiled regex patterns to detect:
 //   - Comment-based injection (--, /**/, #)
 //   - Time-based blind injection (SLEEP, WAITFOR, pg_sleep, BENCHMARK)
-//   - Out-of-band data exfiltration (xp_cmdshell, LOAD_FILE, UTL_HTTP)
+//   - Out-of-band data exfiltration (xp_cmdshell, LOAD_FILE, UTL_HTTP,
+//     ClickHouse FROM url/file/remote/s3/... table functions)
 //   - Dangerous functions (EXEC, sp_executesql, PREPARE FROM)
 //   - UNION-based injection (UNION SELECT, information_schema)
 //   - Stacked query injection (semicolon-separated destructive statements)
@@ -604,6 +664,14 @@ func (s *Scanner) Scan(tree *ast.AST) *ScanResult {
 //	    }
 //	}
 func (s *Scanner) ScanSQL(sql string) *ScanResult {
+	return s.scanSQL(sql, true)
+}
+
+// scanSQL implements ScanSQL. With prefilter set, each regex is skipped when the
+// case-folded input lacks one of the literals every match must contain. With
+// prefilter unset every regex runs; tests use that path as the reference
+// implementation to prove the prefilters never change findings.
+func (s *Scanner) scanSQL(sql string, prefilter bool) *ScanResult {
 	result := &ScanResult{
 		Findings: make([]Finding, 0),
 	}
@@ -611,33 +679,43 @@ func (s *Scanner) ScanSQL(sql string) *ScanResult {
 	// Strip dollar-quoted string content to prevent false positives
 	sql = stripDollarQuotedStrings(sql)
 
+	// Case-fold the whole stripped input once for the literal prefilters. A nil
+	// folded slice disables prefiltering.
+	var folded []byte
+	if prefilter {
+		bp := getFoldBuf()
+		defer putFoldBuf(bp)
+		folded = foldASCII((*bp)[:0], sql)
+		*bp = folded
+	}
+
 	// Check for comment-based bypass patterns in raw SQL
-	s.detectCommentPatterns(sql, result)
+	s.detectCommentPatterns(sql, folded, result)
 
 	// Check for tautology patterns (OR 1=1, 'a'='a', etc.)
 	// detectRegexPatterns handles the simple OR TRUE pattern; detectTautologyInSQL
 	// handles equality-based tautologies using a two-step capture approach (RE2
 	// does not support backreferences, so equality is verified programmatically).
-	s.detectRegexPatterns(sql, PatternTautology, result)
-	s.detectTautologyInSQL(sql, result)
+	s.detectRegexPatterns(sql, folded, PatternTautology, result)
+	s.detectTautologyInSQL(sql, folded, result)
 
 	// Check for time-based patterns
-	s.detectRegexPatterns(sql, PatternTimeBased, result)
+	s.detectRegexPatterns(sql, folded, PatternTimeBased, result)
 
 	// Check for out-of-band patterns
-	s.detectRegexPatterns(sql, PatternOutOfBand, result)
+	s.detectRegexPatterns(sql, folded, PatternOutOfBand, result)
 
 	// Check for dangerous function patterns
-	s.detectRegexPatterns(sql, PatternDangerousFunc, result)
+	s.detectRegexPatterns(sql, folded, PatternDangerousFunc, result)
 
 	// Check for UNION injection fingerprints (CRITICAL: system tables, NULL-padding)
-	s.detectRegexPatterns(sql, PatternUnionInjection, result)
+	s.detectRegexPatterns(sql, folded, PatternUnionInjection, result)
 
 	// Check for generic UNION SELECT (HIGH: may be legitimate, but warrants review)
-	s.detectRegexPatterns(sql, PatternUnionGeneric, result)
+	s.detectRegexPatterns(sql, folded, PatternUnionGeneric, result)
 
 	// Check for stacked query patterns
-	s.detectRegexPatterns(sql, PatternStackedQuery, result)
+	s.detectRegexPatterns(sql, folded, PatternStackedQuery, result)
 
 	// Update counts
 	s.updateCounts(result)
@@ -677,6 +755,39 @@ func (s *Scanner) scanSelectStatement(stmt *ast.SelectStatement, result *ScanRes
 	for _, col := range stmt.Columns {
 		s.scanExpressionForDangerousFunctions(col, result)
 	}
+
+	// Check table-function references in FROM and JOIN. Joins[i].Left
+	// repeats a reference already in From or an earlier join, so only the
+	// right side is scanned.
+	for i := range stmt.From {
+		s.scanTableReference(&stmt.From[i], result)
+	}
+	for i := range stmt.Joins {
+		s.scanTableReference(&stmt.Joins[i].Right, result)
+	}
+}
+
+// scanTableReference checks a function-call table reference such as
+// ClickHouse FROM url(...) or PostgreSQL FROM generate_series(...): the
+// function name against the out-of-band table functions, and the call and
+// its arguments against the dangerous function lists.
+func (s *Scanner) scanTableReference(ref *ast.TableReference, result *ScanResult) {
+	if ref == nil || ref.TableFunc == nil {
+		return
+	}
+	if risk, found := outOfBandTableFuncNames[strings.ToUpper(ref.TableFunc.Name)]; found {
+		finding := Finding{
+			Severity:    SeverityCritical,
+			Pattern:     PatternOutOfBand,
+			Description: "Out-of-band table function detected: " + ref.TableFunc.Name,
+			Risk:        risk,
+			Suggestion:  "Block table functions that reach files, URLs or other servers, or use an allowlist",
+		}
+		if s.shouldInclude(finding.Severity) {
+			result.Findings = append(result.Findings, finding)
+		}
+	}
+	s.scanFunctionCall(ref.TableFunc, result)
 }
 
 // scanInsertStatement analyzes INSERT for injection patterns.
@@ -711,20 +822,29 @@ func (s *Scanner) scanDeleteStatement(stmt *ast.DeleteStatement, result *ScanRes
 }
 
 // scanSetOperation analyzes UNION/EXCEPT/INTERSECT for injection patterns.
+//
+// Parenthesized operands produce nested SetOperation trees on either side
+// (e.g. "a UNION (b UNION c)"), so the whole tree is walked once for UNION
+// operands and once for the per-statement checks of each leaf.
 func (s *Scanner) scanSetOperation(stmt *ast.SetOperation, result *ScanResult) {
-	// UNION-based injection detection
-	if strings.ToUpper(stmt.Operator) == "UNION" {
-		// Check if UNION might be used for data extraction
-		s.checkUnionInjection(stmt, result)
-	}
+	// UNION-based injection detection over the whole set-operation tree.
+	s.checkUnionInjection(stmt, false, result)
 
-	// Recursively scan left and right statements
-	// Note: SetOperation.Left and .Right are already ast.Statement type
-	if stmt.Left != nil {
-		s.scanStatement(stmt.Left, result)
-	}
-	if stmt.Right != nil {
-		s.scanStatement(stmt.Right, result)
+	// Scan every leaf statement of the tree.
+	s.scanSetOperationLeaves(stmt, result)
+}
+
+// scanSetOperationLeaves runs the per-statement checks on each non-set-operation
+// operand of stmt, descending into nested set operations.
+func (s *Scanner) scanSetOperationLeaves(stmt *ast.SetOperation, result *ScanResult) {
+	for _, operand := range [2]ast.Statement{stmt.Left, stmt.Right} {
+		switch op := operand.(type) {
+		case nil:
+		case *ast.SetOperation:
+			s.scanSetOperationLeaves(op, result)
+		default:
+			s.scanStatement(op, result)
+		}
 	}
 }
 
@@ -743,6 +863,17 @@ func (s *Scanner) scanExpression(expr ast.Expression, result *ScanResult, contex
 		if e.Expr != nil {
 			s.scanExpression(e.Expr, result, context)
 		}
+	case *ast.ParenthesizedExpression:
+		s.scanExpression(e.Expr, result, context)
+	case *ast.FieldAccessExpression:
+		s.scanExpression(e.Expr, result, context)
+	case *ast.ArraySubscriptExpression, *ast.ArraySliceExpression:
+		// A subscript or slice on a call result, such as pg_sleep(5)[1].
+		s.scanExpressionForDangerousFunctions(e, result)
+	case *ast.MatchAgainstExpression, *ast.AssignmentExpression, *ast.IntervalExpression,
+		*ast.KeywordArgument, *ast.OuterJoinMarker, *ast.ConnectByRootExpression:
+		// Operands of MATCH ... AGAINST (SLEEP(5)), @v := SLEEP(5), ...
+		s.scanExpressionForDangerousFunctions(e, result)
 	}
 }
 
@@ -788,8 +919,9 @@ func (s *Scanner) isTautology(expr *ast.BinaryExpression) bool {
 	}
 
 	// Check for LiteralValue tautologies: 1=1, 2=2, 'a'='a', etc.
-	leftLit, leftIsLit := expr.Left.(*ast.LiteralValue)
-	rightLit, rightIsLit := expr.Right.(*ast.LiteralValue)
+	left, right := unwrapParens(expr.Left), unwrapParens(expr.Right)
+	leftLit, leftIsLit := left.(*ast.LiteralValue)
+	rightLit, rightIsLit := right.(*ast.LiteralValue)
 
 	if leftIsLit && rightIsLit {
 		// Same literal values
@@ -801,8 +933,8 @@ func (s *Scanner) isTautology(expr *ast.BinaryExpression) bool {
 	}
 
 	// Check for identifier tautologies: col=col
-	leftIdent, leftIsIdent := expr.Left.(*ast.Identifier)
-	rightIdent, rightIsIdent := expr.Right.(*ast.Identifier)
+	leftIdent, leftIsIdent := left.(*ast.Identifier)
+	rightIdent, rightIsIdent := right.(*ast.Identifier)
 
 	if leftIsIdent && rightIsIdent {
 		if leftIdent.Name == rightIdent.Name {
@@ -816,7 +948,7 @@ func (s *Scanner) isTautology(expr *ast.BinaryExpression) bool {
 // checkOrInjection checks for OR-based injection patterns.
 func (s *Scanner) checkOrInjection(expr *ast.BinaryExpression, result *ScanResult) {
 	// Check if the OR condition contains a tautology
-	if rightBin, ok := expr.Right.(*ast.BinaryExpression); ok {
+	if rightBin, ok := unwrapParens(expr.Right).(*ast.BinaryExpression); ok {
 		if s.isTautology(rightBin) {
 			finding := Finding{
 				Severity:    SeverityCritical,
@@ -831,7 +963,7 @@ func (s *Scanner) checkOrInjection(expr *ast.BinaryExpression, result *ScanResul
 		}
 	}
 
-	if leftBin, ok := expr.Left.(*ast.BinaryExpression); ok {
+	if leftBin, ok := unwrapParens(expr.Left).(*ast.BinaryExpression); ok {
 		if s.isTautology(leftBin) {
 			finding := Finding{
 				Severity:    SeverityCritical,
@@ -847,47 +979,79 @@ func (s *Scanner) checkOrInjection(expr *ast.BinaryExpression, result *ScanResul
 	}
 }
 
-// checkUnionInjection analyzes UNION for potential data extraction.
-func (s *Scanner) checkUnionInjection(stmt *ast.SetOperation, result *ScanResult) {
-	// Check if right side SELECT has suspicious patterns
-	if rightSelect, ok := stmt.Right.(*ast.SelectStatement); ok {
-		// Check for NULL placeholders (common in UNION injection)
-		nullCount := 0
-		for _, col := range rightSelect.Columns {
-			if ident, ok := col.(*ast.Identifier); ok {
-				if strings.ToUpper(ident.Name) == "NULL" {
-					nullCount++
-				}
+// unwrapParens strips any number of enclosing ParenthesizedExpression nodes so
+// that grouping parentheses, e.g. `OR (1 = 1)`, do not hide injection patterns.
+func unwrapParens(expr ast.Expression) ast.Expression {
+	for {
+		p, ok := expr.(*ast.ParenthesizedExpression)
+		if !ok || p == nil {
+			return expr
+		}
+		expr = p.Expr
+	}
+}
+
+// checkUnionInjection analyzes UNION for potential data extraction. It walks
+// the whole set-operation tree and checks every SELECT that appears anywhere in
+// the right-hand operand of a UNION (inUnionRight), including the leftmost
+// SELECT of a parenthesized group such as "x UNION (SELECT ... UNION ...)".
+// Each SELECT is visited exactly once, so no finding is reported twice.
+func (s *Scanner) checkUnionInjection(stmt *ast.SetOperation, inUnionRight bool, result *ScanResult) {
+	isUnion := strings.EqualFold(stmt.Operator, "UNION")
+	s.checkUnionOperand(stmt.Left, inUnionRight, result)
+	s.checkUnionOperand(stmt.Right, inUnionRight || isUnion, result)
+}
+
+// checkUnionOperand dispatches one set-operation operand for checkUnionInjection.
+func (s *Scanner) checkUnionOperand(operand ast.Statement, inUnionRight bool, result *ScanResult) {
+	switch op := operand.(type) {
+	case *ast.SetOperation:
+		s.checkUnionInjection(op, inUnionRight, result)
+	case *ast.SelectStatement:
+		if inUnionRight {
+			s.checkUnionSelect(op, result)
+		}
+	}
+}
+
+// checkUnionSelect checks a single SELECT used as a UNION operand.
+func (s *Scanner) checkUnionSelect(rightSelect *ast.SelectStatement, result *ScanResult) {
+	// Check for NULL placeholders (common in UNION injection)
+	nullCount := 0
+	for _, col := range rightSelect.Columns {
+		if ident, ok := col.(*ast.Identifier); ok {
+			if strings.ToUpper(ident.Name) == "NULL" {
+				nullCount++
 			}
 		}
+	}
 
-		// Multiple NULLs in UNION SELECT is suspicious
-		if nullCount >= 2 {
+	// Multiple NULLs in UNION SELECT is suspicious
+	if nullCount >= 2 {
+		finding := Finding{
+			Severity:    SeverityHigh,
+			Pattern:     PatternUnionBased,
+			Description: "UNION SELECT with multiple NULL columns detected",
+			Risk:        "Data extraction via UNION-based injection",
+			Suggestion:  "Verify UNION is intentional and inputs are sanitized",
+		}
+		if s.shouldInclude(finding.Severity) {
+			result.Findings = append(result.Findings, finding)
+		}
+	}
+
+	// Check for system table access using precise matching
+	if rightSelect.TableName != "" {
+		if s.isSystemTable(rightSelect.TableName) {
 			finding := Finding{
-				Severity:    SeverityHigh,
+				Severity:    SeverityCritical,
 				Pattern:     PatternUnionBased,
-				Description: "UNION SELECT with multiple NULL columns detected",
-				Risk:        "Data extraction via UNION-based injection",
-				Suggestion:  "Verify UNION is intentional and inputs are sanitized",
+				Description: "UNION SELECT accessing system tables detected",
+				Risk:        "Database schema enumeration, privilege escalation",
+				Suggestion:  "Block access to system tables from user queries",
 			}
 			if s.shouldInclude(finding.Severity) {
 				result.Findings = append(result.Findings, finding)
-			}
-		}
-
-		// Check for system table access using precise matching
-		if rightSelect.TableName != "" {
-			if s.isSystemTable(rightSelect.TableName) {
-				finding := Finding{
-					Severity:    SeverityCritical,
-					Pattern:     PatternUnionBased,
-					Description: "UNION SELECT accessing system tables detected",
-					Risk:        "Database schema enumeration, privilege escalation",
-					Suggestion:  "Block access to system tables from user queries",
-				}
-				if s.shouldInclude(finding.Severity) {
-					result.Findings = append(result.Findings, finding)
-				}
 			}
 		}
 	}
@@ -915,6 +1079,57 @@ func (s *Scanner) isSystemTable(tableName string) bool {
 	return false
 }
 
+// timeBasedFuncNames lists time-based blind injection functions (upper case).
+// Read-only after package init; safe for concurrent use.
+var timeBasedFuncNames = map[string]bool{
+	"SLEEP":     true,
+	"PG_SLEEP":  true,
+	"BENCHMARK": true,
+	"WAITFOR":   true,
+}
+
+// dangerousFuncNames maps out-of-band / dangerous functions (upper case) to their
+// risk. Read-only after package init; safe for concurrent use.
+var dangerousFuncNames = map[string]string{
+	"LOAD_FILE":     "File system access",
+	"LOAD DATA":     "File system access",
+	"XP_CMDSHELL":   "Command execution",
+	"SP_OACREATE":   "OLE automation",
+	"UTL_HTTP":      "Network access",
+	"DBMS_LDAP":     "LDAP access",
+	"EXEC":          "Dynamic SQL execution",
+	"SP_EXECUTESQL": "Dynamic SQL execution",
+}
+
+// outOfBandTableFuncNames maps ClickHouse table functions (upper case) that
+// read from or write to files, URLs, object stores, other database servers or
+// external programs to their risk. They are only matched on table-function
+// references in FROM/JOIN, not on ordinary function calls, to avoid flagging
+// unrelated scalar functions that share a name. Read-only after package init;
+// safe for concurrent use.
+var outOfBandTableFuncNames = map[string]string{
+	"URL":              "Network access",
+	"URLCLUSTER":       "Network access",
+	"FILE":             "File system access",
+	"FILECLUSTER":      "File system access",
+	"REMOTE":           "Remote server access",
+	"REMOTESECURE":     "Remote server access",
+	"S3":               "Object storage access",
+	"S3CLUSTER":        "Object storage access",
+	"GCS":              "Object storage access",
+	"AZUREBLOBSTORAGE": "Object storage access",
+	"HDFS":             "Remote file system access",
+	"HDFSCLUSTER":      "Remote file system access",
+	"JDBC":             "Remote database access",
+	"ODBC":             "Remote database access",
+	"MYSQL":            "Remote database access",
+	"POSTGRESQL":       "Remote database access",
+	"MONGODB":          "Remote database access",
+	"REDIS":            "Remote database access",
+	"SQLITE":           "File system access",
+	"EXECUTABLE":       "Command execution",
+}
+
 // scanFunctionCall checks for dangerous function usage.
 func (s *Scanner) scanFunctionCall(fn *ast.FunctionCall, result *ScanResult) {
 	if fn == nil {
@@ -922,16 +1137,15 @@ func (s *Scanner) scanFunctionCall(fn *ast.FunctionCall, result *ScanResult) {
 	}
 
 	funcName := strings.ToUpper(fn.Name)
-
-	// Time-based blind injection functions
-	timeBasedFuncs := map[string]bool{
-		"SLEEP":     true,
-		"PG_SLEEP":  true,
-		"BENCHMARK": true,
-		"WAITFOR":   true,
+	// A schema- or package-qualified call (pg_catalog.pg_sleep(5),
+	// DBMS_LOCK.SLEEP(5), UTL_HTTP.REQUEST(...)) is matched on its last part,
+	// and on its qualifiers for the package-level dangerous names.
+	baseName, qualifiers := funcName, ""
+	if i := strings.LastIndexByte(funcName, '.'); i >= 0 {
+		baseName, qualifiers = funcName[i+1:], funcName[:i]
 	}
 
-	if timeBasedFuncs[funcName] {
+	if timeBasedFuncNames[baseName] {
 		finding := Finding{
 			Severity:    SeverityHigh,
 			Pattern:     PatternTimeBased,
@@ -944,19 +1158,17 @@ func (s *Scanner) scanFunctionCall(fn *ast.FunctionCall, result *ScanResult) {
 		}
 	}
 
-	// Out-of-band / dangerous functions
-	dangerousFuncs := map[string]string{
-		"LOAD_FILE":     "File system access",
-		"LOAD DATA":     "File system access",
-		"XP_CMDSHELL":   "Command execution",
-		"SP_OACREATE":   "OLE automation",
-		"UTL_HTTP":      "Network access",
-		"DBMS_LDAP":     "LDAP access",
-		"EXEC":          "Dynamic SQL execution",
-		"SP_EXECUTESQL": "Dynamic SQL execution",
+	risk, found := dangerousFuncNames[baseName]
+	for q := qualifiers; !found && q != ""; {
+		part := q
+		if i := strings.IndexByte(q, '.'); i >= 0 {
+			part, q = q[:i], q[i+1:]
+		} else {
+			q = ""
+		}
+		risk, found = dangerousFuncNames[part]
 	}
-
-	if risk, found := dangerousFuncs[funcName]; found {
+	if found {
 		finding := Finding{
 			Severity:    SeverityCritical,
 			Pattern:     PatternOutOfBand,
@@ -989,15 +1201,48 @@ func (s *Scanner) scanExpressionForDangerousFunctions(expr ast.Expression, resul
 		s.scanExpressionForDangerousFunctions(e.Right, result)
 	case *ast.UnaryExpression:
 		s.scanExpressionForDangerousFunctions(e.Expr, result)
+	case *ast.ParenthesizedExpression:
+		s.scanExpressionForDangerousFunctions(e.Expr, result)
+	case *ast.FieldAccessExpression:
+		s.scanExpressionForDangerousFunctions(e.Expr, result)
+	case *ast.ArraySubscriptExpression:
+		s.scanExpressionForDangerousFunctions(e.Array, result)
+		for _, idx := range e.Indices {
+			s.scanExpressionForDangerousFunctions(idx, result)
+		}
+	case *ast.ArraySliceExpression:
+		s.scanExpressionForDangerousFunctions(e.Array, result)
+		s.scanExpressionForDangerousFunctions(e.Start, result)
+		s.scanExpressionForDangerousFunctions(e.End, result)
+	case *ast.KeywordArgument:
+		// SUBSTRING(s FROM SLEEP(5)), TRIM(BOTH SLEEP(5) FROM s)
+		s.scanExpressionForDangerousFunctions(e.Value, result)
+	case *ast.MatchAgainstExpression:
+		for _, c := range e.Columns {
+			s.scanExpressionForDangerousFunctions(c, result)
+		}
+		s.scanExpressionForDangerousFunctions(e.Query, result)
+	case *ast.AssignmentExpression:
+		s.scanExpressionForDangerousFunctions(e.Value, result)
+	case *ast.IntervalExpression:
+		s.scanExpressionForDangerousFunctions(e.ValueExpr, result)
+	case *ast.OuterJoinMarker:
+		s.scanExpressionForDangerousFunctions(e.Expr, result)
+	case *ast.ConnectByRootExpression:
+		s.scanExpressionForDangerousFunctions(e.Expr, result)
 	}
 }
 
-// detectCommentPatterns checks raw SQL for comment-based injection.
-func (s *Scanner) detectCommentPatterns(sql string, result *ScanResult) {
+// detectCommentPatterns checks raw SQL for comment-based injection. folded is the
+// case-folded input used for literal prefiltering; nil disables prefiltering.
+func (s *Scanner) detectCommentPatterns(sql string, folded []byte, result *ScanResult) {
 	// Ensure patterns are initialized
 	commentPatternsOnce.Do(initCommentPatterns)
 
 	for _, p := range commentPatterns {
+		if folded != nil && !containsAll(folded, p.lits) {
+			continue
+		}
 		if safeRegexMatch(p.re, sql) {
 			finding := Finding{
 				Severity:    p.severity,
@@ -1015,8 +1260,9 @@ func (s *Scanner) detectCommentPatterns(sql string, result *ScanResult) {
 
 // detectTautologyInSQL checks raw SQL for tautology patterns (e.g. OR 1=1, 'a'='a').
 // Because Go's RE2 engine does not support backreferences, equality of the two sides
-// is verified programmatically after the regex captures both groups.
-func (s *Scanner) detectTautologyInSQL(sql string, result *ScanResult) {
+// is verified programmatically after the regex captures both groups. folded is the
+// case-folded input used for literal prefiltering; nil disables prefiltering.
+func (s *Scanner) detectTautologyInSQL(sql string, folded []byte, result *ScanResult) {
 	// Ensure patterns are initialized
 	tautologyCaptureOnce.Do(initTautologyCapturePatterns)
 
@@ -1026,8 +1272,11 @@ func (s *Scanner) detectTautologyInSQL(sql string, result *ScanResult) {
 		input = input[:maxRegexInputLen]
 	}
 
-	for _, re := range tautologyCapturePatterns {
-		matches := re.FindAllStringSubmatch(input, -1)
+	for _, p := range tautologyCapturePatterns {
+		if folded != nil && !containsAll(folded, p.lits) {
+			continue
+		}
+		matches := p.re.FindAllStringSubmatch(input, -1)
 		for _, m := range matches {
 			if len(m) == 3 && strings.EqualFold(m[1], m[2]) {
 				finding := Finding{
@@ -1047,61 +1296,33 @@ func (s *Scanner) detectTautologyInSQL(sql string, result *ScanResult) {
 	}
 }
 
-// detectRegexPatterns checks SQL against compiled regex patterns.
-func (s *Scanner) detectRegexPatterns(sql string, patternType PatternType, result *ScanResult) {
+// detectRegexPatterns checks SQL against the compiled regex group for patternType.
+// folded is the case-folded input used for literal prefiltering; nil disables
+// prefiltering.
+func (s *Scanner) detectRegexPatterns(sql string, folded []byte, patternType PatternType, result *ScanResult) {
 	// Ensure patterns are initialized
 	compiledPatternsOnce.Do(initCompiledPatterns)
 
-	patterns, ok := compiledPatterns[patternType]
+	group, ok := regexGroups[patternType]
 	if !ok {
 		return
 	}
 
-	severityMap := map[PatternType]Severity{
-		PatternTautology:      SeverityCritical,
-		PatternTimeBased:      SeverityHigh,
-		PatternOutOfBand:      SeverityCritical,
-		PatternDangerousFunc:  SeverityMedium,
-		PatternUnionBased:     SeverityCritical,
-		PatternUnionInjection: SeverityCritical,
-		PatternUnionGeneric:   SeverityHigh,
-		PatternStackedQuery:   SeverityCritical,
-	}
-
-	riskMap := map[PatternType]string{
-		PatternTautology:      "Authentication bypass via always-true condition",
-		PatternTimeBased:      "Time-based blind SQL injection",
-		PatternOutOfBand:      "Out-of-band data exfiltration or command execution",
-		PatternDangerousFunc:  "Dynamic SQL execution vulnerability",
-		PatternUnionBased:     "UNION-based SQL injection for data extraction",
-		PatternUnionInjection: "UNION-based SQL injection with injection fingerprint (system table or NULL padding)",
-		PatternUnionGeneric:   "Possible UNION-based data extraction; review for legitimacy",
-		PatternStackedQuery:   "Stacked query injection with destructive operations",
-	}
-
-	suggestionMap := map[PatternType]string{
-		PatternTautology:      "Use parameterized queries to prevent tautology injection",
-		PatternTimeBased:      "Review and sanitize SQL input",
-		PatternOutOfBand:      "Review and sanitize SQL input",
-		PatternDangerousFunc:  "Review and sanitize SQL input",
-		PatternUnionBased:     "Use parameterized queries and validate input",
-		PatternUnionInjection: "Use parameterized queries and block system table access",
-		PatternUnionGeneric:   "Verify UNION is intentional and all inputs are parameterized",
-		PatternStackedQuery:   "Block semicolons in user input or use parameterized queries",
-	}
-
-	severity := severityMap[patternType]
-	risk := riskMap[patternType]
-	suggestion := suggestionMap[patternType]
-
-	for _, re := range patterns {
-		if matches := re.FindStringSubmatch(sql); len(matches) > 0 {
+	for _, p := range group.patterns {
+		if folded != nil && !containsAll(folded, p.lits) {
+			continue
+		}
+		// Every pattern requires a non-empty literal (asserted by
+		// TestCompiledPatterns_AllHaveLiterals), so FindString returning "" means
+		// no match, and a non-empty result is the same leftmost-first match that
+		// FindStringSubmatch(sql)[0] would return.
+		if m := p.re.FindString(sql); m != "" {
 			finding := Finding{
-				Severity:    severity,
+				Severity:    group.severity,
 				Pattern:     patternType,
-				Description: "Pattern detected: " + matches[0],
-				Risk:        risk,
-				Suggestion:  suggestion,
+				Description: "Pattern detected: " + m,
+				Risk:        group.risk,
+				Suggestion:  group.suggestion,
 			}
 			if s.shouldInclude(finding.Severity) {
 				result.Findings = append(result.Findings, finding)

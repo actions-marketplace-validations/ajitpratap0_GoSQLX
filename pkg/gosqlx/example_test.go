@@ -16,11 +16,13 @@ package gosqlx_test
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"time"
 
 	"github.com/ajitpratap0/GoSQLX/pkg/gosqlx"
+	"github.com/ajitpratap0/GoSQLX/pkg/highlight"
 )
 
 // ExampleParse demonstrates basic SQL parsing.
@@ -626,7 +628,7 @@ func Example_analyzeQuery() {
 	// Output:
 	// Query Analysis:
 	// - Joins 2 tables
-	// - References 8 columns
+	// - References 7 columns
 	// - Uses 3 functions
 }
 
@@ -692,4 +694,85 @@ func Example_extractWindowFunctions() {
 	functions := gosqlx.ExtractFunctions(ast)
 	fmt.Printf("Window functions found: %d\n", len(functions))
 	// Output: Window functions found: 2
+}
+
+// ExampleParseTree demonstrates the recommended entry point: ParseTree returns
+// an opaque Tree with metadata helpers, so no AST import is required.
+func ExampleParseTree() {
+	tree, err := gosqlx.ParseTree(context.Background(),
+		"SELECT u.id, u.name FROM users u WHERE u.active = true")
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer tree.Release()
+
+	fmt.Println("tables:", tree.Tables())
+	// Output: tables: [users]
+}
+
+// ExampleParseTree_dialect demonstrates functional options and sentinel errors.
+func ExampleParseTree_dialect() {
+	_, err := gosqlx.ParseTree(context.Background(), "SELECT 1",
+		gosqlx.WithDialect("postgresql"))
+	fmt.Println("postgresql error:", err)
+
+	_, err = gosqlx.ParseTree(context.Background(), "SELECT FROM WHERE")
+	fmt.Println("syntax error:", errors.Is(err, gosqlx.ErrSyntax))
+	// Output:
+	// postgresql error: <nil>
+	// syntax error: true
+}
+
+// ExampleTree_Format demonstrates rendering a parsed Tree back to SQL without
+// re-parsing.
+func ExampleTree_Format() {
+	tree, err := gosqlx.ParseTree(context.Background(), "select id from users")
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer tree.Release()
+
+	fmt.Println(tree.Format(gosqlx.WithUppercaseKeywords(true)))
+	// Output:
+	// SELECT id
+	// FROM users
+}
+
+// ExampleTree_Functions demonstrates extracting function names from a Tree.
+func ExampleTree_Functions() {
+	tree, err := gosqlx.ParseTree(context.Background(),
+		"SELECT COUNT(*) FROM orders")
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer tree.Release()
+
+	fmt.Println("functions:", tree.Functions())
+	// Output: functions: [COUNT]
+}
+
+// ExampleHighlight demonstrates classifying SQL into syntax-highlighting spans.
+func ExampleHighlight() {
+	sql := "SELECT name FROM users WHERE id = 42"
+	for _, s := range gosqlx.Highlight(sql) {
+		fmt.Printf("%d-%d %s %s\n", s.Start, s.End, s.Category, s.Text(sql))
+	}
+	// Output:
+	// 0-6 keyword SELECT
+	// 7-11 identifier name
+	// 12-16 keyword FROM
+	// 17-22 identifier users
+	// 23-28 keyword WHERE
+	// 29-31 identifier id
+	// 32-33 operator =
+	// 34-36 number 42
+}
+
+// ExampleHighlightHTML demonstrates rendering highlighted SQL as HTML.
+func ExampleHighlightHTML() {
+	fmt.Println(gosqlx.HighlightHTML("SELECT 'a<b'"))
+	// Pair the markup with the matching stylesheet:
+	_ = highlight.CSS(highlight.DarkTheme(), "")
+	// Output:
+	// <pre class="gsx-highlight"><code><span class="gsx-keyword">SELECT</span> <span class="gsx-string">&#39;a&lt;b&#39;</span></code></pre>
 }

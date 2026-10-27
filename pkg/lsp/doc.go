@@ -25,7 +25,8 @@ The GoSQLX LSP server transforms any LSP-compatible editor into a powerful SQL d
 environment. It leverages the GoSQLX SQL parser to provide accurate, real-time feedback on
 SQL syntax and offers intelligent code assistance through the Language Server Protocol.
 
-Version: 1.0.0 (GoSQLX v1.6.0+)
+The server reports the GoSQLX library version (gosqlx.Version) in serverInfo.version.
+Available since GoSQLX v1.6.0.
 
 # Features
 
@@ -72,6 +73,13 @@ Code Actions (textDocument/codeAction):
   - Automatic semicolon insertion
   - Keyword case correction suggestions
   - Context-aware refactoring hints
+
+SQL Dialect (initializationOptions.dialect, workspace/didChangeConfiguration):
+  - One dialect drives diagnostics, formatting, document symbols, completion,
+    hover and semantic tokens
+  - Set at initialize with {"dialect": "mysql"} or changed at runtime with
+    settings {"gosqlx": {"dialect": "mysql"}}
+  - The default, generic, keeps the dialect-less parsing pipeline
 
 # Architecture
 
@@ -237,7 +245,7 @@ Add to LSP.sublime-settings:
 
 The LSP server can be configured via .gosqlx.yml in your project root:
 
-	# SQL dialect (postgresql, mysql, sqlite, sqlserver, oracle, generic)
+	# SQL dialect (generic, postgresql, mysql, mariadb, sqlserver, oracle, sqlite, snowflake, bigquery, redshift, clickhouse)
 	dialect: postgresql
 
 	# Linting rules (see docs/LINTING_RULES.md)

@@ -1,5 +1,114 @@
 # Migration Guide
 
+## v1.15.0 → v1.16.0 (2026-10-22)
+
+**Source-compatible upgrade**: exported signatures are unchanged apart from additions, so code that compiled against v1.15.0 compiles against v1.16.0. Runtime behaviour does change in several places (token positions, rendered SQL, parse acceptance, CLI refusals, MCP HTTP limits). Read the checklist below before upgrading. The [CHANGELOG](../CHANGELOG.md) has the full list.
+
+### Why upgrade
+
+- **SQL syntax highlighting**: new `pkg/highlight`, `gosqlx.Highlight*`, the `gosqlx highlight` command, LSP semantic tokens and the playground editor all share one dialect-aware classifier. See [HIGHLIGHTING.md](HIGHLIGHTING.md).
+- **Dialect-aware LSP**: the configured dialect drives diagnostics, formatting, symbols, completion and hover, and can be changed at runtime with `workspace/didChangeConfiguration`.
+- **`gosqlx-mcp` hardening and ChatGPT app support**, plus a Claude Code plugin (`/plugin marketplace add ajitpratap0/GoSQLX`).
+- **Performance audit (#566)**: zero-copy token values, linear position tracking and fewer allocations across the tokenizer, parser, AST, linter and LSP.
+- **Correctness sweep**: `SQL()`, the formatter and `gosqlx format` round-trip far more constructs, and render-time SQL injection through quoted names is closed.
+
+### New APIs to adopt
+
+- `gosqlx.Highlight`, `gosqlx.HighlightANSI`, `gosqlx.HighlightHTML` and `pkg/highlight` (`Spans`, `ANSI`, `HTML`, `CSS`, `WithDialect`).
+- `gosqlx.LintWithDialect(sql, dialect)` and `(*linter.Linter).SetDialect`.
+- `parser.WithPipesAsConcat()` / `gosqlx.WithPipesAsConcat()` for MySQL/MariaDB servers running with `PIPES_AS_CONCAT`.
+- `Tokenizer.TokenizeString` / `TokenizeStringContext` to tokenize a string without a `[]byte` copy.
+- `keywords.DialectNames()`: the 11 dialect names every surface accepts.
+- `pkg/mcp`: `NewRateLimitMiddleware`, `Config.TrustedProxyHeader`, `TrustedProxyHops`, `TrustedProxySecretHeader`, `TrustedProxySecret`, `Server.Shutdown`.
+- AST additions: `FieldAccessExpression`, `ParenthesizedExpression`, `JoinClause.Using`, `TableReference.SetSubquery`, `TableReference.ColumnAliases`, `TableReference.WithOrdinality`, `BinaryExpression.PipesOr`, `Identifier.Quoted`, `WindowFrame.Exclude`, `WindowSpec.BaseWindow`, `SelectStatement.Settings` and others listed in the CHANGELOG.
+- CLI: `gosqlx highlight`, and `--dialect` on `parse`, `format`, `analyze` and `lint`.
+
+### Behavior changes to act on
+
+- [ ] **Token columns**: a tab is now one column (it was four), and a token's `Start` after comments is the token itself. Columns are 1-based byte offsets. If you map `models.Location.Column` back to text, treat it as a byte offset. L006 reports byte columns too.
+- [ ] **MySQL/MariaDB `||`**: under `mysql`/`mariadb`, `||` is logical OR. Pass `WithPipesAsConcat()` if your server uses `PIPES_AS_CONCAT`.
+- [ ] **Composite field access** `(expr).field` returns E4001 under MySQL, MariaDB, SQL Server, SQLite, Oracle, Snowflake, ClickHouse and Redshift.
+- [ ] **Zero-copy token values**: token and AST strings reference the input. `strings.Clone` any value you cache long-term.
+- [ ] **Oracle binds**: under the Oracle dialect `:1` and `:name` are placeholders.
+- [ ] **Sorted extraction**: `Extract*` and `ExtractMetadata` results are sorted; drop any code that sorted them itself or relied on map order.
+- [ ] **`gosqlx format`** renders through `pkg/formatter` and exits non-zero if the result does not re-parse to the same query; `format -i` then leaves the file untouched.
+- [ ] **Rendering**: quoted names that need quotes keep them, `NOT EXISTS`, named windows and window frame offsets render correctly, and readable style emits a single trailing `;`. Update golden files that captured the old output.
+- [ ] **AST pooling**: `ReleaseAST` no longer pools most expression and statement nodes, and `Children()`/`Walk` return pointers into the parent, so visitor edits now change the tree. Do not use those pointers after `ReleaseAST`.
+- [ ] **Limits**: comments count toward `MaxTokens`; unary operators, `NOT` and derived tables count toward `MaxRecursionDepth`; qualified names over 5 parts return E2004.
+- [ ] **LSP semantic tokens**: the `identifier` token type is now the standard `variable`. Update editor rules such as Neovim `@lsp.type.identifier`.
+- [ ] **Schema loaders**: the PostgreSQL loader needs PostgreSQL 11+. `Index.Columns` excludes INCLUDE columns (now `Index.IncludeColumns`), and tables with no foreign keys carry a nil slice.
+- [ ] **LSP `serverInfo.version`** now reports the GoSQLX library version (1.16.0) instead of a hard-coded `1.0.0`. Update any client check that matched `1.0.0`.
+- [ ] **CLI version stamping**: release builds can set the `gosqlx --version` string with `-ldflags "-X github.com/ajitpratap0/GoSQLX/cmd/gosqlx/cmd.Version=<version>"`; a plain `go build` keeps the built-in 1.16.0.
+- [ ] **C binding `gosqlx_version()`** now returns a newly allocated string on every call. Free each result once with `gosqlx_free` (earlier releases returned a shared pointer, so freeing it twice crashed). Callers that never freed it now leak a few bytes per call.
+- [ ] **pygosqlx 1.16.0** (previously 0.2.0; now versioned in lockstep with GoSQLX) requires Python 3.10 or later (3.8 and 3.9 are dropped). An unknown `dialect=` raises `UnsupportedDialectError`, a subclass of both `GoSQLXError` and `ValueError`.
+- [ ] **`gosqlx-mcp` behind a proxy**: rate limiting keys on the TCP peer. Set `GOSQLX_MCP_TRUSTED_PROXY_HEADER` (for example `CF-Connecting-IP`) or `GOSQLX_MCP_TRUSTED_PROXY_HOPS`, optionally with the proxy-secret pair, or every client shares one bucket. Tool input errors are now `isError` results, and `indent_size` must be 0 to 16. See [MCP_GUIDE.md](MCP_GUIDE.md).
+
+### Companion release versions
+
+| Component | v1.15.0 | v1.16.0 |
+|-----------|---------|---------|
+| Library (`github.com/ajitpratap0/GoSQLX`) | 1.15.0 | **1.16.0** |
+| CLI (`cmd/gosqlx`, `gosqlx --version`) | 1.14.0 (stale constant) | **1.16.0** |
+| MCP server (`cmd/gosqlx-mcp`) | 1.14.0 (stale constant) | **1.16.0** |
+| VS Code extension (`ajitpratap0.gosqlx`) | 1.15.0 | **1.16.0** |
+| Claude Code plugin (`gosqlx@gosqlx`) | — (new) | **1.16.0** |
+| OpenTelemetry integration (`integrations/opentelemetry`) | requires v1.14.0 | updated after the tag |
+| GORM integration (`integrations/gorm`) | requires v1.14.0 | updated after the tag |
+| LSP `serverInfo.version` (`gosqlx lsp`) | 1.0.0 (hard-coded) | **1.16.0** (library version) |
+| C binding (`libgosqlx`) | 1.15.0 exports | **1.16.0**: adds `gosqlx_*_dialect`, `gosqlx_lint`, `gosqlx_security_scan`, `gosqlx_transpile`, `gosqlx_dialects` |
+| Python bindings (`pygosqlx`) | 0.2.0 (alpha) | **1.16.0** (alpha), now versioned in lockstep with GoSQLX; Python 3.10+; first PyPI release, published by the `v1.16.0` tag |
+
+---
+
+## v1.14.0 → v1.15.0 (2026-07-30)
+
+**Source-compatible upgrade**: exported signatures are unchanged apart from additions, so code that compiled against v1.14.0 compiles against v1.15.0. Some runtime behavior changed; read the checklist below. The [CHANGELOG](../CHANGELOG.md) has the full list.
+
+### Why upgrade
+
+- **High-level `Tree` API**: `gosqlx.ParseTree` with typed walkers, `Rewrite` and `Clone`, and functional options instead of the `ParseWith*` combinations.
+- **ClickHouse at 83/83 of the QA corpus**: `ARRAY JOIN`, scalar CTEs, `CREATE MATERIALIZED VIEW ... ENGINE/TO`, `SAMPLE ... OFFSET` and `LIMIT offset, count`.
+- **Oracle gaps closed**: `ROWNUM`/`ROWID`/`LEVEL`/`SYSDATE` pseudo-columns, `PIVOT`/`UNPIVOT` `IN` lists with aliases, and literal backslashes in strings outside MySQL/PostgreSQL.
+- **Correctness sweep**: structured parser errors, pool leak fixes, and `Children()` coverage for 14 node types that `Walk`/`Inspect` used to skip.
+
+### New APIs to adopt
+
+- `gosqlx.ParseTree(ctx, sql, opts...)` returning `*Tree`, with `WalkSelects`, `WalkInserts`, `WalkUpdates`, `WalkDeletes`, `WalkCreateTables`, `WalkJoins`, `WalkCTEs`, `WalkFunctionCalls`, `WalkIdentifiers`, `WalkBinaryExpressions`, generic `WalkBy[T]`, `Tree.Rewrite` and `Tree.Clone`.
+- Options `WithDialect`, `WithStrict`, `WithTimeout`, `WithRecovery` and `WithMaxBytes`; `ParseReader` / `ParseReaderMultiple`, with `errors.Is(err, gosqlx.ErrTooLarge)` when the `WithMaxBytes` limit is exceeded.
+- `FormatTree` / `FormatAST` to format without re-parsing.
+- `gosqlx.SplitStatements(sql, dialect)`: dialect-aware script splitting on top-level `;`.
+- `gosqlx.Lint(sql)` (all 30 rules), `gosqlx.Analyze(sql)`, and `ErrorCode`, `ErrorLocation` and `ErrorHint` to unwrap structured error details.
+- `pkg/sql/dialect`: typed `Dialect` and `Capabilities`, exposed through `Parser.DialectTyped()`, `Parser.Capabilities()` and `Parser.Is<Dialect>()` helpers.
+- `pkg/linter/config`: `.gosqlx.yml` linter configuration with rule enable/disable, severity overrides and ignore globs.
+- `keywords.Conflicts()`, `ast.UnsupportedStatement` with `AST.HasUnsupportedStatements()`, and `ast.PoolLeakCount()`.
+
+### Behavior changes to act on
+
+- [ ] **Lint findings in nested queries**: fourteen rules now walk the whole AST, so violations inside subqueries and CTEs are reported. Expect more findings.
+- [ ] **Structured parser errors**: parser errors are `*errors.Error` values with a code and position, and the legacy `Parse`-family functions wrap the `ErrSyntax`, `ErrTokenize`, `ErrTimeout` and `ErrUnsupportedDialect` sentinels. Match with `errors.Is` / `errors.As` instead of comparing message strings.
+- [ ] **Cancellation**: a cancelled context returns `ctx.Err()` directly, so `errors.Is(err, context.Canceled)` works.
+- [ ] **`*errors.Error.WithX` methods copy** instead of mutating the receiver. Use the returned value.
+- [ ] **`parser.ValidateBytes("")` returns an error**, matching `gosqlx.Validate("")`.
+- [ ] **Snowflake stub statements** (`USE`, `COPY INTO`, `PUT`, `GET`, `LIST`, `REMOVE`, `CREATE STAGE/STREAM/TASK/PIPE/...`) are `*ast.UnsupportedStatement`, not `*ast.DescribeStatement`, and the formatter emits `-- UNSUPPORTED: <raw SQL>` for them. Update type switches.
+- [ ] **Metrics error statistics** are counted per error code instead of per `err.Error()` string.
+
+### Deprecations
+
+- `pkg/sql/monitor` is deprecated in favour of `pkg/metrics`.
+- `parser.Parse([]token.Token)`, `ParseFromModelTokensWithPositions` and `ConversionResult.PositionMapping` are scheduled for removal in v2.0.
+
+### Companion release versions
+
+| Component | v1.14.0 | v1.15.0 |
+|-----------|---------|---------|
+| Library (`github.com/ajitpratap0/GoSQLX`) | 1.14.0 | **1.15.0** (the `gosqlx.Version` constant still reads 1.14.0) |
+| CLI (`cmd/gosqlx`, `gosqlx --version`) | 1.14.0 | 1.14.0 (stale constant) |
+| VS Code extension (`ajitpratap0.gosqlx`) | 1.14.0 | **1.15.0** (version taken from the release tag) |
+| OpenTelemetry integration (`integrations/opentelemetry`) | requires v1.14.0 | requires v1.14.0 |
+| GORM integration (`integrations/gorm`) | requires v1.14.0 | requires v1.14.0 |
+
+---
+
 ## v1.13.0 → v1.14.0 (2026-04-12)
 
 **Drop-in upgrade** — no breaking API changes. Anything that compiled against v1.13.0 will still compile and run identically against v1.14.0.
@@ -174,7 +283,6 @@ Impact: code catching specific error codes for `/*` handling should update to `E
 
 ## v1.7.0 → v1.8.0
 
-**Last Updated**: 2026-02-24
 
 This guide covers breaking changes in GoSQLX v1.8.0 and how to update your code. The primary breaking change is the token type system overhaul (#215) completed across PRs #252, #254, #255, #257, #258, #281, #267, #282, and #283.
 

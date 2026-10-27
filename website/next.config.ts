@@ -1,6 +1,7 @@
 import type { NextConfig } from 'next';
 import withBundleAnalyzer from '@next/bundle-analyzer';
 import { withSentryConfig } from '@sentry/nextjs';
+import { docsRedirects } from './src/lib/docs-redirects';
 
 const withAnalyzer = withBundleAnalyzer({
   enabled: process.env.ANALYZE === 'true',
@@ -16,11 +17,13 @@ const nextConfig: NextConfig = {
   async headers() {
     return [
       {
+        // Fixed, unversioned URLs: always revalidate (ETag makes it a cheap 304) so a
+        // new deploy's gosqlx.wasm and its matching wasm_exec.js are never pinned stale.
         source: '/wasm/:path*',
         headers: [
           {
             key: 'Cache-Control',
-            value: 'public, max-age=31536000, immutable',
+            value: 'public, max-age=0, must-revalidate',
           },
         ],
       },
@@ -55,19 +58,29 @@ const nextConfig: NextConfig = {
       },
     ];
   },
+  async rewrites() {
+    // Raw-markdown alternates: /docs/<slug>.md and /blog/<slug>.md are served by the
+    // /md/docs and /md/blog route handlers.
+    // Paths with an extension are exempt from the trailing-slash redirect.
+    return {
+      beforeFiles: [
+        { source: '/docs/:slug*.md', destination: '/md/docs/:slug*' },
+        { source: '/blog/:slug.md', destination: '/md/blog/:slug' },
+      ],
+      afterFiles: [],
+      fallback: [],
+    };
+  },
   async redirects() {
     return [
-      { source: '/docs/getting_started', destination: '/docs/getting-started', permanent: true },
-      { source: '/docs/usage_guide', destination: '/docs/usage-guide', permanent: true },
-      { source: '/docs/api_reference', destination: '/docs/api-reference', permanent: true },
-      { source: '/docs/cli_guide', destination: '/docs/cli-guide', permanent: true },
-      { source: '/docs/error_codes', destination: '/docs/error-codes', permanent: true },
-      { source: '/docs/sql_compatibility', destination: '/docs/sql-compatibility', permanent: true },
-      { source: '/docs/linting_rules', destination: '/docs/linting-rules', permanent: true },
-      { source: '/docs/lsp_guide', destination: '/docs/lsp-guide', permanent: true },
-      { source: '/docs/mcp_guide', destination: '/docs/mcp-guide', permanent: true },
-      { source: '/docs/production_guide', destination: '/docs/production-guide', permanent: true },
-      { source: '/docs/performance_tuning', destination: '/docs/performance-tuning', permanent: true },
+      // /blog/ used to hold release notes only; those moved to /changelog/ and /blog/
+      // now serves articles. Only release-note URLs (v1-14-0 shape) and the old feed
+      // redirect. Single hop, trailing slashes kept. Article slugs never use this
+      // shape (enforced in src/lib/articles.ts).
+      { source: '/blog/feed.xml', destination: '/changelog/feed.xml', permanent: true },
+      { source: '/blog/:slug(v\\d+-\\d+-\\d+)', destination: '/changelog/:slug/', permanent: true },
+      // Moved docs pages (IA restructure and legacy file-name URLs). Single hop, trailing slashes kept.
+      ...docsRedirects(),
     ];
   },
 };

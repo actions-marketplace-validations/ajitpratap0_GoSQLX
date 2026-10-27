@@ -17,50 +17,77 @@
 package ast
 
 import (
+	"bytes"
 	"fmt"
+	"strconv"
 	"strings"
 	"sync"
 	"unicode"
+	"unicode/utf8"
 )
 
-// builderPool reuses strings.Builder instances for SQL serialization,
-// following the project's existing pooling patterns (sync.Pool for tokenizer
-// buffers, token objects, etc.) to reduce allocations in hot paths.
-var builderPool = sync.Pool{
+// bufPool reuses bytes.Buffer instances for SQL serialization.
+//
+// bytes.Buffer is used instead of strings.Builder because Reset() truncates
+// the buffer to length 0 but keeps its backing array, so a pooled buffer
+// actually carries its grown capacity into the next call. strings.Builder's
+// Reset() sets its slice to nil, which meant the previous pool only reused
+// the 32-byte header. buf.String() copies the bytes, so a returned string
+// never aliases the pooled array; a pooled buffer carries capacity only,
+// never content, and no AST node retains one.
+var bufPool = sync.Pool{
 	New: func() interface{} {
-		return &strings.Builder{}
+		return new(bytes.Buffer)
 	},
 }
 
-// getBuilder retrieves a strings.Builder from the pool, ready for use.
-// Always pair with putBuilder to return it.
-func getBuilder() *strings.Builder {
-	sb := builderPool.Get().(*strings.Builder)
-	sb.Reset()
-	return sb
+// getBuf retrieves an empty bytes.Buffer from the pool.
+// Always pair with putBuf (normally via defer).
+func getBuf() *bytes.Buffer {
+	b, ok := bufPool.Get().(*bytes.Buffer)
+	if !ok {
+		b = new(bytes.Buffer)
+	}
+	b.Reset()
+	return b
 }
 
-// putBuilder returns a strings.Builder to the pool.
-func putBuilder(sb *strings.Builder) {
-	if sb == nil {
+// putBuf resets b and returns it to the pool. Buffers that grew beyond
+// 64 KiB are dropped to avoid pinning excess memory.
+func putBuf(b *bytes.Buffer) {
+	if b == nil {
 		return
 	}
-	// Don't pool very large builders to avoid holding excess memory.
-	if sb.Cap() > 64*1024 {
+	if b.Cap() > 64*1024 {
 		return
 	}
-	builderPool.Put(sb)
+	b.Reset()
+	bufPool.Put(b)
 }
 
 // SQL returns the SQL string representation of the AST.
 func (a AST) SQL() string {
-	parts := make([]string, 0, len(a.Statements))
+	buf := getBuf()
+	defer putBuf(buf)
+	first := true
+	previousBatch := false
 	for _, stmt := range a.Statements {
-		if s, ok := stmt.(interface{ SQL() string }); ok {
-			parts = append(parts, s.SQL())
+		if stmt == nil {
+			continue
 		}
+		_, isBatch := stmt.(*BatchSeparator)
+		if !first {
+			if previousBatch || isBatch {
+				buf.WriteByte('\n')
+			} else {
+				buf.WriteString(";\n")
+			}
+		}
+		first = false
+		writeStmt(buf, stmt)
+		previousBatch = isBatch
 	}
-	return strings.Join(parts, ";\n")
+	return buf.String()
 }
 
 // ============================================================
@@ -68,59 +95,223 @@ func (a AST) SQL() string {
 // ============================================================
 
 // SQL returns the SQL representation of the identifier.
-// Identifiers are emitted unescaped because they have already been validated
-// during parsing - the tokenizer and parser only accept syntactically valid
-// identifiers (or quoted identifiers whose quotes are preserved in the AST).
-// Re-escaping here would be redundant and could introduce double-quoting bugs.
+// A Quoted name (written as a double-quoted identifier in the source) that is
+// a reserved word ("select", "key", "null") is re-quoted so it re-parses as a
+// name. Names, and each part of the Table qualifier, are otherwise
+// double-quoted only when they contain characters other than letters, digits,
+// '_', '*' and '.', or when Quotes records that the source delimited them for
+// a reason a bare rendering would lose (letter case, a keyword). The
+// delimiters are those of Quotes' style, else QuoteStyle, else ANSI double
+// quotes.
 func (i *Identifier) SQL() string {
 	if i == nil {
 		return ""
 	}
-	if i.Table != "" {
-		return safeIdentifier(i.Table) + "." + safeIdentifier(i.Name)
+	if i.Table == "" && !i.Quoted && i.QuoteStyle == 0 && isVariableName(i.Name) {
+		return i.Name
 	}
-	return safeIdentifier(i.Name)
+	if i.Table != "" && isPositionalColumnName(i.Name) && !i.Quotes.HasParts() && !qualifierNeedsQuoting(i.Table) {
+		return i.Table + "." + i.Name // Snowflake t.$1
+	}
+	if !i.Quotes.HasParts() && !i.quotedReserved() && !identifierNeedsQuoting(i.Name) && (i.Table == "" || !qualifierNeedsQuoting(i.Table)) {
+		if i.Table == "" {
+			return i.Name
+		}
+		return i.Table + "." + i.Name
+	}
+	buf := getBuf()
+	defer putBuf(buf)
+	i.writeSQL(buf)
+	return buf.String()
 }
 
-// safeIdentifier returns the identifier unchanged if it contains only safe
-// characters (letters, digits, underscores, dots, *). Otherwise it double-
-// quotes it with proper escaping to prevent SQL identifier injection.
-func safeIdentifier(name string) string {
-	if name == "" {
-		return `""`
+func (i *Identifier) writeSQL(buf *bytes.Buffer) {
+	if i == nil {
+		return
 	}
-	for _, r := range name {
-		if r != '_' && r != '*' && r != '.' && !unicode.IsLetter(r) && !unicode.IsDigit(r) {
-			return `"` + strings.ReplaceAll(name, `"`, `""`) + `"`
+	if i.Table == "" && !i.Quoted && i.QuoteStyle == 0 && isVariableName(i.Name) {
+		buf.WriteString(i.Name)
+		return
+	}
+	style := i.QuoteStyle
+	if i.Quotes.HasStyle() {
+		style = i.Quotes.Style()
+	}
+	if i.Table != "" {
+		if i.Quotes == 0 {
+			writeDottedIdentifierStyle(buf, i.Table, style)
+		} else {
+			writeIdentifierQualifier(buf, i.Table, style, i.Quotes)
+		}
+		buf.WriteByte('.')
+		if isPositionalColumnName(i.Name) {
+			buf.WriteString(i.Name) // Snowflake t.$1
+			return
 		}
 	}
-	return name
+	need := i.quotedReserved() || identifierNeedsQuoting(i.Name)
+	if i.Quotes != 0 {
+		need = partDelimited(i.Name, i.Quotes.Part(0), need, i.Quotes)
+	}
+	writeNamePart(buf, i.Name, need, style)
 }
 
-// escapeStringLiteral escapes a string for safe inclusion in a single-quoted
+// quotedReserved reports whether i is a delimited name that must stay
+// delimited: a reserved word, which would not re-parse as a name, or a name
+// containing '$', which standard SQL, BigQuery and ClickHouse do not accept
+// bare (the renderer does not know the dialect, so a '$' name the source
+// delimited stays delimited; one the source wrote bare stays bare).
+func (i *Identifier) quotedReserved() bool {
+	return (i.Quoted || i.QuoteStyle != 0) &&
+		(isReservedName(i.Name, false) || strings.IndexByte(i.Name, '$') >= 0)
+}
+
+// qualifierNeedsQuoting reports whether some dot-separated part of the
+// non-empty qualifier name would be quoted by writeDottedIdentifier.
+func qualifierNeedsQuoting(name string) bool {
+	if identifierNeedsQuoting(name) || name[0] == '.' || name[len(name)-1] == '.' ||
+		strings.Contains(name, "..") {
+		return true
+	}
+	for {
+		dot := strings.IndexByte(name, '.')
+		if dot < 0 {
+			return isReservedName(name, true)
+		}
+		if isReservedName(name[:dot], true) {
+			return true
+		}
+		name = name[dot+1:]
+	}
+}
+
+// writeDottedIdentifier writes a possibly multi-part qualifier such as
+// "db.t" or "c.s.t", quoting each dot-separated part on its own so that
+// "my-db.t" renders as "my-db".t (two identifiers) rather than "my-db.t"
+// (one). A part that is a word the parser rejects bare in every name
+// position ("from", "select") is quoted too, matching the table alias it
+// refers to (see tableAliasNeedsQuoting). A dot is always treated as a part
+// separator; see Identifier.Table.
+func writeDottedIdentifier(buf *bytes.Buffer, name string) {
+	for {
+		dot := strings.IndexByte(name, '.')
+		part := name
+		if dot >= 0 {
+			part = name[:dot]
+		}
+		if isReservedName(part, true) {
+			writeQuotedIdentifier(buf, part)
+		} else {
+			writeSafeIdentifier(buf, part)
+		}
+		if dot < 0 {
+			return
+		}
+		buf.WriteByte('.')
+		name = name[dot+1:]
+	}
+}
+
+// identifierNeedsQuoting reports whether name must be double-quoted: it is
+// empty, contains a character other than letters, digits, '_', '*' and '.',
+// or has a dot-separated part that starts with a digit but is not all digits
+// (1abc would re-read as the number 1 followed by the alias abc). An
+// all-digit part stays bare: it is how the parser stores ClickHouse tuple
+// element access (d.1).
+func identifierNeedsQuoting(name string) bool {
+	if name == "" {
+		return true
+	}
+	digitLed, partStart := false, true
+	for _, r := range name {
+		switch {
+		case r == '.':
+			digitLed, partStart = false, true
+			continue
+		case r == '$' && !partStart && !digitLed:
+			// A later character of a name (Oracle v$session, Snowflake
+			// SYSTEM$TYPEOF); never the first.
+			continue
+		case r != '_' && r != '*' && !unicode.IsLetter(r) && !unicode.IsDigit(r):
+			return true
+		case partStart:
+			digitLed = unicode.IsDigit(r)
+		case digitLed && !unicode.IsDigit(r):
+			return true
+		}
+		partStart = false
+	}
+	return false
+}
+
+// writeSafeIdentifier writes name unchanged if it contains only safe
+// characters (letters, digits, underscores, dots, *). Otherwise it writes it
+// double-quoted with embedded quotes doubled, to prevent SQL identifier
+// injection. An empty name is written as "".
+func writeSafeIdentifier(buf *bytes.Buffer, name string) {
+	if !identifierNeedsQuoting(name) {
+		buf.WriteString(name)
+		return
+	}
+	writeQuotedIdentifier(buf, name)
+}
+
+// stringLiteralNeedsEscape reports whether s contains a byte that
+// writeEscapedStringLiteral would rewrite: a quote, backslash, NUL, CR, LF,
+// Ctrl-Z, or any non-ASCII byte (which goes through the rune loop so invalid
+// UTF-8 is replaced with U+FFFD).
+func stringLiteralNeedsEscape(s string) bool {
+	for i := 0; i < len(s); i++ {
+		switch c := s[i]; {
+		case c >= utf8.RuneSelf, c == '\'', c == '\\', c == 0, c == '\n', c == '\r', c == 0x1a:
+			return true
+		}
+	}
+	return false
+}
+
+// writeEscapedStringLiteral escapes s for safe inclusion in a single-quoted
 // SQL literal, handling characters that can lead to SQL injection.
-func escapeStringLiteral(s string) string {
-	var b strings.Builder
-	b.Grow(len(s))
+func writeEscapedStringLiteral(buf *bytes.Buffer, s string) {
+	if !stringLiteralNeedsEscape(s) {
+		buf.WriteString(s)
+		return
+	}
 	for _, r := range s {
 		switch r {
 		case '\'':
-			b.WriteString("''")
+			buf.WriteString("''")
 		case '\\':
-			b.WriteString(`\\`)
+			buf.WriteString(`\\`)
 		case '\x00':
-			// Drop null bytes - invalid in SQL string literals.
+			// Written as an escape: a raw NUL byte truncates the statement
+			// in C-string APIs, and dropping it would change the value.
+			buf.WriteString(`\0`)
 		case '\n':
-			b.WriteString(`\n`)
+			buf.WriteString(`\n`)
 		case '\r':
-			b.WriteString(`\r`)
+			buf.WriteString(`\r`)
 		case '\x1a': // Ctrl-Z (EOF on Windows)
-			b.WriteString(`\Z`)
+			buf.WriteString(`\Z`)
 		default:
-			b.WriteRune(r)
+			buf.WriteRune(r)
 		}
 	}
-	return b.String()
+}
+
+// literalText renders a literal's Value as text; string Values are returned
+// as-is (no allocation), anything else is formatted with %v.
+func literalText(v interface{}) string {
+	if s, ok := v.(string); ok {
+		return s
+	}
+	return fmt.Sprintf("%v", v)
+}
+
+// writeInt writes n in base 10, byte-identical to fmt's %d.
+func writeInt(buf *bytes.Buffer, n int64) {
+	var tmp [20]byte
+	buf.Write(strconv.AppendInt(tmp[:0], n, 10))
 }
 
 // SQL returns the SQL literal representation of this value.
@@ -133,56 +324,161 @@ func (l *LiteralValue) SQL() string {
 	if l.Value == nil || strings.EqualFold(l.Type, "NULL") {
 		return "NULL"
 	}
-	switch strings.ToUpper(l.Type) {
-	case "STRING":
-		return "'" + escapeStringLiteral(fmt.Sprintf("%v", l.Value)) + "'"
-	case "BOOLEAN":
-		return strings.ToUpper(fmt.Sprintf("%v", l.Value))
+	switch {
+	case strings.EqualFold(l.Type, "STRING"):
+		return l.stringSQL()
+	case strings.EqualFold(l.Type, "BOOLEAN"):
+		return strings.ToUpper(literalText(l.Value))
 	default:
-		return fmt.Sprintf("%v", l.Value)
+		return literalText(l.Value)
 	}
 }
 
-// SQL returns the unquoted identifier name. Used for round-trip serialization.
+func (l *LiteralValue) writeSQL(buf *bytes.Buffer) {
+	if l == nil {
+		return
+	}
+	if l.Value == nil || strings.EqualFold(l.Type, "NULL") {
+		buf.WriteString("NULL")
+		return
+	}
+	switch {
+	case strings.EqualFold(l.Type, "STRING"):
+		l.writeStringSQL(buf)
+	case strings.EqualFold(l.Type, "BOOLEAN"):
+		buf.WriteString(strings.ToUpper(literalText(l.Value)))
+	default:
+		buf.WriteString(literalText(l.Value))
+	}
+}
+
+// SQL returns the identifier name, possibly dotted, with each part
+// double-quoted when a bare rendering would not re-parse as the same name
+// (see QuoteQualifiedName). Used for round-trip serialization.
 func (i *Ident) SQL() string {
 	if i == nil {
 		return ""
 	}
-	return i.Name
+	return QuoteQualifiedName(i.Name)
+}
+
+func (i *Ident) writeSQL(buf *bytes.Buffer) {
+	if i == nil {
+		return
+	}
+	writeQualifiedName(buf, i.Name)
 }
 
 // SQL returns the SQL representation of this binary expression.
 // The operator, left, and right sub-expressions are serialized in infix notation.
 // NOT-qualified operators (LIKE, ILIKE, SIMILAR TO) are rendered as "x NOT OP y".
+// A unary NOT with no right operand (NOT EXISTS) is rendered as "NOT <left>".
 func (b *BinaryExpression) SQL() string {
 	if b == nil {
 		return ""
 	}
-	left := exprSQL(b.Left)
-	right := exprSQL(b.Right)
+	buf := getBuf()
+	defer putBuf(buf)
+	b.writeSQL(buf)
+	return buf.String()
+}
+
+func (b *BinaryExpression) writeSQL(buf *bytes.Buffer) {
+	if b == nil {
+		return
+	}
 	op := b.Operator
 	if b.CustomOp != nil {
 		op = b.CustomOp.String()
 	}
+	// writeOp writes the operator: a well-formed OPERATOR(schema.op) as is,
+	// anything else through writeOperator, which quotes non-operator text.
+	writeOp := func() {
+		if b.CustomOp != nil && customOperatorIsSafe(b.CustomOp) {
+			buf.WriteString(op)
+			return
+		}
+		writeOperator(buf, op)
+	}
 
-	upperOp := strings.ToUpper(op)
+	// NOT EXISTS (subquery) is parsed as a unary NOT: Operator "NOT" with the
+	// EXISTS on the left and no right operand (issue #601). Render it as a
+	// prefix NOT, matching UnaryExpression, instead of the infix NOT form.
+	if b.Right == nil && strings.EqualFold(op, "NOT") {
+		buf.WriteString("NOT ")
+		writeExpr(buf, b.Left)
+		return
+	}
 
-	// Handle IS NULL / IS NOT NULL (right side is NULL literal)
-	if upperOp == "IS NULL" || upperOp == "IS NOT NULL" {
-		return fmt.Sprintf("%s %s", left, upperOp)
+	// Handle IS NULL / IS NOT NULL (right side is NULL literal).
+	// The parser stores the operator as "IS NULL" and uses the Not flag to
+	// disambiguate `IS NOT NULL`, so honour it here to avoid dropping NOT.
+	if strings.EqualFold(op, "IS NULL") {
+		writeExpr(buf, b.Left)
+		if b.Not {
+			buf.WriteString(" IS NOT NULL")
+		} else {
+			buf.WriteString(" IS NULL")
+		}
+		return
 	}
 
 	// Handle special operators like LIKE, ILIKE, SIMILAR TO
 	if b.Not {
-		switch upperOp {
-		case "LIKE", "ILIKE", "SIMILAR TO":
-			return fmt.Sprintf("%s NOT %s %s", left, upperOp, right)
-		default:
-			return fmt.Sprintf("NOT (%s %s %s)", left, op, right)
+		if canon, ok := notQualifiedOperator(op); ok {
+			writeExpr(buf, b.Left)
+			buf.WriteString(" NOT ")
+			buf.WriteString(canon)
+			buf.WriteByte(' ')
+			writeExpr(buf, b.Right)
+			writeEscape(buf, b.DialectExtras().Escape)
+			return
 		}
+		buf.WriteString("NOT (")
+		writeExpr(buf, b.Left)
+		buf.WriteByte(' ')
+		writeOp()
+		buf.WriteByte(' ')
+		writeExpr(buf, b.Right)
+		buf.WriteByte(')')
+		return
 	}
 
-	return fmt.Sprintf("%s %s %s", left, op, right)
+	writeExpr(buf, b.Left)
+	buf.WriteByte(' ')
+	if b.PipesOr && b.CustomOp == nil && strings.EqualFold(op, "OR") {
+		// Keep the source spelling of a MySQL / MariaDB || OR (#781).
+		buf.WriteString("||")
+	} else {
+		writeOp()
+	}
+	buf.WriteByte(' ')
+	writeExpr(buf, b.Right)
+	writeEscape(buf, b.DialectExtras().Escape)
+}
+
+// notQualifiedOperator reports whether op (case-insensitively) is one of the
+// operators rendered as "x NOT OP y", returning its upper-case spelling.
+func notQualifiedOperator(op string) (string, bool) {
+	switch {
+	case strings.EqualFold(op, "LIKE"):
+		return "LIKE", true
+	case strings.EqualFold(op, "ILIKE"):
+		return "ILIKE", true
+	case strings.EqualFold(op, "SIMILAR TO"):
+		return "SIMILAR TO", true
+	case strings.EqualFold(op, "REGEXP"):
+		return "REGEXP", true
+	case strings.EqualFold(op, "RLIKE"):
+		return "RLIKE", true
+	case strings.EqualFold(op, "GLOB"):
+		return "GLOB", true
+	case strings.EqualFold(op, "MATCH"):
+		return "MATCH", true
+	case strings.EqualFold(op, "SOUNDS LIKE"):
+		return "SOUNDS LIKE", true
+	}
+	return "", false
 }
 
 // SQL returns the SQL representation of this unary expression.
@@ -192,21 +488,73 @@ func (u *UnaryExpression) SQL() string {
 	if u == nil {
 		return ""
 	}
-	inner := exprSQL(u.Expr)
+	buf := getBuf()
+	defer putBuf(buf)
+	u.writeSQL(buf)
+	return buf.String()
+}
+
+func (u *UnaryExpression) writeSQL(buf *bytes.Buffer) {
+	if u == nil {
+		return
+	}
 	switch u.Operator {
 	case Not:
-		return "NOT " + inner
+		buf.WriteString("NOT ")
+		writeExpr(buf, u.Expr)
 	case PGPostfixFactorial:
-		return inner + "!"
+		writeExpr(buf, u.Expr)
+		buf.WriteByte('!')
 	case Plus:
-		return "+" + inner
+		buf.WriteByte('+')
+		writeExpr(buf, u.Expr)
 	case Minus:
-		return "-" + inner
+		buf.WriteByte('-')
+		start := buf.Len()
+		writeExpr(buf, u.Expr)
+		// "--" starts a line comment: separate a nested unary minus or a
+		// negative literal from this operator ("- -1", not "--1").
+		if b := buf.Bytes(); len(b) > start && b[start] == '-' {
+			operand := append([]byte(nil), b[start:]...)
+			buf.Truncate(start)
+			buf.WriteByte(' ')
+			buf.Write(operand)
+		}
 	case Prior:
-		return "PRIOR " + inner
+		buf.WriteString("PRIOR ")
+		writeExpr(buf, u.Expr)
+	case MySQLBinary:
+		buf.WriteString("BINARY ")
+		writeExpr(buf, u.Expr)
+	case PGAbs:
+		// Always separate "@" from its operand: "@a", "@t.a" and "@abs(a)"
+		// read as a placeholder or variable, and "@-5" as the operator "@-".
+		buf.WriteString("@ ")
+		writeExpr(buf, u.Expr)
 	default:
-		return u.Operator.String() + inner
+		buf.WriteString(u.Operator.String())
+		start := buf.Len()
+		writeExpr(buf, u.Expr)
+		// A symbolic prefix operator followed by an operand that starts with
+		// an operator character would read as one longer operator ("@-5" is
+		// the operator "@-"): keep them apart.
+		if b := buf.Bytes(); len(b) > start && isSymbolicOperator(u.Operator) && strings.IndexByte("+-*/<>=~!@#%^&|?`", b[start]) >= 0 {
+			operand := append([]byte(nil), b[start:]...)
+			buf.Truncate(start)
+			buf.WriteByte(' ')
+			buf.Write(operand)
+		}
 	}
+}
+
+// isSymbolicOperator reports whether op is written with operator characters
+// only (~, |/, ||/, !!, @, !), as opposed to a keyword.
+func isSymbolicOperator(op UnaryOperator) bool {
+	switch op {
+	case PGBitwiseNot, PGSquareRoot, PGCubeRoot, PGPrefixFactorial, PGAbs, BangNot:
+		return true
+	}
+	return false
 }
 
 // SQL returns the SQL representation of this aliased expression in the form
@@ -215,7 +563,19 @@ func (a *AliasedExpression) SQL() string {
 	if a == nil {
 		return ""
 	}
-	return exprSQL(a.Expr) + " AS " + a.Alias
+	buf := getBuf()
+	defer putBuf(buf)
+	a.writeSQL(buf)
+	return buf.String()
+}
+
+func (a *AliasedExpression) writeSQL(buf *bytes.Buffer) {
+	if a == nil {
+		return
+	}
+	writeExpr(buf, a.Expr)
+	buf.WriteString(" AS ")
+	writeNameQ(buf, a.Alias, a.AliasQuote)
 }
 
 // SQL returns the SQL representation of this CAST expression in the form
@@ -224,7 +584,30 @@ func (c *CastExpression) SQL() string {
 	if c == nil {
 		return ""
 	}
-	return fmt.Sprintf("CAST(%s AS %s)", exprSQL(c.Expr), c.Type)
+	buf := getBuf()
+	defer putBuf(buf)
+	c.writeSQL(buf)
+	return buf.String()
+}
+
+func (c *CastExpression) writeSQL(buf *bytes.Buffer) {
+	if c == nil {
+		return
+	}
+	if c.Try {
+		buf.WriteString("TRY_CAST(")
+	} else {
+		buf.WriteString("CAST(")
+	}
+	writeExpr(buf, c.Expr)
+	if c.TypeAsString {
+		buf.WriteString(", ")
+		writeStringLiteral(buf, c.Type)
+	} else {
+		buf.WriteString(" AS ")
+		writeDataType(buf, c.Type)
+	}
+	buf.WriteByte(')')
 }
 
 // SQL returns the SQL representation of this CASE expression including all
@@ -233,25 +616,30 @@ func (c *CaseExpression) SQL() string {
 	if c == nil {
 		return ""
 	}
-	sb := getBuilder()
-	defer putBuilder(sb)
-	sb.WriteString("CASE")
-	if c.Value != nil {
-		sb.WriteString(" ")
-		sb.WriteString(exprSQL(c.Value))
+	buf := getBuf()
+	defer putBuf(buf)
+	c.writeSQL(buf)
+	return buf.String()
+}
+
+func (c *CaseExpression) writeSQL(buf *bytes.Buffer) {
+	if c == nil {
+		return
 	}
-	for _, w := range c.WhenClauses {
-		sb.WriteString(" WHEN ")
-		sb.WriteString(exprSQL(w.Condition))
-		sb.WriteString(" THEN ")
-		sb.WriteString(exprSQL(w.Result))
+	buf.WriteString("CASE")
+	if c.Value != nil {
+		buf.WriteByte(' ')
+		writeExpr(buf, c.Value)
+	}
+	for i := range c.WhenClauses {
+		buf.WriteByte(' ')
+		c.WhenClauses[i].writeSQL(buf)
 	}
 	if c.ElseClause != nil {
-		sb.WriteString(" ELSE ")
-		sb.WriteString(exprSQL(c.ElseClause))
+		buf.WriteString(" ELSE ")
+		writeExpr(buf, c.ElseClause)
 	}
-	sb.WriteString(" END")
-	return sb.String()
+	buf.WriteString(" END")
 }
 
 // SQL returns the SQL representation of this WHEN clause in the form
@@ -260,7 +648,20 @@ func (w *WhenClause) SQL() string {
 	if w == nil {
 		return ""
 	}
-	return fmt.Sprintf("WHEN %s THEN %s", exprSQL(w.Condition), exprSQL(w.Result))
+	buf := getBuf()
+	defer putBuf(buf)
+	w.writeSQL(buf)
+	return buf.String()
+}
+
+func (w *WhenClause) writeSQL(buf *bytes.Buffer) {
+	if w == nil {
+		return
+	}
+	buf.WriteString("WHEN ")
+	writeExpr(buf, w.Condition)
+	buf.WriteString(" THEN ")
+	writeExpr(buf, w.Result)
 }
 
 // SQL returns the SQL representation of this BETWEEN expression.
@@ -269,11 +670,25 @@ func (b *BetweenExpression) SQL() string {
 	if b == nil {
 		return ""
 	}
-	not := ""
-	if b.Not {
-		not = "NOT "
+	buf := getBuf()
+	defer putBuf(buf)
+	b.writeSQL(buf)
+	return buf.String()
+}
+
+func (b *BetweenExpression) writeSQL(buf *bytes.Buffer) {
+	if b == nil {
+		return
 	}
-	return fmt.Sprintf("%s %sBETWEEN %s AND %s", exprSQL(b.Expr), not, exprSQL(b.Lower), exprSQL(b.Upper))
+	writeExpr(buf, b.Expr)
+	if b.Not {
+		buf.WriteString(" NOT BETWEEN ")
+	} else {
+		buf.WriteString(" BETWEEN ")
+	}
+	writeExpr(buf, b.Lower)
+	buf.WriteString(" AND ")
+	writeExpr(buf, b.Upper)
 }
 
 // SQL returns the SQL representation of this IN expression.
@@ -283,18 +698,30 @@ func (i *InExpression) SQL() string {
 	if i == nil {
 		return ""
 	}
-	not := ""
-	if i.Not {
-		not = "NOT "
+	buf := getBuf()
+	defer putBuf(buf)
+	i.writeSQL(buf)
+	return buf.String()
+}
+
+func (i *InExpression) writeSQL(buf *bytes.Buffer) {
+	if i == nil {
+		return
 	}
+	writeExpr(buf, i.Expr)
+	buf.WriteString(inKeywords(i.Global, i.Not))
+	if i.Bare && i.Subquery == nil {
+		buf.WriteByte(' ')
+		writeExprList(buf, i.List)
+		return
+	}
+	buf.WriteString(" (")
 	if i.Subquery != nil {
-		return fmt.Sprintf("%s %sIN (%s)", exprSQL(i.Expr), not, stmtSQL(i.Subquery))
+		writeStmt(buf, i.Subquery)
+	} else {
+		writeExprList(buf, i.List)
 	}
-	vals := make([]string, len(i.List))
-	for idx, v := range i.List {
-		vals[idx] = exprSQL(v)
-	}
-	return fmt.Sprintf("%s %sIN (%s)", exprSQL(i.Expr), not, strings.Join(vals, ", "))
+	buf.WriteByte(')')
 }
 
 // SQL returns the SQL representation of this EXISTS expression as "EXISTS (subquery)".
@@ -302,7 +729,19 @@ func (e *ExistsExpression) SQL() string {
 	if e == nil {
 		return ""
 	}
-	return fmt.Sprintf("EXISTS (%s)", stmtSQL(e.Subquery))
+	buf := getBuf()
+	defer putBuf(buf)
+	e.writeSQL(buf)
+	return buf.String()
+}
+
+func (e *ExistsExpression) writeSQL(buf *bytes.Buffer) {
+	if e == nil {
+		return
+	}
+	buf.WriteString("EXISTS (")
+	writeStmt(buf, e.Subquery)
+	buf.WriteByte(')')
 }
 
 // SQL returns the SQL representation of this scalar subquery as "(SELECT ...)".
@@ -310,7 +749,44 @@ func (s *SubqueryExpression) SQL() string {
 	if s == nil {
 		return ""
 	}
-	return fmt.Sprintf("(%s)", stmtSQL(s.Subquery))
+	buf := getBuf()
+	defer putBuf(buf)
+	s.writeSQL(buf)
+	return buf.String()
+}
+
+func (s *SubqueryExpression) writeSQL(buf *bytes.Buffer) {
+	if s == nil {
+		return
+	}
+	if s.Bare {
+		writeStmt(buf, s.Subquery)
+		return
+	}
+	buf.WriteByte('(')
+	writeStmt(buf, s.Subquery)
+	buf.WriteByte(')')
+}
+
+// SQL returns the parenthesized expression as "(expr)". The parentheses are
+// preserved so that AND/OR grouping survives a round-trip (see #519).
+func (p *ParenthesizedExpression) SQL() string {
+	if p == nil {
+		return ""
+	}
+	buf := getBuf()
+	defer putBuf(buf)
+	p.writeSQL(buf)
+	return buf.String()
+}
+
+func (p *ParenthesizedExpression) writeSQL(buf *bytes.Buffer) {
+	if p == nil {
+		return
+	}
+	buf.WriteByte('(')
+	writeExpr(buf, p.Expr)
+	buf.WriteByte(')')
 }
 
 // SQL returns the SQL representation of this ANY expression as "expr op ANY (subquery)".
@@ -318,7 +794,22 @@ func (a *AnyExpression) SQL() string {
 	if a == nil {
 		return ""
 	}
-	return fmt.Sprintf("%s %s ANY (%s)", exprSQL(a.Expr), a.Operator, stmtSQL(a.Subquery))
+	buf := getBuf()
+	defer putBuf(buf)
+	a.writeSQL(buf)
+	return buf.String()
+}
+
+func (a *AnyExpression) writeSQL(buf *bytes.Buffer) {
+	if a == nil {
+		return
+	}
+	writeExpr(buf, a.Expr)
+	buf.WriteByte(' ')
+	writeOperator(buf, a.Operator)
+	buf.WriteString(" ANY (")
+	writeStmt(buf, a.Subquery)
+	buf.WriteByte(')')
 }
 
 // SQL returns the SQL representation of this ALL expression as "expr op ALL (subquery)".
@@ -326,50 +817,118 @@ func (a *AllExpression) SQL() string {
 	if a == nil {
 		return ""
 	}
-	return fmt.Sprintf("%s %s ALL (%s)", exprSQL(a.Expr), a.Operator, stmtSQL(a.Subquery))
+	buf := getBuf()
+	defer putBuf(buf)
+	a.writeSQL(buf)
+	return buf.String()
+}
+
+func (a *AllExpression) writeSQL(buf *bytes.Buffer) {
+	if a == nil {
+		return
+	}
+	writeExpr(buf, a.Expr)
+	buf.WriteByte(' ')
+	writeOperator(buf, a.Operator)
+	buf.WriteString(" ALL (")
+	writeStmt(buf, a.Subquery)
+	buf.WriteByte(')')
 }
 
 // SQL returns the SQL representation of this function call including arguments,
 // optional DISTINCT modifier, ORDER BY clause (for aggregates like STRING_AGG),
-// WITHIN GROUP (for ordered-set aggregates), FILTER (WHERE ...) clause, and
-// OVER (...) window specification.
+// IGNORE/RESPECT NULLS null treatment, WITHIN GROUP (for ordered-set
+// aggregates), FILTER (WHERE ...) clause, and OVER (...) window specification.
 func (f *FunctionCall) SQL() string {
 	if f == nil {
 		return ""
 	}
-	sb := getBuilder()
-	defer putBuilder(sb)
-	sb.WriteString(f.Name)
-	sb.WriteString("(")
+	buf := getBuf()
+	defer putBuf(buf)
+	f.writeSQL(buf)
+	return buf.String()
+}
+
+func (f *FunctionCall) writeSQL(buf *bytes.Buffer) {
+	if f == nil {
+		return
+	}
+	writeFunctionNameQ(buf, f.Name, f.NameQuote)
+	if len(f.Parameters) > 0 {
+		// ClickHouse parametric aggregates: quantile(0.5)(x).
+		// Parameters are rendered in their own parenthesis group before args.
+		buf.WriteByte('(')
+		writeExprList(buf, f.Parameters)
+		buf.WriteByte(')')
+	}
+	buf.WriteByte('(')
 	if f.Distinct {
-		sb.WriteString("DISTINCT ")
+		buf.WriteString("DISTINCT ")
 	}
-	args := make([]string, len(f.Arguments))
-	for i, arg := range f.Arguments {
-		args[i] = exprSQL(arg)
-	}
-	sb.WriteString(strings.Join(args, ", "))
+	writeFunctionArgs(buf, f.Arguments)
 	if len(f.OrderBy) > 0 {
-		sb.WriteString(" ORDER BY ")
-		sb.WriteString(orderBySQL(f.OrderBy))
+		buf.WriteString(" ORDER BY ")
+		writeOrderBy(buf, f.OrderBy)
 	}
-	sb.WriteString(")")
+	if f.DialectExtras().Separator != nil {
+		buf.WriteString(" SEPARATOR ")
+		f.DialectExtras().Separator.writeSQL(buf)
+	}
+	buf.WriteByte(')')
+	f.DialectExtras().Keep.writeSQL(buf)
+	// NullTreatment is IGNORE NULLS or RESPECT NULLS; anything else can only
+	// come from a hand-built AST and is dropped rather than written raw.
+	if NullTreatmentText(f.NullTreatment) != "" {
+		buf.WriteByte(' ')
+		buf.WriteString(f.NullTreatment)
+	}
 	if len(f.WithinGroup) > 0 {
-		sb.WriteString(" WITHIN GROUP (ORDER BY ")
-		sb.WriteString(orderBySQL(f.WithinGroup))
-		sb.WriteString(")")
+		buf.WriteString(" WITHIN GROUP (ORDER BY ")
+		writeOrderBy(buf, f.WithinGroup)
+		buf.WriteByte(')')
 	}
 	if f.Filter != nil {
-		sb.WriteString(" FILTER (WHERE ")
-		sb.WriteString(exprSQL(f.Filter))
-		sb.WriteString(")")
+		buf.WriteString(" FILTER (WHERE ")
+		writeExpr(buf, f.Filter)
+		buf.WriteByte(')')
 	}
-	if f.Over != nil {
-		sb.WriteString(" OVER (")
-		sb.WriteString(windowSpecSQL(f.Over))
-		sb.WriteString(")")
+	if o := f.Over; o != nil {
+		if o.Name != "" && o.BaseWindow == "" && len(o.PartitionBy) == 0 && len(o.OrderBy) == 0 && o.FrameClause == nil {
+			// Bare named-window reference: OVER w.
+			buf.WriteString(" OVER ")
+			writeNameQ(buf, o.Name, o.NameQuote)
+		} else {
+			// Hand-built specs may carry the referenced window in Name alongside
+			// other parts; render it as the base window, as before.
+			base, baseQuote := o.BaseWindow, o.BaseWindowQuote
+			if base == "" {
+				base, baseQuote = o.Name, o.NameQuote
+			}
+			buf.WriteString(" OVER (")
+			writeWindowSpec(buf, base, baseQuote, o)
+			buf.WriteByte(')')
+		}
 	}
-	return sb.String()
+}
+
+// SQL returns "name => value" for a named function argument.
+func (n *NamedArgument) SQL() string {
+	if n == nil {
+		return ""
+	}
+	buf := getBuf()
+	defer putBuf(buf)
+	n.writeSQL(buf)
+	return buf.String()
+}
+
+func (n *NamedArgument) writeSQL(buf *bytes.Buffer) {
+	if n == nil {
+		return
+	}
+	writeSafeIdentifier(buf, n.Name)
+	buf.WriteString(" => ")
+	writeExpr(buf, n.Value)
 }
 
 // SQL returns "EXTRACT(field FROM source)" as a SQL string.
@@ -377,7 +936,25 @@ func (e *ExtractExpression) SQL() string {
 	if e == nil {
 		return ""
 	}
-	return fmt.Sprintf("EXTRACT(%s FROM %s)", e.Field, exprSQL(e.Source))
+	buf := getBuf()
+	defer putBuf(buf)
+	e.writeSQL(buf)
+	return buf.String()
+}
+
+func (e *ExtractExpression) writeSQL(buf *bytes.Buffer) {
+	if e == nil {
+		return
+	}
+	buf.WriteString("EXTRACT(")
+	if e.Field != "" && !isBareNameChars(e.Field, false) {
+		writeQuotedIdentifier(buf, e.Field)
+	} else {
+		buf.WriteString(e.Field)
+	}
+	buf.WriteString(" FROM ")
+	writeExpr(buf, e.Source)
+	buf.WriteByte(')')
 }
 
 // SQL returns "POSITION(substr IN str)" as a SQL string.
@@ -385,7 +962,21 @@ func (p *PositionExpression) SQL() string {
 	if p == nil {
 		return ""
 	}
-	return fmt.Sprintf("POSITION(%s IN %s)", exprSQL(p.Substr), exprSQL(p.Str))
+	buf := getBuf()
+	defer putBuf(buf)
+	p.writeSQL(buf)
+	return buf.String()
+}
+
+func (p *PositionExpression) writeSQL(buf *bytes.Buffer) {
+	if p == nil {
+		return
+	}
+	buf.WriteString("POSITION(")
+	writeExpr(buf, p.Substr)
+	buf.WriteString(" IN ")
+	writeExpr(buf, p.Str)
+	buf.WriteByte(')')
 }
 
 // SQL returns the SQL representation of this SUBSTRING expression.
@@ -395,18 +986,64 @@ func (s *SubstringExpression) SQL() string {
 	if s == nil {
 		return ""
 	}
-	if s.Length != nil {
-		return fmt.Sprintf("SUBSTRING(%s FROM %s FOR %s)", exprSQL(s.Str), exprSQL(s.Start), exprSQL(s.Length))
-	}
-	return fmt.Sprintf("SUBSTRING(%s FROM %s)", exprSQL(s.Str), exprSQL(s.Start))
+	buf := getBuf()
+	defer putBuf(buf)
+	s.writeSQL(buf)
+	return buf.String()
 }
 
-// SQL returns the SQL representation of this interval as "INTERVAL 'value'".
+func (s *SubstringExpression) writeSQL(buf *bytes.Buffer) {
+	if s == nil {
+		return
+	}
+	buf.WriteString("SUBSTRING(")
+	writeExpr(buf, s.Str)
+	buf.WriteString(" FROM ")
+	writeExpr(buf, s.Start)
+	if s.Length != nil {
+		buf.WriteString(" FOR ")
+		writeExpr(buf, s.Length)
+	}
+	buf.WriteByte(')')
+}
+
+// SQL returns the SQL representation of this interval as "INTERVAL 'value'",
+// with the value escaped as a string literal, followed by the interval
+// qualifier when present ("INTERVAL '1' DAY").
 func (i *IntervalExpression) SQL() string {
 	if i == nil {
 		return ""
 	}
-	return fmt.Sprintf("INTERVAL '%s'", i.Value)
+	if i.ValueExpr == nil && !stringLiteralNeedsEscape(i.Value) && (i.Qualifier == "" || IntervalQualifierText(i.Qualifier) != "") {
+		if i.Qualifier != "" {
+			return "INTERVAL '" + i.Value + "' " + i.Qualifier
+		}
+		return "INTERVAL '" + i.Value + "'"
+	}
+	buf := getBuf()
+	defer putBuf(buf)
+	i.writeSQL(buf)
+	return buf.String()
+}
+
+func (i *IntervalExpression) writeSQL(buf *bytes.Buffer) {
+	if i == nil {
+		return
+	}
+	buf.WriteString("INTERVAL ")
+	if i.ValueExpr != nil {
+		writeExpr(buf, i.ValueExpr)
+		writeIntervalUnit(buf, i.Unit)
+		return
+	}
+	writeStringLiteral(buf, i.Value)
+	// The qualifier is a known interval qualifier (DAY, YEAR TO MONTH, see
+	// IntervalQualifierText); anything else can only come from a hand-built
+	// AST and is dropped rather than written raw.
+	if IntervalQualifierText(i.Qualifier) != "" {
+		buf.WriteByte(' ')
+		buf.WriteString(i.Qualifier)
+	}
 }
 
 // SQL returns the SQL representation of this list expression as a
@@ -415,11 +1052,17 @@ func (l *ListExpression) SQL() string {
 	if l == nil {
 		return ""
 	}
-	vals := make([]string, len(l.Values))
-	for i, v := range l.Values {
-		vals[i] = exprSQL(v)
+	buf := getBuf()
+	defer putBuf(buf)
+	l.writeSQL(buf)
+	return buf.String()
+}
+
+func (l *ListExpression) writeSQL(buf *bytes.Buffer) {
+	if l == nil {
+		return
 	}
-	return strings.Join(vals, ", ")
+	writeExprList(buf, l.Values)
 }
 
 // SQL returns the SQL representation of this tuple expression as a
@@ -428,11 +1071,19 @@ func (t *TupleExpression) SQL() string {
 	if t == nil {
 		return ""
 	}
-	vals := make([]string, len(t.Expressions))
-	for i, e := range t.Expressions {
-		vals[i] = exprSQL(e)
+	buf := getBuf()
+	defer putBuf(buf)
+	t.writeSQL(buf)
+	return buf.String()
+}
+
+func (t *TupleExpression) writeSQL(buf *bytes.Buffer) {
+	if t == nil {
+		return
 	}
-	return "(" + strings.Join(vals, ", ") + ")"
+	buf.WriteByte('(')
+	writeExprList(buf, t.Expressions)
+	buf.WriteByte(')')
 }
 
 // SQL returns the SQL representation of this ARRAY constructor.
@@ -442,14 +1093,35 @@ func (a *ArrayConstructorExpression) SQL() string {
 	if a == nil {
 		return ""
 	}
+	buf := getBuf()
+	defer putBuf(buf)
+	a.writeSQL(buf)
+	return buf.String()
+}
+
+func (a *ArrayConstructorExpression) writeSQL(buf *bytes.Buffer) {
+	if a == nil {
+		return
+	}
 	if a.Subquery != nil {
-		return fmt.Sprintf("ARRAY(%s)", stmtSQL(a.Subquery))
+		buf.WriteString("ARRAY(")
+		writeStmt(buf, a.Subquery)
+		buf.WriteByte(')')
+		return
 	}
-	vals := make([]string, len(a.Elements))
-	for i, e := range a.Elements {
-		vals[i] = exprSQL(e)
+	if a.Query != nil {
+		buf.WriteString("ARRAY(")
+		writeStmt(buf, a.Query)
+		buf.WriteByte(')')
+		return
 	}
-	return "ARRAY[" + strings.Join(vals, ", ") + "]"
+	if a.Bracket {
+		buf.WriteByte('[')
+	} else {
+		buf.WriteString("ARRAY[")
+	}
+	writeExprList(buf, a.Elements)
+	buf.WriteByte(']')
 }
 
 // SQL returns the SQL representation of this array subscript expression,
@@ -458,11 +1130,22 @@ func (a *ArraySubscriptExpression) SQL() string {
 	if a == nil {
 		return ""
 	}
-	s := exprSQL(a.Array)
-	for _, idx := range a.Indices {
-		s += "[" + exprSQL(idx) + "]"
+	buf := getBuf()
+	defer putBuf(buf)
+	a.writeSQL(buf)
+	return buf.String()
+}
+
+func (a *ArraySubscriptExpression) writeSQL(buf *bytes.Buffer) {
+	if a == nil {
+		return
 	}
-	return s
+	writeExpr(buf, a.Array)
+	for _, idx := range a.Indices {
+		buf.WriteByte('[')
+		writeExpr(buf, idx)
+		buf.WriteByte(']')
+	}
 }
 
 // SQL returns the SQL representation of this array slice expression,
@@ -471,15 +1154,22 @@ func (a *ArraySliceExpression) SQL() string {
 	if a == nil {
 		return ""
 	}
-	start := ""
-	end := ""
-	if a.Start != nil {
-		start = exprSQL(a.Start)
+	buf := getBuf()
+	defer putBuf(buf)
+	a.writeSQL(buf)
+	return buf.String()
+}
+
+func (a *ArraySliceExpression) writeSQL(buf *bytes.Buffer) {
+	if a == nil {
+		return
 	}
-	if a.End != nil {
-		end = exprSQL(a.End)
-	}
-	return fmt.Sprintf("%s[%s:%s]", exprSQL(a.Array), start, end)
+	writeExpr(buf, a.Array)
+	buf.WriteByte('[')
+	writeExpr(buf, a.Start)
+	buf.WriteByte(':')
+	writeExpr(buf, a.End)
+	buf.WriteByte(']')
 }
 
 // GROUP BY advanced expressions
@@ -490,7 +1180,19 @@ func (r *RollupExpression) SQL() string {
 	if r == nil {
 		return ""
 	}
-	return "ROLLUP(" + exprListSQL(r.Expressions) + ")"
+	buf := getBuf()
+	defer putBuf(buf)
+	r.writeSQL(buf)
+	return buf.String()
+}
+
+func (r *RollupExpression) writeSQL(buf *bytes.Buffer) {
+	if r == nil {
+		return
+	}
+	buf.WriteString("ROLLUP(")
+	writeExprList(buf, r.Expressions)
+	buf.WriteByte(')')
 }
 
 // SQL returns the SQL representation of this CUBE expression as
@@ -499,7 +1201,19 @@ func (c *CubeExpression) SQL() string {
 	if c == nil {
 		return ""
 	}
-	return "CUBE(" + exprListSQL(c.Expressions) + ")"
+	buf := getBuf()
+	defer putBuf(buf)
+	c.writeSQL(buf)
+	return buf.String()
+}
+
+func (c *CubeExpression) writeSQL(buf *bytes.Buffer) {
+	if c == nil {
+		return
+	}
+	buf.WriteString("CUBE(")
+	writeExprList(buf, c.Expressions)
+	buf.WriteByte(')')
 }
 
 // SQL returns the SQL representation of this GROUPING SETS expression as
@@ -508,11 +1222,26 @@ func (g *GroupingSetsExpression) SQL() string {
 	if g == nil {
 		return ""
 	}
-	sets := make([]string, len(g.Sets))
-	for i, set := range g.Sets {
-		sets[i] = "(" + exprListSQL(set) + ")"
+	buf := getBuf()
+	defer putBuf(buf)
+	g.writeSQL(buf)
+	return buf.String()
+}
+
+func (g *GroupingSetsExpression) writeSQL(buf *bytes.Buffer) {
+	if g == nil {
+		return
 	}
-	return "GROUPING SETS(" + strings.Join(sets, ", ") + ")"
+	buf.WriteString("GROUPING SETS(")
+	for i, set := range g.Sets {
+		if i > 0 {
+			buf.WriteString(", ")
+		}
+		buf.WriteByte('(')
+		writeExprList(buf, set)
+		buf.WriteByte(')')
+	}
+	buf.WriteByte(')')
 }
 
 // ============================================================
@@ -527,172 +1256,236 @@ func (s *SelectStatement) SQL() string {
 	if s == nil {
 		return ""
 	}
-	sb := getBuilder()
-	defer putBuilder(sb)
+	buf := getBuf()
+	defer putBuf(buf)
+	s.writeSQL(buf)
+	return buf.String()
+}
+
+func (s *SelectStatement) writeSQL(buf *bytes.Buffer) {
+	if s == nil {
+		return
+	}
 
 	if s.With != nil {
-		sb.WriteString(s.With.SQL())
-		sb.WriteString(" ")
+		s.With.writeSQL(buf)
+		buf.WriteByte(' ')
 	}
 
-	sb.WriteString("SELECT ")
+	buf.WriteString("SELECT ")
 
 	if len(s.DistinctOnColumns) > 0 {
-		sb.WriteString("DISTINCT ON (")
-		sb.WriteString(exprListSQL(s.DistinctOnColumns))
-		sb.WriteString(") ")
+		buf.WriteString("DISTINCT ON (")
+		writeExprList(buf, s.DistinctOnColumns)
+		buf.WriteString(") ")
 	} else if s.Distinct {
-		sb.WriteString("DISTINCT ")
+		buf.WriteString("DISTINCT ")
 	}
+	x := s.extras()
+	writeSelectModifiers(buf, x.SelectModifiers)
+	writeTop(buf, s.Top)
 
-	sb.WriteString(exprListSQL(s.Columns))
+	writeExprList(buf, s.Columns)
+
+	if x.Into != nil && !x.Into.Trailing {
+		writeSelectInto(buf, x.Into)
+	}
 
 	if len(s.From) > 0 {
-		sb.WriteString(" FROM ")
-		froms := make([]string, len(s.From))
-		for i := range s.From {
-			froms[i] = tableRefSQL(&s.From[i])
-		}
-		sb.WriteString(strings.Join(froms, ", "))
+		buf.WriteString(" FROM ")
+		writeTableRefList(buf, s.From)
 	}
 
-	for _, j := range s.Joins {
-		j := j // G601: Create local copy to avoid memory aliasing
-		sb.WriteString(" ")
-		sb.WriteString(joinSQL(&j))
+	for i := range s.Joins {
+		buf.WriteByte(' ')
+		writeJoin(buf, &s.Joins[i])
 	}
 
 	if s.ArrayJoin != nil {
 		if s.ArrayJoin.Left {
-			sb.WriteString(" LEFT ARRAY JOIN ")
+			buf.WriteString(" LEFT ARRAY JOIN ")
 		} else {
-			sb.WriteString(" ARRAY JOIN ")
+			buf.WriteString(" ARRAY JOIN ")
 		}
-		elems := make([]string, len(s.ArrayJoin.Elements))
 		for i, e := range s.ArrayJoin.Elements {
-			elemStr := exprSQL(e.Expr)
-			if e.Alias != "" {
-				elemStr += " AS " + e.Alias
+			if i > 0 {
+				buf.WriteString(", ")
 			}
-			elems[i] = elemStr
+			writeExpr(buf, e.Expr)
+			if e.Alias != "" {
+				buf.WriteString(" AS ")
+				writeName(buf, e.Alias)
+			}
 		}
-		sb.WriteString(strings.Join(elems, ", "))
+	}
+
+	if s.Sample != nil {
+		buf.WriteByte(' ')
+		buf.WriteString(s.Sample.SQL())
 	}
 
 	if s.PrewhereClause != nil {
-		sb.WriteString(" PREWHERE ")
-		sb.WriteString(exprSQL(s.PrewhereClause))
+		buf.WriteString(" PREWHERE ")
+		writeExpr(buf, s.PrewhereClause)
 	}
 
 	if s.Where != nil {
-		sb.WriteString(" WHERE ")
-		sb.WriteString(exprSQL(s.Where))
+		buf.WriteString(" WHERE ")
+		writeExpr(buf, s.Where)
 	}
 
-	if len(s.GroupBy) > 0 {
-		sb.WriteString(" GROUP BY ")
-		sb.WriteString(exprListSQL(s.GroupBy))
-	}
+	writeGroupBy(buf, s)
 
 	if s.Having != nil {
-		sb.WriteString(" HAVING ")
-		sb.WriteString(exprSQL(s.Having))
+		buf.WriteString(" HAVING ")
+		writeExpr(buf, s.Having)
+	}
+
+	if s.Qualify != nil {
+		buf.WriteString(" QUALIFY ")
+		writeExpr(buf, s.Qualify)
 	}
 
 	// MariaDB hierarchical query clauses (10.2+): START WITH ... CONNECT BY ...
 	// These must appear after HAVING and before ORDER BY per MariaDB grammar.
 	if s.StartWith != nil {
-		sb.WriteString(" START WITH ")
-		sb.WriteString(exprSQL(s.StartWith))
+		buf.WriteString(" START WITH ")
+		writeExpr(buf, s.StartWith)
 	}
 	if s.ConnectBy != nil {
-		sb.WriteString(" ")
-		sb.WriteString(s.ConnectBy.ToSQL())
+		buf.WriteByte(' ')
+		buf.WriteString(s.ConnectBy.ToSQL())
 	}
 
 	if len(s.Windows) > 0 {
-		sb.WriteString(" WINDOW ")
-		wins := make([]string, len(s.Windows))
+		buf.WriteString(" WINDOW ")
 		for i := range s.Windows {
-			wins[i] = s.Windows[i].Name + " AS (" + windowSpecSQL(&s.Windows[i]) + ")"
+			if i > 0 {
+				buf.WriteString(", ")
+			}
+			writeNameQ(buf, s.Windows[i].Name, s.Windows[i].NameQuote)
+			buf.WriteString(" AS (")
+			writeWindowSpec(buf, s.Windows[i].BaseWindow, s.Windows[i].BaseWindowQuote, &s.Windows[i])
+			buf.WriteByte(')')
 		}
-		sb.WriteString(strings.Join(wins, ", "))
 	}
 
 	if len(s.OrderBy) > 0 {
-		sb.WriteString(" ORDER BY ")
-		sb.WriteString(orderBySQL(s.OrderBy))
+		if s.DialectExtras().OrderSiblings {
+			buf.WriteString(" ORDER SIBLINGS BY ")
+		} else {
+			buf.WriteString(" ORDER BY ")
+		}
+		writeOrderBy(buf, s.OrderBy)
 	}
+	writeInterpolate(buf, x.Interpolate)
 
-	if s.Limit != nil {
-		fmt.Fprintf(sb, " LIMIT %d", *s.Limit)
-	}
-
-	if s.Offset != nil {
-		fmt.Fprintf(sb, " OFFSET %d", *s.Offset)
-	}
+	writeLimitOffset(buf, s)
 
 	if s.Fetch != nil {
-		sb.WriteString(fetchSQL(s.Fetch))
+		writeFetch(buf, s.Fetch)
+	}
+
+	if x.Into != nil && x.Into.Trailing {
+		writeSelectInto(buf, x.Into)
 	}
 
 	if s.For != nil {
-		sb.WriteString(forSQL(s.For))
+		writeFor(buf, s.For)
 	}
 
-	return sb.String()
+	writeForOutput(buf, x.ForOutput)
+
+	if len(s.Settings) > 0 {
+		buf.WriteString(" SETTINGS ")
+		writeQuerySettings(buf, s.Settings)
+	}
+
+	writeQueryHints(buf, x.QueryHints)
+	writeFormat(buf, x.OutputFormat)
 }
 
 // SQL returns the full SQL string for this INSERT statement, including the
-// optional WITH clause, column list, VALUES rows or SELECT subquery, ON CONFLICT
-// clause, and RETURNING clause.
+// optional WITH clause, column list, OUTPUT clause (SQL Server), VALUES rows or
+// SELECT subquery, ON CONFLICT or ON DUPLICATE KEY UPDATE clause, and RETURNING
+// clause.
 func (i *InsertStatement) SQL() string {
 	if i == nil {
 		return ""
 	}
-	sb := getBuilder()
-	defer putBuilder(sb)
+	buf := getBuf()
+	defer putBuf(buf)
+	i.writeSQL(buf)
+	return buf.String()
+}
+
+// isSetForm reports whether the statement can be rendered in the MySQL
+// INSERT ... SET form recorded by SetSyntax.
+func (i *InsertStatement) isSetForm() bool {
+	return i.SetSyntax && i.Query == nil && len(i.Columns) > 0 &&
+		len(i.Values) == 1 && len(i.Values[0]) == len(i.Columns)
+}
+
+func (i *InsertStatement) writeSQL(buf *bytes.Buffer) {
+	if i == nil {
+		return
+	}
 
 	if i.With != nil {
-		sb.WriteString(i.With.SQL())
-		sb.WriteString(" ")
+		i.With.writeSQL(buf)
+		buf.WriteByte(' ')
 	}
 
-	sb.WriteString("INSERT INTO ")
-	sb.WriteString(i.TableName)
-
-	if len(i.Columns) > 0 {
-		sb.WriteString(" (")
-		sb.WriteString(exprListSQL(i.Columns))
-		sb.WriteString(")")
+	if i.DialectExtras().MultiTable != nil {
+		i.writeMultiTableInsert(buf)
+		return
 	}
+	i.writeInsertHead(buf)
 
-	if i.Query != nil {
-		sb.WriteString(" ")
-		sb.WriteString(stmtSQL(i.Query))
-	} else if len(i.Values) > 0 {
-		sb.WriteString(" VALUES ")
-		rows := make([]string, len(i.Values))
-		for idx, row := range i.Values {
-			vals := make([]string, len(row))
-			for j, v := range row {
-				vals[j] = exprSQL(v)
+	if i.isSetForm() {
+		buf.WriteString(" SET ")
+		for idx, col := range i.Columns {
+			if idx > 0 {
+				buf.WriteString(", ")
 			}
-			rows[idx] = "(" + strings.Join(vals, ", ") + ")"
+			writeColumnRef(buf, col)
+			buf.WriteString(" = ")
+			writeExpr(buf, i.Values[0][idx])
 		}
-		sb.WriteString(strings.Join(rows, ", "))
+	} else {
+		if len(i.Columns) > 0 {
+			buf.WriteString(" (")
+			writeColumnRefList(buf, i.Columns)
+			buf.WriteByte(')')
+		}
+
+		writeDMLOutput(buf, i.Output, i.DialectExtras().OutputInto)
+		i.writeInsertBeforeSource(buf)
+
+		if i.Query != nil {
+			buf.WriteByte(' ')
+			writeStmt(buf, i.Query)
+		} else if len(i.Values) > 0 {
+			buf.WriteString(" VALUES ")
+			writeValueRows(buf, i.Values)
+		} else if i.DefaultValues {
+			buf.WriteString(" DEFAULT VALUES")
+		}
 	}
+	i.writeInsertRowAlias(buf)
 
 	if i.OnConflict != nil {
-		sb.WriteString(onConflictSQL(i.OnConflict))
+		writeOnConflict(buf, i.OnConflict)
 	}
 
-	if len(i.Returning) > 0 {
-		sb.WriteString(" RETURNING ")
-		sb.WriteString(exprListSQL(i.Returning))
+	if i.OnDuplicateKey != nil && len(i.OnDuplicateKey.Updates) > 0 {
+		buf.WriteString(" ON DUPLICATE KEY UPDATE ")
+		writeAssignments(buf, i.OnDuplicateKey.Updates)
 	}
 
-	return sb.String()
+	writeReturning(buf, i.Returning, i.DialectExtras().ReturningInto)
+	writeLogErrors(buf, i.DialectExtras().LogErrors)
+	i.writeInsertFormat(buf)
 }
 
 // SQL returns the full SQL string for this UPDATE statement, including the
@@ -702,49 +1495,47 @@ func (u *UpdateStatement) SQL() string {
 	if u == nil {
 		return ""
 	}
-	sb := getBuilder()
-	defer putBuilder(sb)
+	buf := getBuf()
+	defer putBuf(buf)
+	u.writeSQL(buf)
+	return buf.String()
+}
+
+func (u *UpdateStatement) writeSQL(buf *bytes.Buffer) {
+	if u == nil {
+		return
+	}
 
 	if u.With != nil {
-		sb.WriteString(u.With.SQL())
-		sb.WriteString(" ")
+		u.With.writeSQL(buf)
+		buf.WriteByte(' ')
 	}
 
-	sb.WriteString("UPDATE ")
-	sb.WriteString(u.TableName)
-	if u.Alias != "" {
-		sb.WriteString(" ")
-		sb.WriteString(u.Alias)
+	x := dmlExtras(u.Extras)
+	buf.WriteString("UPDATE ")
+	writeDMLModifiers(buf, x.Modifiers)
+	writeDMLTop(buf, x.Top)
+	x.writeDMLTargets(buf, u.TableName, u.TableNameQuote, u.Alias, u.AliasQuote)
+	if len(u.From) == 0 {
+		writeDMLJoins(buf, x.Joins)
 	}
 
-	sb.WriteString(" SET ")
-	updates := u.Assignments
-	upds := make([]string, len(updates))
-	for i, upd := range updates {
-		upds[i] = exprSQL(upd.Column) + " = " + exprSQL(upd.Value)
-	}
-	sb.WriteString(strings.Join(upds, ", "))
+	buf.WriteString(" SET ")
+	writeAssignments(buf, u.Assignments)
+	writeDMLOutput(buf, x.Output, x.OutputInto)
 
 	if len(u.From) > 0 {
-		sb.WriteString(" FROM ")
-		froms := make([]string, len(u.From))
-		for i := range u.From {
-			froms[i] = tableRefSQL(&u.From[i])
-		}
-		sb.WriteString(strings.Join(froms, ", "))
+		buf.WriteString(" FROM ")
+		writeTableRefList(buf, u.From)
+		writeDMLJoins(buf, x.Joins)
 	}
 
 	if u.Where != nil {
-		sb.WriteString(" WHERE ")
-		sb.WriteString(exprSQL(u.Where))
+		buf.WriteString(" WHERE ")
+		writeExpr(buf, u.Where)
 	}
-
-	if len(u.Returning) > 0 {
-		sb.WriteString(" RETURNING ")
-		sb.WriteString(exprListSQL(u.Returning))
-	}
-
-	return sb.String()
+	x.writeDMLOrderLimit(buf)
+	writeReturning(buf, u.Returning, x.ReturningInto)
 }
 
 // SQL returns the full SQL string for this DELETE statement, including the
@@ -753,41 +1544,52 @@ func (d *DeleteStatement) SQL() string {
 	if d == nil {
 		return ""
 	}
-	sb := getBuilder()
-	defer putBuilder(sb)
+	buf := getBuf()
+	defer putBuf(buf)
+	d.writeSQL(buf)
+	return buf.String()
+}
+
+func (d *DeleteStatement) writeSQL(buf *bytes.Buffer) {
+	if d == nil {
+		return
+	}
 
 	if d.With != nil {
-		sb.WriteString(d.With.SQL())
-		sb.WriteString(" ")
+		d.With.writeSQL(buf)
+		buf.WriteByte(' ')
 	}
 
-	sb.WriteString("DELETE FROM ")
-	sb.WriteString(d.TableName)
-	if d.Alias != "" {
-		sb.WriteString(" ")
-		sb.WriteString(d.Alias)
+	x := dmlExtras(d.Extras)
+	buf.WriteString("DELETE ")
+	writeDMLModifiers(buf, x.Modifiers)
+	writeDMLTop(buf, x.Top)
+	if len(d.From) == 0 {
+		buf.WriteString("FROM ")
 	}
+	x.writeDMLTargets(buf, d.TableName, d.TableNameQuote, d.Alias, d.AliasQuote)
+	if d.BeforeSystemTime != nil {
+		buf.WriteString(" BEFORE SYSTEM_TIME ")
+		writeExpr(buf, d.BeforeSystemTime)
+	}
+	writeDMLOutput(buf, x.Output, x.OutputInto)
 
+	if len(d.From) > 0 {
+		buf.WriteString(" FROM ")
+		writeTableRefList(buf, d.From)
+	}
 	if len(d.Using) > 0 {
-		sb.WriteString(" USING ")
-		usings := make([]string, len(d.Using))
-		for i := range d.Using {
-			usings[i] = tableRefSQL(&d.Using[i])
-		}
-		sb.WriteString(strings.Join(usings, ", "))
+		buf.WriteString(" USING ")
+		writeTableRefList(buf, d.Using)
 	}
+	writeDMLJoins(buf, x.Joins)
 
 	if d.Where != nil {
-		sb.WriteString(" WHERE ")
-		sb.WriteString(exprSQL(d.Where))
+		buf.WriteString(" WHERE ")
+		writeExpr(buf, d.Where)
 	}
-
-	if len(d.Returning) > 0 {
-		sb.WriteString(" RETURNING ")
-		sb.WriteString(exprListSQL(d.Returning))
-	}
-
-	return sb.String()
+	x.writeDMLOrderLimit(buf)
+	writeReturning(buf, d.Returning, x.ReturningInto)
 }
 
 // SQL returns the full SQL string for this CREATE TABLE statement including
@@ -796,45 +1598,27 @@ func (c *CreateTableStatement) SQL() string {
 	if c == nil {
 		return ""
 	}
-	sb := getBuilder()
-	defer putBuilder(sb)
-	sb.WriteString("CREATE ")
-	if c.Temporary {
-		sb.WriteString("TEMPORARY ")
-	}
-	sb.WriteString("TABLE ")
-	if c.IfNotExists {
-		sb.WriteString("IF NOT EXISTS ")
-	}
-	sb.WriteString(c.Name)
-	sb.WriteString(" (")
-
-	parts := make([]string, 0, len(c.Columns)+len(c.Constraints))
-	for _, col := range c.Columns {
-		col := col // G601: Create local copy to avoid memory aliasing
-		parts = append(parts, columnDefSQL(&col))
-	}
-	for _, con := range c.Constraints {
-		con := con // G601: Create local copy to avoid memory aliasing
-		parts = append(parts, tableConstraintSQL(&con))
-	}
-	sb.WriteString(strings.Join(parts, ", "))
-	sb.WriteString(")")
-
-	if len(c.Inherits) > 0 {
-		sb.WriteString(" INHERITS (")
-		sb.WriteString(strings.Join(c.Inherits, ", "))
+	sb := getBuf()
+	defer putBuf(sb)
+	writeCreateTableHead(sb, c, DDLStyle{})
+	if c.HasColumnList() {
+		sb.WriteString(" (")
+		parts := make([]string, 0, len(c.Columns)+len(c.PeriodDefinitions)+len(c.Constraints))
+		for _, col := range c.Columns {
+			col := col // G601: Create local copy to avoid memory aliasing
+			parts = append(parts, columnDefSQL(&col))
+		}
+		for _, pd := range c.PeriodDefinitions {
+			parts = append(parts, pd.SQL())
+		}
+		for _, con := range c.Constraints {
+			con := con // G601: Create local copy to avoid memory aliasing
+			parts = append(parts, tableConstraintSQL(&con))
+		}
+		sb.WriteString(strings.Join(parts, ", "))
 		sb.WriteString(")")
 	}
-
-	if c.PartitionBy != nil {
-		fmt.Fprintf(sb, " PARTITION BY %s (%s)", c.PartitionBy.Type, strings.Join(c.PartitionBy.Columns, ", "))
-	}
-
-	for _, opt := range c.Options {
-		fmt.Fprintf(sb, " %s=%s", opt.Name, opt.Value)
-	}
-
+	writeCreateTableTail(sb, c, DDLStyle{})
 	return sb.String()
 }
 
@@ -844,42 +1628,9 @@ func (c *CreateIndexStatement) SQL() string {
 	if c == nil {
 		return ""
 	}
-	sb := getBuilder()
-	defer putBuilder(sb)
-	sb.WriteString("CREATE ")
-	if c.Unique {
-		sb.WriteString("UNIQUE ")
-	}
-	sb.WriteString("INDEX ")
-	if c.IfNotExists {
-		sb.WriteString("IF NOT EXISTS ")
-	}
-	sb.WriteString(c.Name)
-	sb.WriteString(" ON ")
-	sb.WriteString(c.Table)
-
-	if c.Using != "" {
-		sb.WriteString(" USING ")
-		sb.WriteString(c.Using)
-	}
-
-	sb.WriteString(" (")
-	cols := make([]string, len(c.Columns))
-	for i, col := range c.Columns {
-		s := col.Column
-		if col.Direction != "" {
-			s += " " + col.Direction
-		}
-		cols[i] = s
-	}
-	sb.WriteString(strings.Join(cols, ", "))
-	sb.WriteString(")")
-
-	if c.Where != nil {
-		sb.WriteString(" WHERE ")
-		sb.WriteString(exprSQL(c.Where))
-	}
-
+	sb := getBuf()
+	defer putBuf(sb)
+	writeCreateIndex(sb, c, DDLStyle{})
 	return sb.String()
 }
 
@@ -890,10 +1641,10 @@ func (a *AlterTableStatement) SQL() string {
 	if a == nil {
 		return ""
 	}
-	sb := getBuilder()
-	defer putBuilder(sb)
+	sb := getBuf()
+	defer putBuf(sb)
 	sb.WriteString("ALTER TABLE ")
-	sb.WriteString(a.Table)
+	writeQualifiedName(sb, a.Table)
 	for _, action := range a.Actions {
 		action := action // G601: Create local copy to avoid memory aliasing
 		sb.WriteString(" ")
@@ -908,19 +1659,9 @@ func (d *DropStatement) SQL() string {
 	if d == nil {
 		return ""
 	}
-	sb := getBuilder()
-	defer putBuilder(sb)
-	sb.WriteString("DROP ")
-	sb.WriteString(d.ObjectType)
-	sb.WriteString(" ")
-	if d.IfExists {
-		sb.WriteString("IF EXISTS ")
-	}
-	sb.WriteString(strings.Join(d.Names, ", "))
-	if d.CascadeType != "" {
-		sb.WriteString(" ")
-		sb.WriteString(d.CascadeType)
-	}
+	sb := getBuf()
+	defer putBuf(sb)
+	writeDrop(sb, d, DDLStyle{})
 	return sb.String()
 }
 
@@ -930,19 +1671,9 @@ func (t *TruncateStatement) SQL() string {
 	if t == nil {
 		return ""
 	}
-	sb := getBuilder()
-	defer putBuilder(sb)
-	sb.WriteString("TRUNCATE TABLE ")
-	sb.WriteString(strings.Join(t.Tables, ", "))
-	if t.RestartIdentity {
-		sb.WriteString(" RESTART IDENTITY")
-	} else if t.ContinueIdentity {
-		sb.WriteString(" CONTINUE IDENTITY")
-	}
-	if t.CascadeType != "" {
-		sb.WriteString(" ")
-		sb.WriteString(t.CascadeType)
-	}
+	sb := getBuf()
+	defer putBuf(sb)
+	writeTruncate(sb, t, DDLStyle{})
 	return sb.String()
 }
 
@@ -952,18 +1683,26 @@ func (w *WithClause) SQL() string {
 	if w == nil {
 		return ""
 	}
-	sb := getBuilder()
-	defer putBuilder(sb)
-	sb.WriteString("WITH ")
+	buf := getBuf()
+	defer putBuf(buf)
+	w.writeSQL(buf)
+	return buf.String()
+}
+
+func (w *WithClause) writeSQL(buf *bytes.Buffer) {
+	if w == nil {
+		return
+	}
+	buf.WriteString("WITH ")
 	if w.Recursive {
-		sb.WriteString("RECURSIVE ")
+		buf.WriteString("RECURSIVE ")
 	}
-	ctes := make([]string, len(w.CTEs))
 	for i, cte := range w.CTEs {
-		ctes[i] = cteSQL(cte)
+		if i > 0 {
+			buf.WriteString(", ")
+		}
+		writeCTE(buf, cte)
 	}
-	sb.WriteString(strings.Join(ctes, ", "))
-	return sb.String()
 }
 
 // SQL returns the SQL representation of this set operation as
@@ -972,13 +1711,50 @@ func (s *SetOperation) SQL() string {
 	if s == nil {
 		return ""
 	}
-	left := stmtSQL(s.Left)
-	right := stmtSQL(s.Right)
-	op := s.Operator
-	if s.All {
-		op += " ALL"
+	buf := getBuf()
+	defer putBuf(buf)
+	s.writeSQL(buf)
+	return buf.String()
+}
+
+func (s *SetOperation) writeSQL(buf *bytes.Buffer) {
+	if s == nil {
+		return
 	}
-	return fmt.Sprintf("%s %s %s", left, op, right)
+	if with, body := HoistLeadingWith(s, ""); with != nil {
+		with.writeSQL(buf)
+		buf.WriteByte(' ')
+		body.writeBody(buf)
+		return
+	}
+	s.writeBody(buf)
+}
+
+// writeBody writes the operation without looking for a WITH clause to hoist;
+// a left operand that is a set operation is a link of the same chain, not a
+// new one, unless it is parenthesized.
+func (s *SetOperation) writeBody(buf *bytes.Buffer) {
+	if SetOperandNeedsParens(s, false, "") {
+		buf.WriteByte('(')
+		writeStmt(buf, s.Left)
+		buf.WriteByte(')')
+	} else if left, ok := s.Left.(*SetOperation); ok && left != nil {
+		left.writeBody(buf)
+	} else {
+		writeStmt(buf, s.Left)
+	}
+	buf.WriteByte(' ')
+	op, _ := SetOperationKeyword(s, "")
+	buf.WriteString(op)
+	buf.WriteByte(' ')
+	if SetOperandNeedsParens(s, true, "") {
+		buf.WriteByte('(')
+		writeStmt(buf, s.Right)
+		buf.WriteByte(')')
+	} else {
+		writeStmt(buf, s.Right)
+	}
+	writeQueryTail(buf, s.Tail)
 }
 
 // SQL returns the SQL representation of this VALUES clause as
@@ -987,15 +1763,22 @@ func (v *Values) SQL() string {
 	if v == nil {
 		return ""
 	}
-	rows := make([]string, len(v.Rows))
-	for i, row := range v.Rows {
-		vals := make([]string, len(row))
-		for j, val := range row {
-			vals[j] = exprSQL(val)
-		}
-		rows[i] = "(" + strings.Join(vals, ", ") + ")"
+	buf := getBuf()
+	defer putBuf(buf)
+	v.writeSQL(buf)
+	return buf.String()
+}
+
+func (v *Values) writeSQL(buf *bytes.Buffer) {
+	if v == nil {
+		return
 	}
-	return "VALUES " + strings.Join(rows, ", ")
+	buf.WriteString("VALUES ")
+	if v.RowConstructor {
+		writeRowConstructorRows(buf, v.Rows)
+		return
+	}
+	writeValueRows(buf, v.Rows)
 }
 
 // SQL returns the full SQL string for this CREATE VIEW statement including the
@@ -1005,31 +1788,9 @@ func (c *CreateViewStatement) SQL() string {
 	if c == nil {
 		return ""
 	}
-	sb := getBuilder()
-	defer putBuilder(sb)
-	sb.WriteString("CREATE ")
-	if c.OrReplace {
-		sb.WriteString("OR REPLACE ")
-	}
-	if c.Temporary {
-		sb.WriteString("TEMPORARY ")
-	}
-	sb.WriteString("VIEW ")
-	if c.IfNotExists {
-		sb.WriteString("IF NOT EXISTS ")
-	}
-	sb.WriteString(c.Name)
-	if len(c.Columns) > 0 {
-		sb.WriteString(" (")
-		sb.WriteString(strings.Join(c.Columns, ", "))
-		sb.WriteString(")")
-	}
-	sb.WriteString(" AS ")
-	sb.WriteString(stmtSQL(c.Query))
-	if c.WithOption != "" {
-		sb.WriteString(" WITH ")
-		sb.WriteString(c.WithOption)
-	}
+	sb := getBuf()
+	defer putBuf(sb)
+	writeCreateView(sb, c, DDLStyle{})
 	return sb.String()
 }
 
@@ -1038,27 +1799,9 @@ func (c *CreateMaterializedViewStatement) SQL() string {
 	if c == nil {
 		return ""
 	}
-	sb := getBuilder()
-	defer putBuilder(sb)
-	sb.WriteString("CREATE MATERIALIZED VIEW ")
-	if c.IfNotExists {
-		sb.WriteString("IF NOT EXISTS ")
-	}
-	sb.WriteString(c.Name)
-	if len(c.Columns) > 0 {
-		sb.WriteString(" (")
-		sb.WriteString(strings.Join(c.Columns, ", "))
-		sb.WriteString(")")
-	}
-	sb.WriteString(" AS ")
-	sb.WriteString(stmtSQL(c.Query))
-	if c.WithData != nil {
-		if *c.WithData {
-			sb.WriteString(" WITH DATA")
-		} else {
-			sb.WriteString(" WITH NO DATA")
-		}
-	}
+	sb := getBuf()
+	defer putBuf(sb)
+	writeCreateMaterializedView(sb, c, DDLStyle{})
 	return sb.String()
 }
 
@@ -1067,13 +1810,13 @@ func (r *RefreshMaterializedViewStatement) SQL() string {
 	if r == nil {
 		return ""
 	}
-	sb := getBuilder()
-	defer putBuilder(sb)
+	sb := getBuf()
+	defer putBuf(sb)
 	sb.WriteString("REFRESH MATERIALIZED VIEW ")
 	if r.Concurrently {
 		sb.WriteString("CONCURRENTLY ")
 	}
-	sb.WriteString(r.Name)
+	writeQualifiedName(sb, r.Name)
 	if r.WithData != nil {
 		if *r.WithData {
 			sb.WriteString(" WITH DATA")
@@ -1090,19 +1833,21 @@ func (m *MergeStatement) SQL() string {
 	if m == nil {
 		return ""
 	}
-	sb := getBuilder()
-	defer putBuilder(sb)
+	sb := getBuf()
+	defer putBuf(sb)
 	sb.WriteString("MERGE INTO ")
 	sb.WriteString(tableRefSQL(&m.TargetTable))
 	if m.TargetAlias != "" {
 		sb.WriteString(" ")
-		sb.WriteString(m.TargetAlias)
+		writeTableAliasQ(sb, m.TargetAlias, m.TargetAliasQuote)
 	}
 	sb.WriteString(" USING ")
 	sb.WriteString(tableRefSQL(&m.SourceTable))
 	if m.SourceAlias != "" {
 		sb.WriteString(" ")
-		sb.WriteString(m.SourceAlias)
+		writeTableAliasQ(sb, m.SourceAlias, m.SourceAliasQuote)
+		// The alias moved off SourceTable, so its column list renders here.
+		sb.WriteString(TableColumnAliasesSQL(&m.SourceTable))
 	}
 	sb.WriteString(" ON ")
 	sb.WriteString(exprSQL(m.OnCondition))
@@ -1116,8 +1861,11 @@ func (m *MergeStatement) SQL() string {
 			sb.WriteString("NOT MATCHED")
 		case "NOT_MATCHED_BY_SOURCE":
 			sb.WriteString("NOT MATCHED BY SOURCE")
+		case "NOT_MATCHED_BY_TARGET":
+			sb.WriteString("NOT MATCHED BY TARGET")
 		default:
-			sb.WriteString(when.Type)
+			// An unknown kind is left out: "WHEN  THEN" does not parse.
+			sb.WriteString(MergeWhenText(when.Type))
 		}
 		if when.Condition != nil {
 			sb.WriteString(" AND ")
@@ -1126,8 +1874,10 @@ func (m *MergeStatement) SQL() string {
 		sb.WriteString(" THEN ")
 		if when.Action != nil {
 			sb.WriteString(mergeActionSQL(when.Action))
+			sb.WriteString(mergeActionWhereSQL(when.Action))
 		}
 	}
+	m.writeMergeTail(sb)
 
 	return sb.String()
 }
@@ -1141,8 +1891,8 @@ func (s *Select) SQL() string {
 	if s == nil {
 		return ""
 	}
-	sb := getBuilder()
-	defer putBuilder(sb)
+	sb := getBuf()
+	defer putBuf(sb)
 	sb.WriteString("SELECT ")
 	if s.Distinct {
 		sb.WriteString("DISTINCT ")
@@ -1187,13 +1937,13 @@ func (i *Insert) SQL() string {
 	if i == nil {
 		return ""
 	}
-	sb := getBuilder()
-	defer putBuilder(sb)
+	sb := getBuf()
+	defer putBuf(sb)
 	sb.WriteString("INSERT INTO ")
 	sb.WriteString(tableRefSQL(&i.Table))
 	if len(i.Columns) > 0 {
 		sb.WriteString(" (")
-		sb.WriteString(exprListSQL(i.Columns))
+		sb.WriteString(ColumnRefListSQL(i.Columns))
 		sb.WriteString(")")
 	}
 	if len(i.Values) > 0 {
@@ -1221,14 +1971,14 @@ func (u *Update) SQL() string {
 	if u == nil {
 		return ""
 	}
-	sb := getBuilder()
-	defer putBuilder(sb)
+	sb := getBuf()
+	defer putBuf(sb)
 	sb.WriteString("UPDATE ")
 	sb.WriteString(tableRefSQL(&u.Table))
 	sb.WriteString(" SET ")
 	upds := make([]string, len(u.Updates))
 	for i, upd := range u.Updates {
-		upds[i] = exprSQL(upd.Column) + " = " + exprSQL(upd.Value)
+		upds[i] = ColumnRefSQL(upd.Column) + " = " + exprSQL(upd.Value)
 	}
 	sb.WriteString(strings.Join(upds, ", "))
 	if u.Where != nil {
@@ -1248,8 +1998,8 @@ func (d *Delete) SQL() string {
 	if d == nil {
 		return ""
 	}
-	sb := getBuilder()
-	defer putBuilder(sb)
+	sb := getBuf()
+	defer putBuf(sb)
 	sb.WriteString("DELETE FROM ")
 	sb.WriteString(tableRefSQL(&d.Table))
 	if d.Where != nil {
@@ -1266,6 +2016,51 @@ func (d *Delete) SQL() string {
 // ============================================================
 // Helper functions
 // ============================================================
+
+// sqlWriter is implemented by nodes that can render themselves directly into
+// a shared buffer, avoiding an intermediate string per node.
+type sqlWriter interface {
+	writeSQL(buf *bytes.Buffer)
+}
+
+// writeExpr renders e into buf, using writeSQL when available and falling
+// back to SQL() and then TokenLiteral(), mirroring exprSQL.
+func writeExpr(buf *bytes.Buffer, e Expression) {
+	if e == nil {
+		return
+	}
+	if w, ok := e.(sqlWriter); ok {
+		w.writeSQL(buf)
+		return
+	}
+	if s, ok := e.(interface{ SQL() string }); ok {
+		buf.WriteString(s.SQL())
+		return
+	}
+	buf.WriteString(e.TokenLiteral())
+}
+
+// writeStmt renders s into buf, using writeSQL when available and falling
+// back to SQL() and then TokenLiteral(), mirroring stmtSQL.
+func writeStmt(buf *bytes.Buffer, s Statement) {
+	if s == nil {
+		return
+	}
+	if w, ok := s.(sqlWriter); ok {
+		w.writeSQL(buf)
+		return
+	}
+	if sq, ok := s.(interface{ SQL() string }); ok {
+		buf.WriteString(sq.SQL())
+		return
+	}
+	// Statements such as CREATE SEQUENCE render through ToSQL only.
+	if tq, ok := s.(interface{ ToSQL() string }); ok {
+		buf.WriteString(tq.ToSQL())
+		return
+	}
+	buf.WriteString(s.TokenLiteral())
+}
 
 // exprSQL dispatches to the SQL() method of any expression
 func exprSQL(e Expression) string {
@@ -1286,286 +2081,434 @@ func stmtSQL(s Statement) string {
 	if sq, ok := s.(interface{ SQL() string }); ok {
 		return sq.SQL()
 	}
+	if tq, ok := s.(interface{ ToSQL() string }); ok {
+		return tq.ToSQL()
+	}
 	return s.TokenLiteral()
 }
 
 func exprListSQL(exprs []Expression) string {
-	parts := make([]string, len(exprs))
+	buf := getBuf()
+	defer putBuf(buf)
+	writeExprList(buf, exprs)
+	return buf.String()
+}
+
+// writeExprList writes exprs separated by ", " (strings.Join semantics: a
+// separator is written between every pair, even around empty renderings).
+func writeExprList(buf *bytes.Buffer, exprs []Expression) {
 	for i, e := range exprs {
-		parts[i] = exprSQL(e)
+		if i > 0 {
+			buf.WriteString(", ")
+		}
+		writeExpr(buf, e)
 	}
-	return strings.Join(parts, ", ")
+}
+
+// writeValueRows writes "(v1, v2), (v3, v4)" for VALUES rows.
+func writeValueRows(buf *bytes.Buffer, rows [][]Expression) {
+	for i, row := range rows {
+		if i > 0 {
+			buf.WriteString(", ")
+		}
+		buf.WriteByte('(')
+		writeExprList(buf, row)
+		buf.WriteByte(')')
+	}
+}
+
+// writeAssignments writes "col = value, ..." for SET clauses.
+func writeAssignments(buf *bytes.Buffer, upds []UpdateExpression) {
+	for i := range upds {
+		if i > 0 {
+			buf.WriteString(", ")
+		}
+		writeColumnRef(buf, upds[i].Column)
+		buf.WriteString(" = ")
+		writeExpr(buf, upds[i].Value)
+	}
 }
 
 func orderBySQL(orders []OrderByExpression) string {
-	parts := make([]string, len(orders))
-	for i, o := range orders {
-		s := exprSQL(o.Expression)
-		if !o.Ascending {
-			s += " DESC"
+	buf := getBuf()
+	defer putBuf(buf)
+	writeOrderBy(buf, orders)
+	return buf.String()
+}
+
+func writeOrderBy(buf *bytes.Buffer, orders []OrderByExpression) {
+	for i := range orders {
+		o := &orders[i]
+		if i > 0 {
+			buf.WriteString(", ")
+		}
+		writeExpr(buf, o.Expression)
+		if op := OrderUsingOperatorText(o.UsingOperator); op != "" {
+			buf.WriteString(" USING ")
+			buf.WriteString(op)
+		} else if !o.Ascending {
+			buf.WriteString(" DESC")
 		}
 		if o.NullsFirst != nil {
 			if *o.NullsFirst {
-				s += " NULLS FIRST"
+				buf.WriteString(" NULLS FIRST")
 			} else {
-				s += " NULLS LAST"
+				buf.WriteString(" NULLS LAST")
 			}
 		}
-		parts[i] = s
+		if o.WithFill != nil {
+			writeWithFill(buf, o.WithFill)
+		}
 	}
-	return strings.Join(parts, ", ")
+}
+
+// writeWithFill renders a ClickHouse "WITH FILL [FROM x] [TO y] [STEP z]" modifier.
+func writeWithFill(buf *bytes.Buffer, w *WithFillClause) {
+	if w == nil {
+		return
+	}
+	buf.WriteString(" WITH FILL")
+	if w.From != nil {
+		buf.WriteString(" FROM ")
+		writeExpr(buf, w.From)
+	}
+	if w.To != nil {
+		buf.WriteString(" TO ")
+		writeExpr(buf, w.To)
+	}
+	if w.Step != nil {
+		buf.WriteString(" STEP ")
+		writeExpr(buf, w.Step)
+	}
 }
 
 func tableRefSQL(t *TableReference) string {
-	sb := getBuilder()
-	defer putBuilder(sb)
+	buf := getBuf()
+	defer putBuf(buf)
+	writeTableRef(buf, t)
+	return buf.String()
+}
+
+func writeTableRef(buf *bytes.Buffer, t *TableReference) {
+	if g := t.joinGroup(); g != nil {
+		writeJoinGroup(buf, g)
+		return
+	}
 	if t.Lateral {
-		sb.WriteString("LATERAL ")
+		buf.WriteString("LATERAL ")
 	}
 	if t.Subquery != nil {
-		sb.WriteString("(")
-		sb.WriteString(t.Subquery.SQL())
-		sb.WriteString(")")
+		buf.WriteByte('(')
+		t.Subquery.writeSQL(buf)
+		buf.WriteByte(')')
+	} else if t.TableFunc != nil {
+		t.TableFunc.writeSQL(buf)
+		if t.WithOrdinality {
+			buf.WriteString(" WITH ORDINALITY")
+		}
+	} else if t.SetSubquery != nil {
+		buf.WriteByte('(')
+		t.SetSubquery.writeSQL(buf)
+		buf.WriteByte(')')
+	} else if t.DialectModifiers().Values != nil {
+		buf.WriteByte('(')
+		t.DialectModifiers().Values.writeSQL(buf)
+		buf.WriteByte(')')
 	} else {
-		sb.WriteString(t.Name)
+		if t.Only {
+			buf.WriteString("ONLY ")
+		}
+		writeQualifiedNameQ(buf, t.Name, t.NameQuote)
+		writeTableRefNameSuffix(buf, t)
 	}
-	if t.Alias != "" {
-		sb.WriteString(" ")
-		sb.WriteString(t.Alias)
+	writeTableRefPreAlias(buf, t, identityKeyword)
+	if t.Alias != "" && !tableAliasFollowsClause(t) {
+		buf.WriteByte(' ')
+		writeTableAliasQ(buf, t.Alias, t.AliasQuote)
+		writeTableColumnAliases(buf, t)
+	} else if alias, q := tableRefSourceAlias(t); alias != "" {
+		buf.WriteByte(' ')
+		writeTableAliasQ(buf, alias, q)
 	}
-	if t.Final {
-		sb.WriteString(" FINAL")
+	writeTableRefPostAlias(buf, t, identityKeyword)
+	// Parser order: table hints, then PIVOT/UNPIVOT, then its AS alias (#604).
+	writeTableHints(buf, t.TableHints)
+	writePivotClause(buf, t.Pivot)
+	writeUnpivotClause(buf, t.Unpivot)
+	if t.MatchRecognize != nil {
+		writeMatchRecognize(buf, t.MatchRecognize, identityKeyword)
 	}
-	if t.ForSystemTime != nil {
-		sb.WriteString(" ")
-		sb.WriteString(t.ForSystemTime.ToSQL())
+	if t.Alias != "" && tableAliasFollowsClause(t) {
+		buf.WriteString(" AS ")
+		writeTableAliasQ(buf, t.Alias, t.AliasQuote)
+		writeTableColumnAliases(buf, t)
 	}
-	return sb.String()
 }
 
-func joinSQL(j *JoinClause) string {
-	sb := getBuilder()
-	defer putBuilder(sb)
-	sb.WriteString(j.Type)
-	sb.WriteString(" JOIN ")
-	sb.WriteString(tableRefSQL(&j.Right))
-	if j.Condition != nil {
-		sb.WriteString(" ON ")
-		sb.WriteString(exprSQL(j.Condition))
+// writeTableColumnAliases writes the column alias list of a table function
+// alias, as in unnest(arr) AS g(a, b). The list is written only for a table
+// function, the one table reference the parser reads it for.
+func writeTableColumnAliases(buf *bytes.Buffer, t *TableReference) {
+	if t.ColumnAliases == nil || len(t.ColumnAliases.Names) == 0 {
+		return
 	}
-	return sb.String()
+	buf.WriteByte('(')
+	writeColumnAliasEntries(buf, t.ColumnAliases, nil)
+	buf.WriteByte(')')
 }
 
-func windowSpecSQL(w *WindowSpec) string {
-	var parts []string
-	if w.Name != "" {
-		parts = append(parts, w.Name)
+// writeTableRefList writes refs separated by ", ".
+func writeTableRefList(buf *bytes.Buffer, refs []TableReference) {
+	for i := range refs {
+		if i > 0 {
+			buf.WriteString(", ")
+		}
+		writeTableRef(buf, &refs[i])
+	}
+}
+
+func writeJoin(buf *bytes.Buffer, j *JoinClause) {
+	if j.Comma {
+		buf.WriteString(", ")
+		writeTableRef(buf, &j.Right)
+		return
+	}
+	writeJoinKeywords(buf, j)
+	buf.WriteByte(' ')
+	writeTableRef(buf, &j.Right)
+	if j.MatchCondition != nil {
+		buf.WriteString(" MATCH_CONDITION (")
+		writeExpr(buf, j.MatchCondition)
+		buf.WriteByte(')')
+	}
+	if len(j.Using) > 0 {
+		buf.WriteString(" USING (")
+		for i, u := range j.Using {
+			if i > 0 {
+				buf.WriteString(", ")
+			}
+			writeExpr(buf, u)
+		}
+		buf.WriteByte(')')
+	} else if j.Condition != nil {
+		buf.WriteString(" ON ")
+		writeExpr(buf, j.Condition)
+	}
+}
+
+// writeWindowSpec writes the inside of a window spec's parentheses: the
+// space-separated base (existing) window name, PARTITION BY, ORDER BY and
+// frame parts that are present. w.Name is never written here; callers write
+// it outside the parentheses (OVER w, WINDOW w AS (...)).
+func writeWindowSpec(buf *bytes.Buffer, base string, baseQuote NameQuote, w *WindowSpec) {
+	first := true
+	sep := func() {
+		if !first {
+			buf.WriteByte(' ')
+		}
+		first = false
+	}
+	if base != "" {
+		sep()
+		writeNameQ(buf, base, baseQuote)
 	}
 	if len(w.PartitionBy) > 0 {
-		parts = append(parts, "PARTITION BY "+exprListSQL(w.PartitionBy))
+		sep()
+		buf.WriteString("PARTITION BY ")
+		writeExprList(buf, w.PartitionBy)
 	}
 	if len(w.OrderBy) > 0 {
-		parts = append(parts, "ORDER BY "+orderBySQL(w.OrderBy))
+		sep()
+		buf.WriteString("ORDER BY ")
+		writeOrderBy(buf, w.OrderBy)
 	}
 	if w.FrameClause != nil {
-		parts = append(parts, windowFrameSQL(w.FrameClause))
+		sep()
+		writeWindowFrame(buf, w.FrameClause)
 	}
-	return strings.Join(parts, " ")
 }
 
-func windowFrameSQL(f *WindowFrame) string {
+func writeWindowFrame(buf *bytes.Buffer, f *WindowFrame) {
+	buf.WriteString(FrameUnitText(f.Type))
 	if f.End != nil {
-		return fmt.Sprintf("%s BETWEEN %s AND %s", f.Type, f.Start.Type, f.End.Type)
+		buf.WriteString(" BETWEEN ")
+		writeFrameBound(buf, &f.Start)
+		buf.WriteString(" AND ")
+		writeFrameBound(buf, f.End)
+	} else {
+		buf.WriteByte(' ')
+		writeFrameBound(buf, &f.Start)
 	}
-	return fmt.Sprintf("%s %s", f.Type, f.Start.Type)
+	if ex := FrameExcludeText(f.Exclude); ex != "" {
+		buf.WriteString(" EXCLUDE ")
+		buf.WriteString(ex)
+	}
 }
 
-func fetchSQL(f *FetchClause) string {
-	sb := getBuilder()
-	defer putBuilder(sb)
-	if f.OffsetValue != nil {
-		fmt.Fprintf(sb, " OFFSET %d ROWS", *f.OffsetValue)
+// writeFrameBound renders a single window frame bound. A numeric bound keeps
+// its offset in Value (e.g. Value=2, Type="PRECEDING"); CURRENT ROW and the
+// UNBOUNDED forms carry no Value.
+func writeFrameBound(buf *bytes.Buffer, b *WindowFrameBound) {
+	if b.Value != nil {
+		writeExpr(buf, b.Value)
+		buf.WriteByte(' ')
 	}
-	fmt.Fprintf(sb, " FETCH %s", f.FetchType)
+	buf.WriteString(FrameBoundText(b.Type))
+}
+
+func writeFetch(buf *bytes.Buffer, f *FetchClause) {
+	if f.OffsetValue != nil {
+		buf.WriteString(" OFFSET ")
+		writeInt(buf, *f.OffsetValue)
+		buf.WriteString(" ROWS")
+	}
+	buf.WriteString(" FETCH ")
+	buf.WriteString(FetchTypeText(f.FetchType))
 	if f.FetchValue != nil {
-		fmt.Fprintf(sb, " %d", *f.FetchValue)
+		buf.WriteByte(' ')
+		writeInt(buf, *f.FetchValue)
+	} else if f.FetchExpr != nil {
+		buf.WriteByte(' ')
+		writeExpr(buf, f.FetchExpr)
 	}
 	if f.IsPercent {
-		sb.WriteString(" PERCENT")
+		buf.WriteString(" PERCENT")
 	}
-	sb.WriteString(" ROWS")
+	buf.WriteByte(' ')
+	buf.WriteString(FetchRowsKeyword(f))
 	if f.WithTies {
-		sb.WriteString(" WITH TIES")
+		buf.WriteString(" WITH TIES")
 	} else {
-		sb.WriteString(" ONLY")
+		buf.WriteString(" ONLY")
 	}
-	return sb.String()
 }
 
-func forSQL(f *ForClause) string {
-	sb := getBuilder()
-	defer putBuilder(sb)
-	sb.WriteString(" FOR ")
-	sb.WriteString(f.LockType)
+func writeFor(buf *bytes.Buffer, f *ForClause) {
+	if f.LockInShareMode {
+		buf.WriteString(" LOCK IN SHARE MODE")
+		if f.NoWait {
+			buf.WriteString(" NOWAIT")
+		}
+		writeLockWait(buf, f)
+		return
+	}
+	buf.WriteString(" FOR ")
+	buf.WriteString(LockTypeText(f.LockType))
 	if len(f.Tables) > 0 {
-		sb.WriteString(" OF ")
-		sb.WriteString(strings.Join(f.Tables, ", "))
+		buf.WriteString(" OF ")
+		writeQualifiedNameList(buf, f.Tables)
 	}
 	if f.NoWait {
-		sb.WriteString(" NOWAIT")
+		buf.WriteString(" NOWAIT")
 	}
 	if f.SkipLocked {
-		sb.WriteString(" SKIP LOCKED")
+		buf.WriteString(" SKIP LOCKED")
 	}
-	return sb.String()
+	writeLockWait(buf, f)
 }
 
-func cteSQL(cte *CommonTableExpr) string {
-	sb := getBuilder()
-	defer putBuilder(sb)
+func writeCTE(buf *bytes.Buffer, cte *CommonTableExpr) {
 	// ClickHouse scalar CTE: WITH <expr> AS <name>
 	if cte.ScalarExpr != nil {
-		sb.WriteString(exprSQL(cte.ScalarExpr))
-		sb.WriteString(" AS ")
-		sb.WriteString(cte.Name)
-		return sb.String()
+		writeExpr(buf, cte.ScalarExpr)
+		buf.WriteString(" AS ")
+		writeTableAliasQ(buf, cte.Name, cte.NameQuote)
+		return
 	}
-	sb.WriteString(cte.Name)
+	// A CTE name is quoted like a table alias, so position-only words
+	// (WITH source AS ...) stay bare and keep their case semantics.
+	writeTableAliasQ(buf, cte.Name, cte.NameQuote)
 	if len(cte.Columns) > 0 {
-		sb.WriteString(" (")
-		sb.WriteString(strings.Join(cte.Columns, ", "))
-		sb.WriteString(")")
+		buf.WriteString(" (")
+		writeNameListQ(buf, cte.Columns, cte.ColumnQuotes)
+		buf.WriteByte(')')
 	}
-	sb.WriteString(" AS ")
+	buf.WriteString(" AS ")
 	if cte.Materialized != nil {
 		if *cte.Materialized {
-			sb.WriteString("MATERIALIZED ")
+			buf.WriteString("MATERIALIZED ")
 		} else {
-			sb.WriteString("NOT MATERIALIZED ")
+			buf.WriteString("NOT MATERIALIZED ")
 		}
 	}
-	sb.WriteString("(")
-	sb.WriteString(stmtSQL(cte.Statement))
-	sb.WriteString(")")
-	return sb.String()
+	buf.WriteByte('(')
+	writeStmt(buf, cte.Statement)
+	buf.WriteByte(')')
+	writeCTESearchCycle(buf, cte, identityKeyword)
 }
 
-func onConflictSQL(oc *OnConflict) string {
-	sb := getBuilder()
-	defer putBuilder(sb)
-	sb.WriteString(" ON CONFLICT")
+func writeOnConflict(buf *bytes.Buffer, oc *OnConflict) {
+	buf.WriteString(" ON CONFLICT")
 	if len(oc.Target) > 0 {
-		sb.WriteString(" (")
-		sb.WriteString(exprListSQL(oc.Target))
-		sb.WriteString(")")
+		buf.WriteString(" (")
+		writeColumnRefList(buf, oc.Target)
+		buf.WriteByte(')')
+	}
+	if oc.TargetWhere != nil {
+		buf.WriteString(" WHERE ")
+		writeExpr(buf, oc.TargetWhere)
 	}
 	if oc.Constraint != "" {
-		sb.WriteString(" ON CONSTRAINT ")
-		sb.WriteString(oc.Constraint)
+		buf.WriteString(" ON CONSTRAINT ")
+		writeColumnName(buf, oc.Constraint)
 	}
 	if oc.Action.DoNothing {
-		sb.WriteString(" DO NOTHING")
+		buf.WriteString(" DO NOTHING")
 	} else if len(oc.Action.DoUpdate) > 0 {
-		sb.WriteString(" DO UPDATE SET ")
-		upds := make([]string, len(oc.Action.DoUpdate))
-		for i, u := range oc.Action.DoUpdate {
-			upds[i] = exprSQL(u.Column) + " = " + exprSQL(u.Value)
-		}
-		sb.WriteString(strings.Join(upds, ", "))
+		buf.WriteString(" DO UPDATE SET ")
+		writeAssignments(buf, oc.Action.DoUpdate)
 		if oc.Action.Where != nil {
-			sb.WriteString(" WHERE ")
-			sb.WriteString(exprSQL(oc.Action.Where))
+			buf.WriteString(" WHERE ")
+			writeExpr(buf, oc.Action.Where)
 		}
-	}
-	return sb.String()
-}
-
-func columnDefSQL(c *ColumnDef) string {
-	sb := getBuilder()
-	defer putBuilder(sb)
-	sb.WriteString(c.Name)
-	sb.WriteString(" ")
-	sb.WriteString(c.Type)
-	for _, con := range c.Constraints {
-		con := con // G601: Create local copy to avoid memory aliasing
-		sb.WriteString(" ")
-		sb.WriteString(columnConstraintSQL(&con))
-	}
-	return sb.String()
-}
-
-func columnConstraintSQL(c *ColumnConstraint) string {
-	switch c.Type {
-	case "NOT NULL", "UNIQUE", "PRIMARY KEY":
-		return c.Type
-	case "DEFAULT":
-		return "DEFAULT " + exprSQL(c.Default)
-	case "REFERENCES":
-		if c.References != nil {
-			return referenceSQL(c.References)
-		}
-		return "REFERENCES"
-	case "CHECK":
-		return "CHECK (" + exprSQL(c.Check) + ")"
-	default:
-		if c.AutoIncrement {
-			return "AUTO_INCREMENT"
-		}
-		return c.Type
 	}
 }
 
-func tableConstraintSQL(tc *TableConstraint) string {
-	sb := getBuilder()
-	defer putBuilder(sb)
-	if tc.Name != "" {
-		sb.WriteString("CONSTRAINT ")
-		sb.WriteString(tc.Name)
-		sb.WriteString(" ")
+// SQL returns "name = value" for one ClickHouse query-level setting.
+func (q *QuerySetting) SQL() string {
+	if q == nil {
+		return ""
 	}
-	switch tc.Type {
-	case "PRIMARY KEY":
-		sb.WriteString("PRIMARY KEY (")
-		sb.WriteString(strings.Join(tc.Columns, ", "))
-		sb.WriteString(")")
-	case "UNIQUE":
-		sb.WriteString("UNIQUE (")
-		sb.WriteString(strings.Join(tc.Columns, ", "))
-		sb.WriteString(")")
-	case "FOREIGN KEY":
-		sb.WriteString("FOREIGN KEY (")
-		sb.WriteString(strings.Join(tc.Columns, ", "))
-		sb.WriteString(") ")
-		if tc.References != nil {
-			sb.WriteString(referenceSQL(tc.References))
+	buf := getBuf()
+	defer putBuf(buf)
+	q.writeSQL(buf)
+	return buf.String()
+}
+
+func (q *QuerySetting) writeSQL(buf *bytes.Buffer) {
+	writeSafeIdentifier(buf, q.Name)
+	buf.WriteString(" = ")
+	writeExpr(buf, q.Value)
+}
+
+// writeQuerySettings writes a comma-separated ClickHouse SETTINGS list
+// (without the SETTINGS keyword).
+func writeQuerySettings(buf *bytes.Buffer, settings []QuerySetting) {
+	for i := range settings {
+		if i > 0 {
+			buf.WriteString(", ")
 		}
-	case "CHECK":
-		sb.WriteString("CHECK (")
-		sb.WriteString(exprSQL(tc.Check))
-		sb.WriteString(")")
-	default:
-		sb.WriteString(tc.Type)
+		(&settings[i]).writeSQL(buf)
 	}
-	return sb.String()
 }
 
 func referenceSQL(r *ReferenceDefinition) string {
-	sb := getBuilder()
-	defer putBuilder(sb)
+	sb := getBuf()
+	defer putBuf(sb)
 	sb.WriteString("REFERENCES ")
-	sb.WriteString(r.Table)
+	writeQualifiedNameQ(sb, r.Table, r.TableQuote)
 	if len(r.Columns) > 0 {
 		sb.WriteString(" (")
-		sb.WriteString(strings.Join(r.Columns, ", "))
+		writeColumnNameListQ(sb, r.Columns, r.ColumnQuotes)
 		sb.WriteString(")")
 	}
-	if r.OnDelete != "" {
+	if a := ReferentialActionText(r.OnDelete); a != "" {
 		sb.WriteString(" ON DELETE ")
-		sb.WriteString(r.OnDelete)
+		sb.WriteString(a)
 	}
-	if r.OnUpdate != "" {
+	if a := ReferentialActionText(r.OnUpdate); a != "" {
 		sb.WriteString(" ON UPDATE ")
-		sb.WriteString(r.OnUpdate)
+		sb.WriteString(a)
 	}
 	return sb.String()
 }
@@ -1579,14 +2522,15 @@ func alterActionSQL(a *AlterTableAction) string {
 		}
 		return s
 	case "DROP COLUMN":
-		return "DROP COLUMN " + a.ColumnName
+		return "DROP COLUMN " + QuoteColumnName(a.ColumnName)
 	case "ADD CONSTRAINT":
 		if a.Constraint != nil {
 			return "ADD " + tableConstraintSQL(a.Constraint)
 		}
 		return "ADD CONSTRAINT"
 	default:
-		return a.Type
+		// An unknown action is dropped (see AlterTableActionText).
+		return AlterTableActionText(a.Type)
 	}
 }
 
@@ -1595,7 +2539,7 @@ func mergeActionSQL(a *MergeAction) string {
 	case "UPDATE":
 		sets := make([]string, len(a.SetClauses))
 		for i, s := range a.SetClauses {
-			sets[i] = s.Column + " = " + exprSQL(s.Value)
+			sets[i] = QuoteQualifiedNameWith(s.Column, s.ColumnQuote) + " = " + exprSQL(s.Value)
 		}
 		return "UPDATE SET " + strings.Join(sets, ", ")
 	case "INSERT":
@@ -1606,7 +2550,12 @@ func mergeActionSQL(a *MergeAction) string {
 		} else {
 			if len(a.Columns) > 0 {
 				sb.WriteString(" (")
-				sb.WriteString(strings.Join(a.Columns, ", "))
+				for i, c := range a.Columns {
+					if i > 0 {
+						sb.WriteString(", ")
+					}
+					sb.WriteString(QuoteColumnNameWith(c, nameQuoteAt(a.ColumnQuotes, i)))
+				}
 				sb.WriteString(")")
 			}
 			if len(a.Values) > 0 {
@@ -1623,7 +2572,8 @@ func mergeActionSQL(a *MergeAction) string {
 	case "DELETE":
 		return "DELETE"
 	default:
-		return a.ActionType
+		// An unknown action is dropped: "THEN" without one does not parse.
+		return MergeActionText(a.ActionType)
 	}
 }
 
@@ -1639,7 +2589,7 @@ func (s *CreateSequenceStatement) ToSQL() string {
 		b.WriteString("IF NOT EXISTS ")
 	}
 	if s.Name != nil {
-		b.WriteString(s.Name.Name)
+		b.WriteString(QuoteQualifiedName(s.Name.Name))
 	}
 	writeSequenceOptions(&b, s.Options)
 	return b.String()
@@ -1653,7 +2603,7 @@ func (s *DropSequenceStatement) ToSQL() string {
 		b.WriteString("IF EXISTS ")
 	}
 	if s.Name != nil {
-		b.WriteString(s.Name.Name)
+		b.WriteString(QuoteQualifiedName(s.Name.Name))
 	}
 	return b.String()
 }
@@ -1666,7 +2616,7 @@ func (s *AlterSequenceStatement) ToSQL() string {
 		b.WriteString("IF EXISTS ")
 	}
 	if s.Name != nil {
-		b.WriteString(s.Name.Name)
+		b.WriteString(QuoteQualifiedName(s.Name.Name))
 	}
 	writeSequenceOptions(&b, s.Options)
 	return b.String()
@@ -1731,6 +2681,12 @@ func (c *ForSystemTimeClause) ToSQL() string {
 		b.WriteString(exprSQL(c.Start))
 		b.WriteString(" TO ")
 		b.WriteString(exprSQL(c.End))
+	case SystemTimeContainedIn:
+		b.WriteString("CONTAINED IN (")
+		b.WriteString(exprSQL(c.Start))
+		b.WriteString(", ")
+		b.WriteString(exprSQL(c.End))
+		b.WriteString(")")
 	case SystemTimeAll:
 		b.WriteString("ALL")
 	}
@@ -1750,15 +2706,15 @@ func (p *PeriodDefinition) SQL() string {
 	var b strings.Builder
 	b.WriteString("PERIOD FOR ")
 	if p.Name != nil {
-		b.WriteString(p.Name.Name)
+		b.WriteString(QuoteColumnName(p.Name.Name))
 	}
 	b.WriteString(" (")
 	if p.StartCol != nil {
-		b.WriteString(p.StartCol.Name)
+		b.WriteString(QuoteColumnName(p.StartCol.Name))
 	}
 	b.WriteString(", ")
 	if p.EndCol != nil {
-		b.WriteString(p.EndCol.Name)
+		b.WriteString(QuoteColumnName(p.EndCol.Name))
 	}
 	b.WriteString(")")
 	return b.String()
@@ -1769,17 +2725,29 @@ func (p *PragmaStatement) SQL() string {
 	if p == nil {
 		return ""
 	}
-	sb := getBuilder()
-	defer putBuilder(sb)
+	sb := getBuf()
+	defer putBuf(sb)
 	sb.WriteString("PRAGMA ")
-	sb.WriteString(p.Name)
+	if p.Schema != "" {
+		if !isBareNameChars(p.Schema, false) {
+			writeQuotedIdentifier(sb, p.Schema)
+		} else {
+			sb.WriteString(p.Schema)
+		}
+		sb.WriteByte('.')
+	}
+	if p.Name != "" && !isBareNameChars(p.Name, false) {
+		writeQuotedIdentifier(sb, p.Name)
+	} else {
+		sb.WriteString(p.Name)
+	}
 	if p.Arg != "" {
 		sb.WriteString("(")
-		sb.WriteString(p.Arg)
+		writePragmaValue(sb, p.Arg)
 		sb.WriteString(")")
 	} else if p.Value != "" {
 		sb.WriteString(" = ")
-		sb.WriteString(p.Value)
+		writePragmaValue(sb, p.Value)
 	}
 	return sb.String()
 }
@@ -1789,17 +2757,20 @@ func (s *ShowStatement) SQL() string {
 	if s == nil {
 		return ""
 	}
-	sb := getBuilder()
-	defer putBuilder(sb)
+	sb := getBuf()
+	defer putBuf(sb)
 	sb.WriteString("SHOW ")
-	sb.WriteString(s.ShowType)
+	writeShowType(sb, s.ShowType)
 	if s.ObjectName != "" {
 		sb.WriteString(" ")
-		sb.WriteString(s.ObjectName)
+		if ShowTakesFrom(s.ShowType) {
+			sb.WriteString("FROM ")
+		}
+		writeQualifiedName(sb, s.ObjectName)
 	}
 	if s.From != "" {
 		sb.WriteString(" FROM ")
-		sb.WriteString(s.From)
+		writeQualifiedName(sb, s.From)
 	}
 	return sb.String()
 }
@@ -1809,7 +2780,22 @@ func (d *DescribeStatement) SQL() string {
 	if d == nil {
 		return ""
 	}
-	return "DESCRIBE " + d.TableName
+	return d.Prefix() + " " + QuoteQualifiedName(d.TableName)
+}
+
+// SQL returns the SQL string for an EXPLAIN / DESCRIBE <statement>.
+func (e *ExplainStatement) SQL() string {
+	if e == nil {
+		return ""
+	}
+	out := e.Keyword
+	if e.Options != "" {
+		out += " " + e.Options
+	}
+	if e.Statement != nil {
+		out += " " + stmtSQL(e.Statement)
+	}
+	return out
 }
 
 // SQL returns the SQL string for a REPLACE statement (MySQL).
@@ -1817,27 +2803,9 @@ func (r *ReplaceStatement) SQL() string {
 	if r == nil {
 		return ""
 	}
-	sb := getBuilder()
-	defer putBuilder(sb)
-	sb.WriteString("REPLACE INTO ")
-	sb.WriteString(r.TableName)
-	if len(r.Columns) > 0 {
-		sb.WriteString(" (")
-		sb.WriteString(exprListSQL(r.Columns))
-		sb.WriteString(")")
-	}
-	if len(r.Values) > 0 {
-		sb.WriteString(" VALUES ")
-		rows := make([]string, len(r.Values))
-		for idx, row := range r.Values {
-			vals := make([]string, len(row))
-			for j, v := range row {
-				vals[j] = exprSQL(v)
-			}
-			rows[idx] = "(" + strings.Join(vals, ", ") + ")"
-		}
-		sb.WriteString(strings.Join(rows, ", "))
-	}
+	sb := getBuf()
+	defer putBuf(sb)
+	r.writeReplaceSQL(sb)
 	return sb.String()
 }
 
@@ -1850,4 +2818,36 @@ func (c *ConnectByClause) ToSQL() string {
 	}
 	b.WriteString(exprSQL(c.Condition))
 	return b.String()
+}
+
+// writeSampleRatio writes a SAMPLE ratio or offset, n or n/d, writing each
+// part only when it is a plain number (IsPlainNumberText).
+func writeSampleRatio(buf *bytes.Buffer, n, d string) {
+	if !IsPlainNumberText(n) {
+		return
+	}
+	buf.WriteString(n)
+	if IsPlainNumberText(d) {
+		buf.WriteByte('/')
+		buf.WriteString(d)
+	}
+}
+
+// SQL renders a ClickHouse SAMPLE clause, e.g. "SAMPLE 0.1" or
+// "SAMPLE 1/10 OFFSET 2/10".
+func (s *SampleClause) SQL() string {
+	if s == nil {
+		return ""
+	}
+	sb := getBuf()
+	defer putBuf(sb)
+	sb.WriteString("SAMPLE ")
+	// The ratio and offset are numeric literals; any other text can only come
+	// from a hand-built AST and is dropped rather than written raw.
+	writeSampleRatio(sb, s.Value, s.Denominator)
+	if IsPlainNumberText(s.Offset) {
+		sb.WriteString(" OFFSET ")
+		writeSampleRatio(sb, s.Offset, s.OffsetDenominator)
+	}
+	return sb.String()
 }

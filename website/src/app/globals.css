@@ -1,68 +1,239 @@
 @import "tailwindcss";
 @plugin "@tailwindcss/typography";
 
+/* ==========================================================================
+   SEMANTIC DESIGN TOKENS
+   One set of names, two themes. Dark is the default (:root); light mode
+   swaps the raw values on html.light. Every text/UI pair below is checked for
+   WCAG AA (4.5:1 text, 3:1 UI) against --bg, --bg-raised and --bg-overlay.
+   Components use the Tailwind utilities mapped in @theme below
+   (bg-bg, bg-bg-raised, text-fg-muted, border-border, bg-brand, text-accent,
+   ...) and never hardcode hex values.
+   ========================================================================== */
+:root {
+  color-scheme: dark;
+
+  --bg: #0A0A0F;           /* page */
+  --bg-raised: #12121A;    /* cards, code frame */
+  --bg-overlay: #1A1A24;   /* modals, menus, hover */
+
+  --fg: #F0F0F5;           /* body and headings */
+  --fg-muted: #A1A1B5;     /* secondary text */
+  --fg-subtle: #8B8BA0;    /* captions, meta */
+
+  --border: rgba(255, 255, 255, 0.08);  /* decorative hairlines */
+  /* Outlines of controls that must read as a boundary (3:1 in light, checked
+     by scripts/check-contrast.mjs). Dark keeps the existing hairline look. */
+  --border-strong: rgba(255, 255, 255, 0.08);
+
+  --code-bg: #16161F;      /* every code block, raised above --bg */
+  --code-border: rgba(255, 255, 255, 0.14);  /* visible frame on the dark page */
+  --pane-bg: var(--bg);    /* playground input/output panes: inset in dark */
+  --pane-border: transparent;  /* frame where panes meet the page; dark needs none */
+  --pane-band: rgba(240, 240, 245, 0.03);  /* label/tab bands inside panes */
+
+  --brand: #22C55E;        /* primary actions, GoSQLX bars */
+  --brand-fg: #052E16;     /* text on brand fills */
+  --accent: #818CF8;       /* links, focus ring */
+  --accent-fg: #0A0A0F;    /* text on accent fills */
+  --accent-warm: #FB923C;  /* sparing highlights */
+  /* Decorative (non-text) fills: bright in both themes, never used for text. */
+  --accent-warm-decor: #FB923C;
+  --dot-red: #FF5F57;
+  --dot-yellow: #FEBC2E;
+  --dot-green: #28C840;
+  --hero-glow-strength: 1;
+  --hero-dot-strength: 3%;
+
+  --danger: #F87171;
+  --ok: #4ADE80;
+  --warn: #FACC15;
+  --info: #60A5FA;
+  --violet: #C084FC;
+  --cyan: #22D3EE;
+
+  --glass-bg: rgba(255, 255, 255, 0.04);
+  --glass-border: rgba(255, 255, 255, 0.08);
+  --glass-inset: rgba(255, 255, 255, 0.04);
+  /* Drop shadow under .glass surfaces; none in dark (the inset highlight and
+     border already separate cards from the near-black page). */
+  --glass-shadow: 0 0 #0000;
+  --glass-hover-bg: rgba(255, 255, 255, 0.06);
+  --glass-hover-border: rgba(255, 255, 255, 0.12);
+  --glass-hover-shadow: rgba(0, 0, 0, 0.3);
+  --scrim: rgba(0, 0, 0, 0.6);  /* modal backdrop */
+  --scrollbar: rgba(255, 255, 255, 0.1);
+  --scrollbar-hover: rgba(255, 255, 255, 0.2);
+}
+
+html.light {
+  color-scheme: light;
+
+  --bg: #FAFBFC;
+  --bg-raised: #FFFFFF;
+  --bg-overlay: #F1F3F6;
+
+  --fg: #111827;
+  --fg-muted: #4B5563;
+  --fg-subtle: #5B6472;
+
+  --border: #D1D5DB;
+  --border-strong: #848B96;
+
+  --code-bg: #F3F4F6;
+  --code-border: #D1D5DB;
+  --pane-bg: var(--bg-raised);  /* raised white field against the #FAFBFC page */
+  --pane-border: var(--code-border);  /* 1px frame so the white field reads against the page */
+  --pane-band: #F3F4F6;  /* matches the toolbar band, distinct from the white pane */
+
+  --brand: #15803D;
+  --brand-fg: #FFFFFF;
+  --accent: #4F46E5;
+  --accent-fg: #FFFFFF;
+  --accent-warm: #9A3412;
+  --accent-warm-decor: #F97316;
+  --hero-glow-strength: 0.5;
+  --hero-dot-strength: 14%;
+
+  --danger: #B91C1C;
+  --ok: #166534;
+  --warn: #92400E;
+  --info: #1D4ED8;
+  --violet: #7E22CE;
+  --cyan: #0E7490;
+
+  /* Opaque white cards on the off-white page, lifted by a soft shadow (#800). */
+  --glass-bg: #FFFFFF;
+  --glass-border: rgba(0, 0, 0, 0.16);
+  --glass-inset: rgba(255, 255, 255, 0.80);
+  --glass-shadow: 0 1px 3px rgba(0, 0, 0, 0.08), 0 1px 2px rgba(0, 0, 0, 0.04);
+  --glass-hover-bg: #FFFFFF;
+  --glass-hover-border: rgba(0, 0, 0, 0.22);
+  --glass-hover-shadow: rgba(0, 0, 0, 0.08);
+  --scrim: rgba(15, 23, 42, 0.35);
+  --scrollbar: rgba(0, 0, 0, 0.12);
+  --scrollbar-hover: rgba(0, 0, 0, 0.2);
+}
+
+/* `inline` makes each utility reference the runtime variable, so the
+   light-mode token values above reach every utility without per-class overrides. */
 @theme inline {
-  /* Existing tokens (backward compat) */
-  --color-primary: #09090b;
-  --color-surface: #18181b;
-  --color-elevated: #27272a;
-  --color-accent-indigo: #6366f1;
-  --color-accent-orange: #f97316;
-  --color-accent-green: #22c55e;
-  --color-accent-purple: #a78bfa;
+  --color-bg: var(--bg);
+  --color-bg-raised: var(--bg-raised);
+  --color-bg-overlay: var(--bg-overlay);
 
-  /* Semantic design tokens */
-  --color-bg-deep: #0A0A0F;
-  --color-bg-surface: #12121A;
-  --color-bg-elevated: #1A1A25;
-  --color-bg-hover: #22222F;
+  --color-fg: var(--fg);
+  --color-fg-muted: var(--fg-muted);
+  --color-fg-subtle: var(--fg-subtle);
 
-  --color-brand: #22C55E;
-  --color-brand-hover: #16A34A;
+  --color-border: var(--border);
+  --color-border-strong: var(--border-strong);
+  --color-scrim: var(--scrim);
 
-  --color-text-primary: #F0F0F5;
-  --color-text-secondary: #9494A8;
-  --color-text-muted: #6B6B80;
-  --color-link: #6366F1;
+  --color-code-bg: var(--code-bg);
+  --color-code-border: var(--code-border);
+  --color-pane-bg: var(--pane-bg);
+  --color-pane-border: var(--pane-border);
+  --color-pane-band: var(--pane-band);
 
-  --color-border-default: rgba(255, 255, 255, 0.08);
-  --color-border-hover: rgba(255, 255, 255, 0.15);
+  --color-brand: var(--brand);
+  --color-brand-fg: var(--brand-fg);
+  --color-accent: var(--accent);
+  --color-accent-fg: var(--accent-fg);
+  --color-accent-warm: var(--accent-warm);
+  --color-accent-warm-decor: var(--accent-warm-decor);
+  --color-dot-red: var(--dot-red);
+  --color-dot-yellow: var(--dot-yellow);
+  --color-dot-green: var(--dot-green);
 
-  --font-sans: var(--font-body), system-ui, sans-serif;
-  --font-heading: var(--font-heading), system-ui, sans-serif;
-  --font-mono: var(--font-jetbrains), monospace;
+  --color-danger: var(--danger);
+  --color-ok: var(--ok);
+  --color-warn: var(--warn);
+  --color-info: var(--info);
+  --color-violet: var(--violet);
+  --color-cyan: var(--cyan);
+
+  --font-sans: var(--font-inter), system-ui, sans-serif;
+  --font-heading: var(--font-inter), system-ui, sans-serif;
+  --font-mono: var(--font-jetbrains), ui-monospace, monospace;
+
+  /* Fluid type scale */
+  --text-display: clamp(2.5rem, 6vw, 4.5rem);
+  --text-display--line-height: 1.05;
+  --text-h2: clamp(1.75rem, 3.5vw, 2.5rem);
+  --text-h2--line-height: 1.15;
+  --text-body: 1rem;
+  --text-body--line-height: 1.6;
+  --text-eyebrow: 0.8125rem;
+  --text-eyebrow--line-height: 1.4;
 }
 
 html {
-  overflow-x: hidden;
+  overflow-x: clip;
+  /* Fixed header is 4rem tall (h-16); keep anchor targets clear of it site-wide.
+     Single offset mechanism: do not add scroll-mt-* utilities (they stack with this).
+     Exception: FadeIn-wrapped targets may use a small scroll-mt-4 to cover the translate offset. */
+  scroll-padding-top: 5rem;
 }
 
-h1, h2, h3, h4, h5, h6 {
-  font-family: var(--font-heading), system-ui, sans-serif;
+/* Below lg the sticky "Docs menu" bar (top-16, ~2.75rem) sits under the header:
+   header 4rem + bar 2.75rem + margin. */
+@media (max-width: 1023.98px) {
+  html:has(#docs-sidebar) {
+    scroll-padding-top: 7.5rem;
+  }
+}
+
+/* In @layer base so Tailwind utilities (font-*, tracking-*) can still override. */
+@layer base {
+  h1, h2, h3, h4, h5, h6 {
+    font-family: var(--font-inter), system-ui, sans-serif;
+    font-weight: 700;
+    letter-spacing: -0.02em;
+  }
+}
+
+/* Mono eyebrow label, kept separate from the real heading it introduces. */
+.eyebrow {
+  font-family: var(--font-jetbrains), ui-monospace, monospace;
+  font-size: var(--text-eyebrow);
+  line-height: var(--text-eyebrow--line-height);
+  font-weight: 500;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+
+/* Stat numbers: mono, aligned digits. */
+.stat-number {
+  font-family: var(--font-jetbrains), ui-monospace, monospace;
+  font-variant-numeric: tabular-nums;
 }
 
 body {
-  background-color: var(--color-primary);
-  color: #fafafa;
+  background-color: var(--bg);
+  color: var(--fg);
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
-  overflow-x: hidden;
+  overflow-x: clip;
 }
 
-/* Glass morphism utility */
-.glass {
-  background: rgba(255, 255, 255, 0.04);
-  border: 1px solid rgba(255, 255, 255, 0.08);
-  backdrop-filter: blur(16px);
-  border-radius: 0.75rem;
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.04);
-}
+/* Glass morphism surface. In @layer components so Tailwind utilities
+   (shadow-*, rounded-*, bg-*) on a .glass element can override it (#799). */
+@layer components {
+  .glass {
+    background: var(--glass-bg);
+    border: 1px solid var(--glass-border);
+    backdrop-filter: blur(16px);
+    border-radius: 0.75rem;
+    box-shadow: var(--glass-shadow), inset 0 1px 0 var(--glass-inset);
+  }
 
-.glass-hover:hover {
-  background: rgba(255, 255, 255, 0.06);
-  border-color: rgba(255, 255, 255, 0.12);
-  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.3),
-              inset 0 1px 0 rgba(255, 255, 255, 0.06);
+  .glass-hover:hover {
+    background: var(--glass-hover-bg);
+    border-color: var(--glass-hover-border);
+    box-shadow: 0 4px 16px var(--glass-hover-shadow),
+                inset 0 1px 0 var(--glass-inset);
+  }
 }
 
 /* Layout utilities */
@@ -95,362 +266,41 @@ body {
 /* Scrollbar */
 ::-webkit-scrollbar { width: 6px; height: 6px; }
 ::-webkit-scrollbar-track { background: transparent; }
-::-webkit-scrollbar-thumb { background: rgba(255,255,255,0.1); border-radius: 3px; }
-::-webkit-scrollbar-thumb:hover { background: rgba(255,255,255,0.2); }
+::-webkit-scrollbar-thumb { background: var(--scrollbar); border-radius: 3px; }
+::-webkit-scrollbar-thumb:hover { background: var(--scrollbar-hover); }
 
 /* Prose dark theme overrides */
 .prose-dark {
-  --tw-prose-body: rgba(255,255,255,0.8);
-  --tw-prose-headings: #F0F0F5;
-  --tw-prose-links: #6366f1;
-  --tw-prose-code: #F0F0F5;
-  --tw-prose-pre-bg: #12121A;
+  --tw-prose-body: color-mix(in srgb, var(--fg) 82%, var(--bg));
+  --tw-prose-lead: var(--fg-muted);
+  --tw-prose-headings: var(--fg);
+  --tw-prose-links: var(--accent);
+  --tw-prose-bold: var(--fg);
+  --tw-prose-counters: var(--fg-subtle);
+  --tw-prose-bullets: var(--fg-subtle);
+  --tw-prose-quotes: var(--fg);
+  --tw-prose-quote-borders: var(--border);
+  --tw-prose-captions: var(--fg-subtle);
+  --tw-prose-hr: var(--border);
+  /* Rendered tables get their dividers from mdx-components; these back non-MDX prose and match its values. */
+  --tw-prose-th-borders: color-mix(in srgb, var(--fg) 15%, transparent);
+  --tw-prose-td-borders: var(--border);
+  --tw-prose-code: var(--fg);
+  --tw-prose-pre-code: var(--fg);
+  --tw-prose-pre-bg: var(--code-bg);
 }
 
-/* ==========================================================================
-   LIGHT MODE — Comprehensive override layer
-   All components use hardcoded dark-mode Tailwind classes (text-white,
-   text-zinc-300, bg-white/[0.06], border-white/[0.06], etc.).
-   We override them here to avoid touching 300+ JSX class strings.
-   ========================================================================== */
-
-/* --- Design token overrides --- */
-html.light {
-  --color-primary: #FAFBFC;
-  --color-surface: #FFFFFF;
-  --color-elevated: #F3F4F6;
-  --color-bg-deep: #FAFBFC;
-  --color-bg-surface: #FFFFFF;
-  --color-bg-elevated: #F3F4F6;
-  --color-bg-hover: #E5E7EB;
-  --color-text-primary: #1A1A2E;
-  --color-text-secondary: #4B5563;
-  --color-text-muted: #9CA3AF;
-  --color-border-default: rgba(0, 0, 0, 0.08);
-  --color-border-hover: rgba(0, 0, 0, 0.15);
+/* Keyboard focus ring (unlayered so it wins over utility resets) */
+:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
 }
 
-/* --- Body --- */
-html.light body {
-  background-color: #FAFBFC;
-  color: #1A1A2E;
+/* Programmatic focus target of the skip link: no ring on the whole <main> */
+#main-content:focus,
+#main-content:focus-visible {
+  outline: none;
 }
-
-/* --- Global text color overrides ---
-   !important needed because Tailwind v4 compiles utilities inside @layer
-   which wins the CSS cascade over unlayered selectors. */
-html.light .text-white { color: #1A1A2E !important; }
-/* Keep text-white truly white inside accent-colored containers */
-html.light .bg-accent-indigo .text-white,
-html.light .bg-accent-green .text-white,
-html.light .bg-brand .text-white,
-html.light [class*="bg-accent-indigo"].text-white,
-html.light [class*="bg-green-"].text-white,
-html.light [class*="bg-indigo-"].text-white { color: #FFFFFF !important; }
-html.light .text-zinc-100 { color: #1F2937 !important; }
-html.light .text-zinc-200 { color: #374151 !important; }
-html.light .text-zinc-300 { color: #4B5563 !important; }
-html.light .text-zinc-400 { color: #6B7280 !important; }
-html.light .text-zinc-500 { color: #6B7280 !important; }
-html.light .text-zinc-600 { color: #4B5563 !important; }
-html.light .text-indigo-300 { color: #4338CA !important; }
-html.light .text-emerald-400 { color: #059669 !important; }
-/* Slate palette (used in playground components) */
-html.light .text-slate-200 { color: #1E293B !important; }
-html.light .text-slate-300 { color: #334155 !important; }
-html.light .text-slate-400 { color: #475569 !important; }
-html.light .text-slate-500 { color: #475569 !important; }
-html.light .text-slate-600 { color: #334155 !important; }
-
-/* --- Heading gradient: dark gradient on light bg --- */
-html.light .from-white { --tw-gradient-from: #0F172A !important; }
-html.light .via-zinc-200 { --tw-gradient-via: #1E293B !important; }
-html.light .to-zinc-400 { --tw-gradient-to: #475569 !important; }
-
-/* --- Glass cards --- */
-html.light .glass {
-  background: rgba(255, 255, 255, 0.80);
-  border: 1px solid rgba(0, 0, 0, 0.10);
-  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.06), inset 0 1px 0 rgba(255, 255, 255, 0.8);
-}
-html.light .glass-hover:hover {
-  background: rgba(255, 255, 255, 0.95);
-  border-color: rgba(0, 0, 0, 0.15);
-  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.08), inset 0 1px 0 rgba(255, 255, 255, 0.9);
-}
-
-/* --- Borders (white/opacity → black/opacity) --- */
-html.light .border-white\/\[0\.06\] { border-color: rgba(0, 0, 0, 0.08) !important; }
-html.light .border-white\/\[0\.08\] { border-color: rgba(0, 0, 0, 0.08) !important; }
-html.light .border-white\/\[0\.1\] { border-color: rgba(0, 0, 0, 0.12) !important; }
-html.light .border-white\/\[0\.12\] { border-color: rgba(0, 0, 0, 0.12) !important; }
-html.light .border-white\/5 { border-color: rgba(0, 0, 0, 0.06) !important; }
-html.light .border-white\/10 { border-color: rgba(0, 0, 0, 0.10) !important; }
-html.light [class*="border-white\\/"] { border-color: rgba(0, 0, 0, 0.10) !important; }
-html.light [class*="divide-white\\/"] { border-color: rgba(0, 0, 0, 0.08) !important; }
-
-/* --- Backgrounds (white/opacity → light surface) --- */
-html.light [class*="bg-white\\/\\[0\\.0"] { background-color: rgba(0, 0, 0, 0.03) !important; }
-html.light [class*="bg-white\\/\\[0\\.1"] { background-color: rgba(0, 0, 0, 0.06) !important; }
-html.light [class*="bg-white\\/5"] { background-color: rgba(0, 0, 0, 0.03) !important; }
-html.light [class*="bg-white\\/10"] { background-color: rgba(0, 0, 0, 0.05) !important; }
-
-/* --- Primary bg (used as bg-primary on mobile menu, etc.) --- */
-html.light .bg-primary { background-color: #FAFBFC !important; }
-html.light .bg-surface { background-color: #FFFFFF !important; }
-
-/* --- Slate backgrounds (playground, panels) --- */
-html.light .bg-slate-800 { background-color: #E5E7EB !important; }
-html.light .bg-slate-900 { background-color: #F3F4F6 !important; }
-html.light .bg-slate-950 { background-color: #F9FAFB !important; }
-html.light .bg-slate-800\/80 { background-color: #E5E7EB !important; }
-html.light .bg-slate-900\/50 { background-color: rgba(0, 0, 0, 0.03) !important; }
-html.light .bg-slate-900\/30 { background-color: rgba(0, 0, 0, 0.02) !important; }
-html.light .bg-slate-700\/50 { background-color: rgba(0, 0, 0, 0.05) !important; }
-html.light .bg-slate-500\/20 { background-color: rgba(0, 0, 0, 0.06) !important; }
-html.light .bg-slate-500\/30 { background-color: rgba(0, 0, 0, 0.06) !important; }
-/* Fallback attribute selectors */
-html.light [class*="bg-slate-800\\/"] { background-color: rgba(0, 0, 0, 0.04) !important; }
-html.light [class*="bg-slate-900\\/"] { background-color: rgba(0, 0, 0, 0.03) !important; }
-html.light [class*="bg-slate-700\\/"] { background-color: rgba(0, 0, 0, 0.05) !important; }
-html.light [class*="bg-slate-500\\/"] { background-color: rgba(0, 0, 0, 0.06) !important; }
-
-/* Slate borders */
-html.light .border-slate-700 { border-color: rgba(0, 0, 0, 0.12) !important; }
-html.light .border-slate-800 { border-color: rgba(0, 0, 0, 0.08) !important; }
-html.light .border-slate-500\/30 { border-color: rgba(0, 0, 0, 0.12) !important; }
-html.light .border-slate-500\/20 { border-color: rgba(0, 0, 0, 0.10) !important; }
-html.light [class*="border-slate-500\\/"] { border-color: rgba(0, 0, 0, 0.12) !important; }
-html.light [class*="border-slate-700\\/"] { border-color: rgba(0, 0, 0, 0.08) !important; }
-
-/* Zinc backgrounds */
-html.light .bg-zinc-700 { background-color: #D1D5DB !important; }
-html.light .bg-zinc-800 { background-color: #E5E7EB !important; }
-html.light .bg-zinc-800\/80 { background-color: #E5E7EB !important; }
-html.light .bg-zinc-900 { background-color: #F3F4F6 !important; }
-html.light .bg-zinc-950 { background-color: #F9FAFB !important; }
-
-/* --- Navbar --- */
-html.light header[class*="border-b"] { border-color: rgba(0, 0, 0, 0.08); }
-html.light nav .text-lg.font-semibold { color: #1A1A2E; }
-
-/* Navbar link hover */
-html.light [class*="hover\\:bg-white\\/\\[0\\.04\\]"]:hover { background-color: rgba(0, 0, 0, 0.04); }
-
-/* Search button */
-html.light button[aria-label="Search documentation"],
-html.light button[aria-label="Search documentation"]:hover {
-  background-color: rgba(0, 0, 0, 0.03);
-  border-color: rgba(0, 0, 0, 0.12);
-  color: #6B7280;
-}
-html.light button[aria-label="Search documentation"] kbd {
-  color: #9CA3AF;
-  border-color: rgba(0, 0, 0, 0.10);
-  background-color: rgba(0, 0, 0, 0.03);
-}
-
-/* GitHub icon */
-html.light a[aria-label="GitHub"],
-html.light a[aria-label="GitHub"]:hover { color: #374151; }
-
-/* Hamburger bars */
-html.light .bg-zinc-300 { background-color: #4B5563 !important; }
-
-/* --- Buttons --- */
-/* Primary button: invert for light mode */
-html.light .bg-white.text-zinc-950 {
-  background-color: #1A1A2E !important;
-  color: #FFFFFF !important;
-}
-html.light .bg-white.text-zinc-950:hover {
-  background-color: #2D2D44 !important;
-}
-
-/* Ghost button + hover states for transparent white backgrounds */
-html.light .bg-white\/\[0\.06\] {
-  background-color: rgba(0, 0, 0, 0.05) !important;
-  border-color: rgba(0, 0, 0, 0.15) !important;
-}
-html.light .bg-white\/\[0\.1\] {
-  background-color: rgba(0, 0, 0, 0.08) !important;
-}
-html.light .bg-white\/\[0\.04\] {
-  background-color: rgba(0, 0, 0, 0.04) !important;
-}
-html.light .bg-white\/\[0\.03\] {
-  background-color: rgba(0, 0, 0, 0.03) !important;
-}
-
-/* GitHub star button */
-html.light .bg-white\/5 {
-  background-color: rgba(0, 0, 0, 0.04) !important;
-}
-html.light .bg-white\/10 {
-  background-color: rgba(0, 0, 0, 0.06) !important;
-}
-
-/* All select elements in light mode */
-html.light select {
-  background-color: #F3F4F6 !important;
-  color: #1E293B !important;
-  border-color: rgba(0, 0, 0, 0.12) !important;
-}
-html.light select option {
-  background-color: #FFFFFF;
-  color: #1A1A2E;
-}
-
-/* --- Version badge --- */
-html.light .bg-accent-indigo\\/10 {
-  background-color: rgba(99, 102, 241, 0.08);
-}
-html.light .border-accent-indigo\\/30 {
-  border-color: rgba(99, 102, 241, 0.25);
-}
-
-/* --- Hero background gradients: reduce on light mode --- */
-html.light section > [aria-hidden="true"] { opacity: 0.15; }
-
-/* --- Playground: override hardcoded arbitrary bg --- */
-html.light .bg-\[\#09090b\] { background-color: #FAFBFC !important; }
-html.light .bg-\[\#0F172A\] { background-color: #FAFBFC !important; }
-
-/* Playground select element */
-html.light .bg-slate-800.text-slate-200 {
-  background-color: #F3F4F6 !important;
-  color: #1E293B !important;
-  border-color: rgba(0, 0, 0, 0.12) !important;
-}
-
-/* Playground active tab */
-html.light .text-blue-400 { color: #2563EB !important; }
-html.light .bg-blue-500 { background-color: #3B82F6 !important; }
-
-/* Playground emerald code */
-html.light code .text-emerald-400,
-html.light code.text-emerald-400 { color: #059669 !important; }
-html.light .bg-slate-800.rounded { background-color: #E5E7EB !important; }
-
-/* Playground divider */
-html.light .bg-slate-700 { background-color: #D1D5DB !important; }
-
-/* Playground copy/bottom bar hover */
-html.light .hover\:text-white:hover { color: #1A1A2E !important; }
-html.light .hover\:border-slate-500:hover { border-color: rgba(0, 0, 0, 0.2) !important; }
-
-/* Loading skeleton in playground */
-html.light .animate-pulse.bg-zinc-800 { background-color: #E5E7EB !important; }
-
-/* Green dot (parser ready) — keep green */
-html.light .bg-green-500 { background-color: #22C55E !important; }
-
-/* --- Code blocks / pre elements --- */
-html.light pre[class*="font-mono"] {
-  background-color: #1E1E2E;
-  color: #D4D4D8;
-}
-html.light code { color: inherit; }
-
-/* Code in MiniPlayground, hero, etc. — keep dark code blocks */
-html.light .font-mono[class*="text-zinc-300"],
-html.light .font-mono[class*="text-zinc-400"] {
-  color: #D4D4D8;
-}
-
-/* Keep code blocks dark in light mode (standard convention) */
-html.light pre, html.light textarea[class*="font-mono"] {
-  background-color: #1E1E2E !important;
-  color: #D4D4D8 !important;
-}
-/* Undo text color overrides inside code blocks */
-html.light pre .text-white,
-html.light pre .text-zinc-300,
-html.light pre .text-zinc-400 {
-  color: inherit !important;
-}
-html.light pre .text-accent-green { color: #22C55E !important; }
-html.light pre .text-accent-orange { color: #F97316 !important; }
-
-/* Accent colors on code stay vivid */
-html.light pre .text-accent-green,
-html.light pre .text-accent-orange,
-html.light textarea .text-accent-green,
-html.light textarea .text-accent-orange {
-  color: inherit;
-}
-
-/* --- Stats / accent-colored numbers --- */
-html.light .text-accent-orange { color: #EA580C !important; }
-html.light .text-accent-green { color: #16A34A !important; }
-html.light .text-accent-indigo { color: #4F46E5 !important; }
-html.light .text-accent-purple { color: #7C3AED !important; }
-
-/* --- Section borders --- */
-html.light section[class*="border-t"] { border-color: rgba(0, 0, 0, 0.06) !important; }
-html.light [class*="border-b"][class*="border-white"] { border-color: rgba(0, 0, 0, 0.06) !important; }
-
-/* --- Feature card icon tinted backgrounds --- */
-html.light [class*="bg-accent-purple\\/10"] { background-color: rgba(124, 58, 237, 0.08) !important; }
-html.light [class*="bg-accent-green\\/10"] { background-color: rgba(22, 163, 74, 0.08) !important; }
-html.light [class*="bg-accent-orange\\/10"] { background-color: rgba(234, 88, 12, 0.08) !important; }
-html.light [class*="bg-accent-indigo\\/10"] { background-color: rgba(79, 70, 229, 0.08) !important; }
-html.light [class*="bg-red-500\\/10"] { background-color: rgba(220, 38, 38, 0.08) !important; }
-html.light [class*="bg-cyan-500\\/10"] { background-color: rgba(6, 182, 212, 0.08) !important; }
-
-/* --- Footer --- */
-html.light footer { border-color: rgba(0, 0, 0, 0.06); }
-html.light footer .text-white { color: #1A1A2E; }
-html.light footer .text-zinc-300 { color: #4B5563; }
-html.light footer .text-zinc-300:hover { color: #1F2937; }
-html.light footer .text-sm.text-zinc-300 { color: #6B7280; }
-
-/* --- Scrollbar --- */
-html.light ::-webkit-scrollbar-thumb { background: rgba(0, 0, 0, 0.12); }
-html.light ::-webkit-scrollbar-thumb:hover { background: rgba(0, 0, 0, 0.2); }
-
-/* --- Prose / docs --- */
-html.light .prose-dark {
-  --tw-prose-body: rgba(0, 0, 0, 0.75);
-  --tw-prose-headings: #1A1A2E;
-  --tw-prose-links: #4F46E5;
-  --tw-prose-code: #1A1A2E;
-  --tw-prose-pre-bg: #1E1E2E;
-}
-
-/* --- ThemeToggle button --- */
-html.light button[aria-label*="Switch to"] {
-  color: #4B5563;
-}
-html.light button[aria-label*="Switch to"]:hover {
-  color: #1A1A2E;
-  background-color: rgba(0, 0, 0, 0.04);
-}
-
-/* --- Comparison page / bar charts --- */
-html.light .bg-zinc-700 { background-color: #D1D5DB !important; }
-
-/* --- Dialects badge colors remain vibrant --- */
-html.light .text-green-400 { color: #16A34A !important; }
-html.light .text-blue-400 { color: #2563EB !important; }
-html.light .text-yellow-400 { color: #B45309 !important; }
-html.light .text-red-400 { color: #DC2626 !important; }
-html.light .text-cyan-400 { color: #0891B2 !important; }
-
-/* --- Search modal --- */
-html.light [class*="bg-zinc-950\\/"] {
-  background-color: rgba(0, 0, 0, 0.4) !important;
-}
-html.light [class*="bg-zinc-900"] {
-  background-color: #FFFFFF !important;
-}
-
-/* --- Shadow adjustments --- */
-html.light .shadow-2xl { --tw-shadow-color: rgba(0, 0, 0, 0.08); }
-html.light [class*="shadow-indigo-500\\/"] { --tw-shadow-color: rgba(99, 102, 241, 0.06); }
-
-/* --- Gradient accent line in footer --- */
-html.light .opacity-40[class*="bg-gradient"] { opacity: 0.2; }
 
 /* Respect prefers-reduced-motion for all animations */
 @media (prefers-reduced-motion: reduce) {
@@ -461,3 +311,110 @@ html.light .opacity-40[class*="bg-gradient"] { opacity: 0.2; }
     scroll-behavior: auto !important;
   }
 }
+
+/* Scroll reveal: progressive enhancement. Without support, content is simply visible. */
+@keyframes reveal-up {
+  from { opacity: 0; transform: translateY(12px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  @supports (animation-timeline: view()) {
+    .reveal {
+      animation: reveal-up linear both;
+      animation-timeline: view();
+      animation-range: entry 0% entry 30%;
+    }
+  }
+}
+
+/* Literal operators: no programming ligatures (!=, :=, <=, ->) in any code (#810) */
+code, kbd, pre, samp, textarea,
+.font-mono,
+.cm-editor, .cm-content,
+.code-block pre code,
+.prose pre code,
+.prose-dark :not(pre) > code {
+  font-variant-ligatures: none;
+  font-feature-settings: 'liga' 0, 'calt' 0;
+}
+
+/* Inline code in docs prose: no typography backticks, pill styling */
+.prose-dark :not(pre) > code {
+  border-radius: 0.25rem;
+  background: color-mix(in srgb, var(--fg) 8%, transparent);
+  padding: 0.125rem 0.375rem;
+  font-size: 0.875em;
+  color: var(--fg);
+}
+.prose-dark :not(pre) > code::before,
+.prose-dark :not(pre) > code::after {
+  content: none;
+}
+
+/* ==========================================================================
+   CODE SURFACES (#748, #749, #762)
+   One token set for every code block (docs, blog, release notes, home,
+   benchmarks, VS Code page) in both themes: --code-bg / --code-border above.
+   Syntax colours come from build-time Shiki output that references
+   --shiki-token-* (src/lib/highlight.ts), mapped here onto the AA-checked
+   text tokens so highlighting follows the theme with no extra markup.
+   ========================================================================== */
+.code-surface,
+.code-block pre {
+  background-color: var(--code-bg);
+  color: var(--fg);
+  border: 1px solid var(--code-border);
+  border-radius: 0.5rem;
+}
+
+.prose .code-block {
+  margin-top: 1.5em;
+  margin-bottom: 1.5em;
+}
+
+.code-block pre {
+  margin: 0;
+  overflow-x: auto;
+  padding: 1rem;
+  font-size: 0.875rem;
+  line-height: 1.7;
+}
+
+/* Where the copy button is always visible (touch, below lg), reserve room at
+   the inline end so it never covers the end of a scrolled line. */
+@media (max-width: 63.999rem), (hover: none) {
+  .code-block pre {
+    padding-inline-end: 3.5rem;
+  }
+}
+
+/* Code inside a block never gets the inline-code pill (padding, background),
+   which pushed the first line ~6px right of the rest (#749). */
+.code-block pre code,
+.prose pre code {
+  display: block;
+  padding: 0;
+  border-radius: 0;
+  background: none;
+  font-size: inherit;
+  color: inherit;
+}
+
+.shiki {
+  --shiki-foreground: var(--fg);
+  --shiki-background: var(--code-bg);
+  --shiki-token-keyword: var(--accent);
+  --shiki-token-string: var(--ok);
+  --shiki-token-string-expression: var(--ok);
+  --shiki-token-comment: var(--fg-subtle);
+  --shiki-token-function: var(--accent-warm);
+  --shiki-token-constant: var(--cyan);
+  --shiki-token-parameter: var(--fg);
+  --shiki-token-punctuation: var(--fg-muted);
+  --shiki-token-link: var(--info);
+}
+
+/* Note: do not use content-visibility on .prose pre/table. Placeholder sizes differ
+   from real heights, so blocks growing above an anchor target push headings off-screen
+   after TOC jumps / deep links (#747). */

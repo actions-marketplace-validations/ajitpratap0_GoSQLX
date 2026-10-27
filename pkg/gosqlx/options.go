@@ -48,6 +48,10 @@ type parseOptions struct {
 	// semicolons). When false, the parser is lenient for backward compat.
 	strict bool
 
+	// pipesAsConcat mirrors the MySQL/MariaDB PIPES_AS_CONCAT SQL mode:
+	// || is concatenation instead of logical OR. No effect in other dialects.
+	pipesAsConcat bool
+
 	// timeout applies a parse-time deadline to contexts passed without one.
 	// Zero means no deadline applied by the options layer.
 	timeout time.Duration
@@ -61,6 +65,10 @@ type parseOptions struct {
 	// Inputs that exceed the cap are rejected with ErrTooLarge before any
 	// parsing work begins.
 	maxBytes int64
+
+	// comments attaches the comments the tokenizer captured to the parsed
+	// AST (ast.AST.Comments), so FormatTree and FormatAST write them back.
+	comments bool
 }
 
 // defaultParseOptions returns the baseline configuration used when no options
@@ -123,6 +131,24 @@ func WithStrict() Option {
 	}
 }
 
+// WithPipesAsConcat mirrors the MySQL / MariaDB PIPES_AS_CONCAT SQL mode, so
+// || is parsed as string concatenation instead of logical OR.
+//
+// With WithDialect("mysql") or WithDialect("mariadb") the parser follows the
+// server default and treats || as logical OR with OR precedence: the result
+// is the same AST as the OR keyword. Every other dialect already treats || as
+// concatenation, so this option only matters for MySQL and MariaDB.
+//
+// Example:
+//
+//	tree, err := gosqlx.ParseTree(ctx, "SELECT first || ' ' || last FROM t",
+//	    gosqlx.WithDialect("mysql"), gosqlx.WithPipesAsConcat())
+func WithPipesAsConcat() Option {
+	return func(o *parseOptions) {
+		o.pipesAsConcat = true
+	}
+}
+
 // WithTimeout applies a parse-time deadline. If the caller already passes a
 // context with an earlier deadline, the caller's deadline wins; this option
 // only tightens contexts that have no deadline of their own.
@@ -171,5 +197,27 @@ func WithMaxBytes(n int64) Option {
 func WithRecovery() Option {
 	return func(o *parseOptions) {
 		o.recover = true
+	}
+}
+
+// WithComments keeps the comments of the SQL text: the tokenizer's comments
+// are attached to the parsed ast.AST (AST.Comments), and FormatTree and
+// FormatAST write them back out. Without it comments are discarded, which is
+// the default because they cost an allocation and most callers only inspect
+// the tree.
+//
+// FormatTree and FormatAST place comments without knowing where in the text
+// they stood: comments on their own line go in front of the query, comments
+// that shared a line with SQL after it. To keep each comment next to its
+// statement, and to keep optimizer hints in place, format the text with
+// Format instead.
+//
+// Example:
+//
+//	tree, err := gosqlx.ParseTree(ctx, "SELECT 1 -- one", gosqlx.WithComments())
+//	out := gosqlx.FormatTree(tree) // "SELECT 1 -- one"
+func WithComments() Option {
+	return func(o *parseOptions) {
+		o.comments = true
 	}
 }

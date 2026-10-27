@@ -1,12 +1,53 @@
 # GoSQLX SQL Feature Compatibility Matrix
 
-**Version**: v1.14.0 | **Last Updated**: 2026-04-12
-
 ## Overview
 
 This matrix documents the comprehensive SQL feature support in GoSQLX across different SQL dialects and standards. The testing was conducted using the comprehensive integration test suite with 700+ test cases covering real-world SQL patterns.
 
-### Recent Additions (v1.9.0)
+### Real-world dialect audit (October 2026, unreleased)
+
+The real-world corpus contains 2,788 statements. Every statement passes
+split → dialect-aware parse → format → reparse → format idempotency, plus a
+check for dropped SQL words. `testdata/realworld/known_failures.txt` lists no
+failures.
+These results describe this corpus; they do not establish complete dialect
+coverage or database execution equivalence. Some routine and utility statements
+retain their text rather than receiving a complete semantic AST.
+
+| Dialect | Passing statements | Known failures | Pass rate |
+| --- | ---: | ---: | ---: |
+| PostgreSQL | 300 / 300 | 0 | 100% |
+| MySQL | 405 / 405 | 0 | 100% |
+| MariaDB | 374 / 374 | 0 | 100% |
+| SQL Server | 276 / 276 | 0 | 100% |
+| Oracle | 368 / 368 | 0 | 100% |
+| SQLite | 348 / 348 | 0 | 100% |
+| Snowflake | 325 / 325 | 0 | 100% |
+| ClickHouse | 392 / 392 | 0 | 100% |
+
+Reproduce the ratchet and per-dialect summaries from the repository root:
+
+```sh
+go test ./pkg/gosqlx -run '^TestRealWorldCorpus$' -count=1
+for dir in testdata/realworld/*/; do
+  go run ./scripts/dialect-audit -dialect "$(basename "$dir")" "$dir"*.sql
+done
+```
+
+SQL Server batch boundaries also have whole-script round-trip tests: the AST
+retains each `GO` as a `BatchSeparator`, including its optional repeat count,
+and both library and CLI rendering keep it on a separate line. The splitter
+removes client directives when returning individual SQL statements, so the
+statement-by-statement corpus totals above do not count GO directives.
+
+### Feature Highlights
+
+#### Snowflake and ClickHouse
+- ✅ **Snowflake**: 87/87 QA corpus pass (MATCH_RECOGNIZE, QUALIFY, VARIANT paths, time-travel, LATERAL FLATTEN, stage/stream/task/pipe stubs)
+- ✅ **ClickHouse**: 83/83 QA corpus pass: `ARRAY JOIN`, scalar CTEs, `CREATE MATERIALIZED VIEW`, numeric `SAMPLE ... OFFSET`, `LIMIT offset, count`
+- See [Snowflake](#snowflake) and [ClickHouse](#clickhouse) below for per-dialect details
+
+#### SQLite, Security Scanner and Error Codes
 - ✅ **SQLite PRAGMA**: Fully parsed - bare (`PRAGMA x`), arg (`PRAGMA x(n)`), and assignment (`PRAGMA x=v`) forms; `PragmaStatement` AST node
 - ✅ **WITHOUT ROWID**: `CREATE TABLE ... WITHOUT ROWID`; reserved keywords now valid as DDL column names
 - ✅ **Tautology Detection**: `ScanSQL()` detects `1=1`, `'a'='a'`, `col=col`, `OR TRUE` → CRITICAL severity (`PatternTautology`)
@@ -15,7 +56,7 @@ This matrix documents the comprehensive SQL feature support in GoSQLX across dif
 - ✅ **Dialect Fixes**: MySQL backtick + SQL Server bracket reserved-word identifiers now parsed correctly
 - ✅ **Parser Fixes**: KEY/INDEX in qualified names, NATURAL JOIN type, OVER window_name (bare name per SQL:2003 §7.11)
 
-### Previous Additions (v1.8.0)
+#### Dialect Engine and MySQL Syntax
 - ✅ **Dialect Mode Engine**: First-class dialect support with `ParseWithDialect()` - thread dialect through tokenizer and parser
 - ✅ **MySQL Syntax Support**:
   - **LIMIT offset, count** - MySQL-style `LIMIT 10, 20`
@@ -36,23 +77,25 @@ This matrix documents the comprehensive SQL feature support in GoSQLX across dif
 - ✅ **~50% Faster Parsing**: Token type overhaul with O(1) integer comparison
 - ✅ **Snowflake Dialect**: Keyword detection and weighted dialect scoring
 
-### Previous Additions (v1.7.0)
+#### Schema-Qualified Names and PostgreSQL Enhancements
 - ✅ **Schema-Qualified Names**: Full support for `schema.table`, `db.schema.table` in all DML/DDL statements
 - ✅ **PostgreSQL Enhancements**:
   - **Type Casting** - `::` operator for PostgreSQL-style casts (`SELECT 1::int`)
   - **UPSERT** - `INSERT ... ON CONFLICT DO UPDATE/NOTHING`
-  - **Positional Parameters** - `$1`, `$2` style parameter placeholders
+  - **Positional Parameters** - `$1`, `$2` style parameter placeholders (PostgreSQL); `?` placeholders for MySQL/MariaDB/SQLite (dialect-gated); `:1`/`:name` bind variables for Oracle (dialect-gated)
   - **JSONB Operators** - Additional `@?` and `@@` operators
   - **Regex Operators** - `~`, `~*`, `!~`, `!~*` for pattern matching
 - ✅ **ARRAY Constructors**: `ARRAY[1, 2, 3]` expressions with subscript/slice operations
 - ✅ **WITHIN GROUP** - Ordered-set aggregate functions
-- ✅ **INTERVAL Expressions** - `INTERVAL '1 day'` temporal literals
+- ✅ **INTERVAL Expressions** - `INTERVAL '1 day'` temporal literals, plus the ANSI qualifier form `INTERVAL '1' DAY` / `INTERVAL '1-2' YEAR TO MONTH`
 - ✅ **FOR UPDATE/SHARE** - Row-level locking clauses
 - ✅ **Multi-row INSERT** - `INSERT INTO t VALUES (1), (2), (3)` batch inserts
 
-### Previous Additions (v1.6.0)
+#### PostgreSQL Extensions and SQL Standards
 - ✅ **PostgreSQL Extensions**:
-  - **LATERAL JOIN** - Correlated subqueries in FROM clause
+  - **LATERAL JOIN** - Correlated subqueries and table functions in FROM/JOIN clauses; select the PostgreSQL dialect for table functions
+  - **Table Function Aliases** - Column alias lists and `WITH ORDINALITY` on FROM/JOIN table functions: `unnest(arr) AS g(elem)`, `generate_series(1, 3) WITH ORDINALITY AS s(n, idx)`. `WITH ORDINALITY` is PostgreSQL-only.
+  - **Composite Field Access** - `(get_item(payload)).name`, `(payload).*`, quoted fields and chained field/subscript access such as `(payload).items[1].name` and `(items)[1].name`. Any keyword, reserved ones included, is accepted as a field name, e.g. `(payload).order`. Field access parses for PostgreSQL, BigQuery, the generic dialect and the default (no dialect) parser; MySQL, MariaDB, SQL Server, SQLite, Oracle, Snowflake, ClickHouse and Redshift reject it with E4001.
   - **JSON/JSONB Operators** - Complete operator set (`->`, `->>`, `#>`, `#>>`, `@>`, `<@`, `?`, `?|`, `?&`, `#-`)
   - **DISTINCT ON** - PostgreSQL-specific row selection
   - **FILTER Clause** - Conditional aggregation (SQL:2003)
@@ -65,7 +108,7 @@ This matrix documents the comprehensive SQL feature support in GoSQLX across dif
   - **TRUNCATE TABLE** - SQL:2008 table truncation
   - **Materialized CTE Hints** - CTE optimization
 
-### Previous Additions (v1.4+)
+#### Core SQL Features
 - ✅ **MERGE Statements** (SQL:2003 F312)
 - ✅ **GROUPING SETS, ROLLUP, CUBE** (SQL-99 T431)
 - ✅ **Materialized Views** (CREATE, DROP, REFRESH)
@@ -157,6 +200,7 @@ This matrix documents the comprehensive SQL feature support in GoSQLX across dif
 | **NATURAL JOIN** | ✅ | ✅ | ❌ | ✅ | ✅ | ✅ Full | 95% |
 | Multiple table JOINs | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ Full | 100% |
 | Self JOINs | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ Full | 100% |
+| Parenthesized JOIN groups (left-nested, e.g. MySQL view output) | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ Full | 90% |
 | **LATERAL JOIN** (PostgreSQL) | ✅ | ❌ | ❌ | ❌ | ❌ | ✅ Full | 95% |
 | LATERAL with LEFT JOIN | ✅ | ❌ | ❌ | ❌ | ❌ | ✅ Full | 95% |
 | LATERAL with INNER JOIN | ✅ | ❌ | ❌ | ❌ | ❌ | ✅ Full | 95% |
@@ -200,6 +244,7 @@ This matrix documents the comprehensive SQL feature support in GoSQLX across dif
 | **Basic CTE** (WITH clause) | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ Full | 100% |
 | **Multiple CTEs** | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ Full | 100% |
 | **Recursive CTE** | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ Full | 100% |
+| **CTE in INSERT ... SELECT** (`INSERT INTO t WITH c AS (...) SELECT ...`) | ✅ | ✅ | ❌ | ✅ | ✅ | ✅ Full | 95% |
 | **Nested CTEs** | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ Full | 95% |
 | **Materialized CTE Hints** | ✅ | ❌ | ❌ | ❌ | ❌ | ✅ Full | 90% |
 | WITH...AS MATERIALIZED | ✅ | ❌ | ❌ | ❌ | ❌ | ✅ Full | 90% |
@@ -224,6 +269,8 @@ This matrix documents the comprehensive SQL feature support in GoSQLX across dif
 | Frame UNBOUNDED FOLLOWING | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ Full | 95% |
 | Frame CURRENT ROW | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ Full | 95% |
 | Frame N PRECEDING/FOLLOWING | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ Full | 90% |
+| **GROUPS frame** | ✅ | ❌ | ❌ | ✅ | ✅ | ✅ Full | 90% |
+| Frame EXCLUDE (CURRENT ROW/GROUP/TIES/NO OTHERS) | ✅ | ❌ | ❌ | ✅ | ✅ | ✅ Full | 90% |
 
 ### Set Operations
 
@@ -233,6 +280,15 @@ This matrix documents the comprehensive SQL feature support in GoSQLX across dif
 | **UNION ALL** | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ Full | 100% |
 | **INTERSECT** | ✅ | ❌ | ✅ | ✅ | ✅ | ✅ Full | 90% |
 | **EXCEPT/MINUS** | ✅ | ❌ | ✅ | ✅ | ❌ | ✅ Full | 90% |
+| Parenthesized set-operation operands | ✅ | ✅ | ✅ | ✅ | ❌ | ✅ Full | 90% |
+| Set operation / WITH / double-parenthesized query as derived table | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ Full | 90% |
+
+Parenthesized operands such as `(SELECT ... ORDER BY a LIMIT 5) UNION ALL (SELECT ...)` and
+`SELECT ... EXCEPT (SELECT ... UNION SELECT ...)` keep their parentheses when rendered. An
+`ORDER BY`/`LIMIT` written after a parenthesized query is accepted when it can be represented
+without changing meaning (for example `(SELECT 1) ORDER BY 1`); a second `ORDER BY`/`LIMIT`
+level over a parenthesized query that already has one, such as
+`(SELECT a FROM t ORDER BY a LIMIT 10) ORDER BY b`, returns `E4001` (unsupported feature).
 
 ### Grouping Operations (SQL-99 T431)
 
@@ -294,30 +350,74 @@ This matrix documents the comprehensive SQL feature support in GoSQLX across dif
 | **Full-text search** | ✅ Full | 🔧 Syntax | 30% | tsvector, tsquery types |
 | **LATERAL Joins** | ✅ Full | ✅ Full | 95% | Full support with LEFT/INNER/CROSS variants |
 | **Custom operators** | ✅ Full | ⚠️ Partial | 30% | Basic operator recognition |
-| **Dollar quoting** | ✅ Full | ✅ Full | 90% | `$$body$$` and `$tag$body$tag$` (v1.8.0) |
+| **Dollar quoting** | ✅ Full | ✅ Full | 90% | `$$body$$` and `$tag$body$tag$` (since v1.8.0) |
 
-### MySQL-Specific Features (Enhanced in v1.8.0)
+### MySQL-Specific Features
 
 | Feature | Support Level | GoSQLX Parser | Test Coverage | Notes |
 |---------|---------------|---------------|---------------|-------|
-| **SHOW statements** | ✅ Full | ✅ Full | 95% | SHOW TABLES, DATABASES, CREATE TABLE (v1.8.0) |
-| **DESCRIBE/EXPLAIN** | ✅ Full | ✅ Full | 95% | Table description commands (v1.8.0) |
-| **REPLACE INTO** | ✅ Full | ✅ Full | 95% | MySQL insert-or-replace (v1.8.0) |
-| **ON DUPLICATE KEY UPDATE** | ✅ Full | ✅ Full | 95% | MySQL upsert syntax (v1.8.0) |
-| **LIMIT offset, count** | ✅ Full | ✅ Full | 95% | MySQL-style `LIMIT 10, 20` (v1.8.0) |
-| **UPDATE/DELETE with LIMIT** | ✅ Full | ✅ Full | 90% | MySQL extension (v1.8.0) |
-| **GROUP_CONCAT** | ✅ Full | ✅ Full | 95% | With ORDER BY and SEPARATOR (v1.8.0) |
-| **MATCH/AGAINST** | ✅ Full | ✅ Full | 95% | Full-text search (v1.8.0) |
-| **REGEXP/RLIKE** | ✅ Full | ✅ Full | 90% | Regular expression operators (v1.8.0) |
-| **INTERVAL number unit** | ✅ Full | ✅ Full | 90% | MySQL-style `INTERVAL 30 DAY` (v1.8.0) |
-| **IF()/REPLACE() as functions** | ✅ Full | ✅ Full | 85% | Keywords usable as function names (v1.8.0) |
+| **SHOW statements** | ✅ Full | ✅ Full | 95% | SHOW TABLES, DATABASES, CREATE TABLE (since v1.8.0) |
+| **DESCRIBE/EXPLAIN** | ✅ Full | ✅ Full | 95% | Table description commands (since v1.8.0) |
+| **REPLACE INTO** | ✅ Full | ✅ Full | 95% | MySQL insert-or-replace (since v1.8.0) |
+| **ON DUPLICATE KEY UPDATE** | ✅ Full | ✅ Full | 95% | MySQL upsert syntax (since v1.8.0) |
+| **LIMIT offset, count** | ✅ Full | ✅ Full | 95% | MySQL-style `LIMIT 10, 20` (since v1.8.0) |
+| **UPDATE/DELETE with LIMIT** | ✅ Full | ✅ Full | 90% | MySQL extension (since v1.8.0) |
+| **GROUP_CONCAT** | ✅ Full | ✅ Full | 95% | With ORDER BY and SEPARATOR (since v1.8.0) |
+| **MATCH/AGAINST** | ✅ Full | ✅ Full | 95% | Full-text search (since v1.8.0) |
+| **REGEXP/RLIKE** | ✅ Full | ✅ Full | 90% | Regular expression operators (since v1.8.0) |
+| **INTERVAL number unit** | ✅ Full | ✅ Full | 90% | MySQL-style `INTERVAL 30 DAY` (since v1.8.0) |
+| **IF()/REPLACE() as functions** | ✅ Full | ✅ Full | 85% | Keywords usable as function names (since v1.8.0) |
 | **Storage engines** | ✅ Full | 🔧 Syntax | 80% | ENGINE=InnoDB syntax |
 | **Index hints** | ✅ Full | ✅ Full | 75% | USE/IGNORE/FORCE INDEX |
 | **Partitioning** | ✅ Full | 🔧 Syntax | 70% | PARTITION BY syntax |
 | **AUTO_INCREMENT** | ✅ Full | ✅ Full | 95% | Column property |
 | **Backtick identifiers** | ✅ Full | ✅ Full | 100% | `` `table`.`column` `` syntax |
+| **Multi-part column references** | ✅ Full | ✅ Full | 95% | `` `db`.`table`.`column` `` and `db.table.*` (#521) |
+| **`\|\|` as logical OR** | ✅ Full | ✅ Full | 95% | MySQL/MariaDB default; see below (#781) |
 
-### MariaDB-Specific Features (v1.14.0+)
+#### `||` operator in MySQL and MariaDB
+
+In MySQL and MariaDB `||` is a synonym for `OR` unless the server runs with the
+`PIPES_AS_CONCAT` SQL mode. GoSQLX follows the server default:
+
+- With the `mysql` or `mariadb` dialect, `a = 1 || b` parses as `(a = 1) OR b`,
+  with `OR` precedence (looser than `AND`, `NOT`, comparisons and arithmetic).
+  The AST is the same as for the `OR` keyword
+  (`BinaryExpression{Operator: "OR"}`), so linter rules, the security scanner
+  and other analysis see an `OR`. The node also sets `PipesOr: true`, and
+  `SQL()`, the formatter, the CLI and LSP formatting write `||` back, so
+  formatting never changes the meaning for a server that runs with
+  `PIPES_AS_CONCAT`.
+- To mirror `PIPES_AS_CONCAT`, pass `parser.WithPipesAsConcat()` (or
+  `gosqlx.WithPipesAsConcat()` with `gosqlx.ParseTree`); `||` is then string
+  concatenation. The CLI, LSP and linter configuration do not expose this
+  option yet, so with `--dialect mysql` they analyse `||` as `OR` (for example
+  OR-based lint rules may report a concatenation).
+- Precedence in the opt-in mode differs from MySQL: MySQL gives `||` under
+  `PIPES_AS_CONCAT` a precedence between `^` and the unary operators, tighter
+  than `*`, `/`, `+` and `-`. GoSQLX places concatenation just below `+` and
+  `-`, so `a + b || c` parses as `(a + b) || c`, while MySQL reads
+  `a + (b || c)`. Parenthesise mixed arithmetic and concatenation.
+- Every other dialect (PostgreSQL, SQL Server, Oracle, SQLite, Snowflake,
+  ClickHouse, and no dialect) always parses `||` as concatenation.
+- Transpiling from any of those dialects to MySQL or MariaDB rewrites `a || b`
+  to `CONCAT(a, b)`. Transpiling from MySQL or MariaDB to any of them writes a
+  `||` OR as `OR`; between MySQL and MariaDB it stays `||`.
+
+```go
+// MySQL default: || is logical OR
+p := parser.NewParser(parser.WithDialect("mysql"))
+
+// MySQL with PIPES_AS_CONCAT: || is concatenation
+p2 := parser.NewParser(parser.WithDialect("mysql"), parser.WithPipesAsConcat())
+
+tree, err := gosqlx.ParseTree(ctx, sql,
+    gosqlx.WithDialect("mysql"), gosqlx.WithPipesAsConcat())
+```
+
+Before v1.16.0 (#781), `||` was concatenation in every dialect, including MySQL and MariaDB.
+
+### MariaDB-Specific Features
 
 MariaDB inherits all MySQL features (SHOW, DESCRIBE, REPLACE INTO, ON DUPLICATE KEY UPDATE, GROUP_CONCAT, MATCH/AGAINST, REGEXP/RLIKE, backtick identifiers, etc.) and adds the following extensions:
 
@@ -343,7 +443,7 @@ MariaDB inherits all MySQL features (SHOW, DESCRIBE, REPLACE INTO, ON DUPLICATE 
 | Feature | Support Level | GoSQLX Parser | Test Coverage | Notes |
 |---------|---------------|---------------|---------------|-------|
 | **MERGE** | ✅ Full | ✅ Full | 95% | MERGE statements with WHEN clauses |
-| **PIVOT/UNPIVOT** | ✅ Full | 🔧 Syntax | 10% | Keywords reserved, no parsing logic |
+| **PIVOT/UNPIVOT** | ✅ Full | ✅ Full | — | Parsed and rendered since v1.14.0 (`FROM s PIVOT (...) AS p`). Also parsed for Oracle, Snowflake and BigQuery: PIVOT/UNPIVOT is gated on the dialect capability `SupportsPivotUnpivot` |
 | **CROSS/OUTER APPLY** | ✅ Full | 🔧 Syntax | 10% | Keywords reserved, no parsing logic |
 | **HierarchyID** | ✅ Full | 🔧 Syntax | 20% | Data type recognition |
 | **T-SQL functions** | ✅ Full | ⚠️ Partial | 40% | Subset of T-SQL functions |
@@ -352,11 +452,12 @@ MariaDB inherits all MySQL features (SHOW, DESCRIBE, REPLACE INTO, ON DUPLICATE 
 
 | Feature | Support Level | GoSQLX Parser | Test Coverage | Notes |
 |---------|---------------|---------------|---------------|-------|
-| **CONNECT BY** | ✅ Full | 🔧 Syntax | 10% | Keywords reserved, no parsing logic |
-| **PRIOR operator** | ✅ Full | 🔧 Syntax | 10% | Keyword reserved, no parsing logic |
+| **CONNECT BY** | ✅ Full | ✅ Full | — | `START WITH`, `CONNECT BY [NOCYCLE]` with general expressions |
+| **PRIOR operator** | ✅ Full | ✅ Full | — | Prefix operator (`CONNECT BY PRIOR id = parent_id + 1`); a column named `prior` stays an identifier |
 | **DECODE function** | ✅ Full | ⚠️ Partial | 40% | Recognized as function, no special handling |
 | **NVL/NVL2** | ✅ Full | ⚠️ Partial | 40% | Recognized as function, no special handling |
 | **Dual table** | ✅ Full | ✅ Full | 100% | Standard table reference |
+| **Bind variables** (`:1`, `:name`) | ✅ Full | ✅ Full | 90% | Positional and named binds tokenized as placeholders (dialect-gated). In Oracle mode `:` followed by a digit or identifier is always a bind, so array slices such as `arr[1:2]` and `arr[1:n]` do not parse (`expected ], got PLACEHOLDER`); Oracle has no array slices, and `arr[:2]` still parses |
 | **Analytic functions** | ✅ Full | ⚠️ Partial | 60% | Subset via window functions |
 
 ### SQLite-Specific Features
@@ -436,9 +537,9 @@ MariaDB inherits all MySQL features (SHOW, DESCRIBE, REPLACE INTO, ON DUPLICATE 
 | **JSON functions** | ⚠️ Partial | 20% | Limited function support |
 | **Row pattern recognition** | ❌ Not Supported | 0% | MATCH_RECOGNIZE clause |
 
-## v1.6.0 PostgreSQL Extension Summary
+## PostgreSQL Extension Summary
 
-GoSQLX v1.6.0 introduces comprehensive PostgreSQL-specific feature support, making it one of the most PostgreSQL-compatible SQL parsers available.
+GoSQLX provides comprehensive PostgreSQL-specific feature support, making it one of the most PostgreSQL-compatible SQL parsers available.
 
 ### Complete PostgreSQL Feature Set
 
@@ -555,22 +656,25 @@ WHERE expired_at < NOW()
 RETURNING user_id, session_id;
 ```
 
-## Dialect Mode Engine (v1.8.0)
+## Dialect Mode Engine
 
-GoSQLX v1.8.0 introduces a first-class dialect mode engine that threads the SQL dialect through the tokenizer and parser. This enables dialect-specific keyword recognition, syntax parsing, and validation.
+GoSQLX provides a first-class dialect mode engine that threads the SQL dialect through the tokenizer and parser. This enables dialect-specific keyword recognition, syntax parsing, and validation.
 
 ### Supported Dialects
 
 | Dialect | Dialect String | Keyword Set | Dialect-Specific Parsing | Status |
 |---------|---------------|-------------|--------------------------|--------|
 | **PostgreSQL** | `"postgresql"` | Full PG keywords | `::`, `ON CONFLICT`, `$$`, JSONB ops, LATERAL, DISTINCT ON | ✅ Default dialect |
-| **MySQL** | `"mysql"` | MySQL keywords | SHOW, DESCRIBE, REPLACE INTO, ON DUPLICATE KEY, LIMIT n,m, GROUP_CONCAT, MATCH AGAINST, REGEXP | ✅ Full support |
-| **SQL Server** | `"sqlserver"` | T-SQL keywords | MERGE, bracket identifiers `[col]`, PIVOT/UNPIVOT | ✅ v1.14.0 PIVOT/UNPIVOT added |
-| **Oracle** | `"oracle"` | Oracle keywords | DUAL table, basic PL/SQL keywords, MINUS as EXCEPT | ⚠️ Keywords + basic parsing |
+| **MySQL** | `"mysql"` | MySQL keywords | SHOW, DESCRIBE, REPLACE INTO, ON DUPLICATE KEY, LIMIT n,m, GROUP_CONCAT, MATCH AGAINST, REGEXP, `\|\|` as logical OR | ✅ Full support |
+| **SQL Server** | `"sqlserver"` | T-SQL keywords | MERGE, bracket identifiers `[col]`, PIVOT/UNPIVOT | ✅ PIVOT/UNPIVOT (since v1.14.0) |
+| **Oracle** | `"oracle"` | Oracle keywords | DUAL table, basic PL/SQL keywords, MINUS as EXCEPT, `:1`/`:name` binds, CONNECT BY / START WITH / PRIOR | ⚠️ Keywords + basic parsing |
 | **SQLite** | `"sqlite"` | SQLite keywords | Flexible typing, simplified syntax | ⚠️ Keywords + basic parsing |
-| **Snowflake** | `"snowflake"` | Snowflake keywords | MATCH_RECOGNIZE, @stage, SAMPLE, QUALIFY, VARIANT paths, time-travel, MINUS, LATERAL FLATTEN, TRY_CAST, IGNORE/RESPECT NULLS, LIKE ANY/ALL, CREATE STAGE/STREAM/TASK/PIPE stubs | ✅ v1.14.0 — 87/87 QA pass |
-| **ClickHouse** | `"clickhouse"` | ClickHouse keywords | PREWHERE, FINAL, GLOBAL IN/NOT IN, nested types, parametric aggregates, bare-bracket arrays, ORDER BY WITH FILL, CODEC, WITH TOTALS, LIMIT BY, ANY/ALL JOIN, SETTINGS, TTL, INSERT FORMAT | ✅ v1.14.0 — 69/83 QA pass (was 53%) |
-| **MariaDB** | `"mariadb"` | MariaDB keywords (superset of MySQL) | All MySQL features + SEQUENCE DDL, FOR SYSTEM_TIME, WITH SYSTEM VERSIONING, PERIOD FOR, CONNECT BY | ✅ v1.14.0 |
+| **Snowflake** | `"snowflake"` | Snowflake keywords | MATCH_RECOGNIZE, @stage, SAMPLE, QUALIFY, VARIANT paths, time-travel, MINUS, LATERAL FLATTEN, TRY_CAST, IGNORE/RESPECT NULLS, LIKE ANY/ALL, CREATE STAGE/STREAM/TASK/PIPE stubs | ✅ 87/87 QA pass |
+| **ClickHouse** | `"clickhouse"` | ClickHouse keywords | PREWHERE, FINAL, GLOBAL IN/NOT IN, nested types, parametric aggregates, bare-bracket arrays, ORDER BY WITH FILL, CODEC, WITH TOTALS, LIMIT BY, ANY/ALL JOIN, SETTINGS, TTL, INSERT FORMAT | ✅ 83/83 QA pass (was 69/83 in v1.14.0) |
+| **MariaDB** | `"mariadb"` | MariaDB keywords (superset of MySQL) | All MySQL features + SEQUENCE DDL, FOR SYSTEM_TIME, WITH SYSTEM VERSIONING, PERIOD FOR, CONNECT BY | ✅ |
+| **BigQuery** | `"bigquery"` | BigQuery keywords | Composite field access `(expr).field`, table functions, QUALIFY, PIVOT/UNPIVOT | ⚠️ Keywords + basic parsing |
+| **Redshift** | `"redshift"` | Redshift keywords | Keyword recognition | ⚠️ Keywords + basic parsing |
+| **Generic** | `"generic"` | Standard SQL keywords | No dialect-specific syntax; composite field access allowed | ✅ |
 
 ### Usage
 
@@ -598,13 +702,13 @@ gosqlx format --dialect mysql query.sql
 - CREATE EVENT not supported
 
 #### SQL Server (T-SQL)
-- PIVOT/UNPIVOT parsed (v1.14.0)
+- PIVOT/UNPIVOT parsed (since v1.14.0)
 - CROSS/OUTER APPLY keywords reserved but no parsing logic
 - TRY/CATCH blocks not supported
 - OPENROWSET / OPENQUERY not supported
 
 #### Oracle
-- CONNECT BY / START WITH / PRIOR not parsed (keywords reserved)
+- CONNECT BY / START WITH / PRIOR parsed (PRIOR is a prefix operator, since v1.16.0)
 - PL/SQL blocks not supported
 - DECODE recognized as generic function only
 - Pipelined table functions not supported
@@ -614,7 +718,8 @@ gosqlx format --dialect mysql query.sql
 - VACUUM not supported
 - Virtual tables (FTS5, rtree) not supported
 
-#### Snowflake (v1.14.0 — 87/87 QA pass, 100%)
+#### Snowflake
+- 87/87 QA corpus pass (100%)
 - MATCH_RECOGNIZE (SQL:2016 R010), @stage references, SAMPLE/TABLESAMPLE, QUALIFY
 - VARIANT colon-path expressions (`expr:field.sub[0]`)
 - Time-travel: AT/BEFORE/CHANGES
@@ -631,7 +736,8 @@ gosqlx format --dialect mysql query.sql
 - Spider storage engine syntax not parsed
 - ColumnStore-specific syntax not supported
 
-#### ClickHouse (v1.14.0 — 69/83 QA pass, 83%)
+#### ClickHouse
+- 83/83 QA corpus pass (100%). It closed the remaining QA gaps: `ARRAY JOIN` / `LEFT ARRAY JOIN`, scalar CTEs (`WITH <expr> AS <name>`), `CREATE MATERIALIZED VIEW` with `ENGINE`/`TO`, `CREATE TABLE ... AS <source> ENGINE = ...`, numeric `SAMPLE` arguments with `OFFSET`, and `LIMIT offset, count`
 - PREWHERE clause for pre-filter optimization before primary key scan
 - FINAL modifier on table references (forces MergeTree part merge)
 - GLOBAL IN / GLOBAL NOT IN for distributed query execution
@@ -642,11 +748,20 @@ gosqlx format --dialect mysql query.sql
 - WITH TOTALS in GROUP BY, LIMIT BY clause, ANY/ALL JOIN strictness
 - SETTINGS, TTL, INSERT FORMAT (JSONEachRow, CSV, etc.)
 - `table`, `partition`, `tables`, `databases` as identifiers
+- Table functions in FROM: `numbers(N)`, `remote(...)`, `file(...)`, `url(...)`, `merge(...)`, `s3(...)`, `values(...)`, etc.
 - 30+ ClickHouse-specific keywords: TTL, CODEC, FORMAT, SETTINGS, DISTRIBUTED, etc.
+
+#### BigQuery
+- PIVOT / UNPIVOT (unreleased, #854): aggregate aliases and multiple aggregates (`PIVOT (SUM(s) AS total, COUNT(*) AS n FOR q IN ('Q1' AS q1, 'Q2' q2))`), `UNPIVOT INCLUDE NULLS` / `EXCLUDE NULLS`, row-value aliases with or without `AS` (string or INT64), and multi-column UNPIVOT (`UNPIVOT ((a, b) FOR k IN ((c1, c2) AS 'x', (c3, c4) AS 'y'))`)
+- PIVOT `IN` values must be literals or names; constant expressions such as `IN (1 + 1)` or `IN (DATE '2024-01-01')` are not parsed
+- QUALIFY, `UNNEST` in FROM and `(struct).field` access are capability-gated; BigQuery has no dedicated keyword set
+- Quoted PIVOT aggregate aliases and UNPIVOT value-column names retain their source delimiters, including BigQuery backticks and Oracle double quotes
+
+Oracle also accepts aggregate aliases, multiple aggregates, `INCLUDE`/`EXCLUDE NULLS` and multi-column UNPIVOT; Snowflake accepts `INCLUDE`/`EXCLUDE NULLS`. SQL Server keeps the single-aggregate form without aliases or a NULLS modifier. Oracle's tuple row-value aliases (`(c1, c2) AS ('a', 'b')`) are not parsed.
 
 ## SQL Standards Compliance Summary
 
-### Overall Compliance (v1.14.0)
+### Overall Compliance
 
 | Standard | Compliance % | Status | Notes |
 |----------|--------------|--------|-------|
@@ -679,12 +794,13 @@ gosqlx format --dialect mysql query.sql
 | Database | Core Features | Extensions | Overall Rating | Notes |
 |----------|---------------|------------|----------------|-------|
 | **PostgreSQL** | 95% | 85% | ⭐⭐⭐⭐⭐ Excellent | Default dialect, best supported |
-| **MySQL** | 95% | 85% | ⭐⭐⭐⭐⭐ Excellent | Full dialect parsing (v1.8.0) |
+| **MySQL** | 95% | 85% | ⭐⭐⭐⭐⭐ Excellent | Full dialect parsing (since v1.8.0) |
 | **SQL Server** | 85% | 65% | ⭐⭐⭐⭐ Very Good | Keywords + MERGE |
 | **Oracle** | 80% | 60% | ⭐⭐⭐⭐ Good | Keywords + basic features |
 | **SQLite** | 85% | 50% | ⭐⭐⭐⭐ Good | Keywords + basic features |
-| **MariaDB** | 95% | 90% | ⭐⭐⭐⭐⭐ Excellent | MySQL superset + SEQUENCE DDL, temporal tables, CONNECT BY (v1.14.0) |
-| **Snowflake** | 80% | 30% | ⭐⭐⭐ Good | Keyword detection only |
+| **MariaDB** | 95% | 90% | ⭐⭐⭐⭐⭐ Excellent | MySQL superset + SEQUENCE DDL, temporal tables, CONNECT BY  |
+| **Snowflake** | n/a | n/a | ⭐⭐⭐⭐ Good | 87/87 QA corpus pass; the QA pass rate is not a core/extension percentage |
+| **ClickHouse** | n/a | n/a | ⭐⭐⭐⭐ Good | 83/83 QA corpus pass; the QA pass rate is not a core/extension percentage |
 
 ## Performance Characteristics by Feature
 
@@ -755,7 +871,7 @@ gosqlx format --dialect mysql query.sql
 
 ## Production Readiness Summary
 
-### Ready for Production (v1.7.0)
+### Ready for Production
 
 **Core DML/DDL**:
 - **Core SQL operations** (SELECT, INSERT, UPDATE, DELETE, TRUNCATE)
@@ -766,7 +882,7 @@ gosqlx format --dialect mysql query.sql
 - **Materialized views**
 - **Table partitioning**
 
-**PostgreSQL Extensions** (v1.6.0-v1.7.0):
+**PostgreSQL Extensions** (since v1.6.0):
 - **JSON/JSONB operators** - All 10 operators (`->`, `->>`, `#>`, `#>>`, `@>`, `<@`, `?`, `?|`, `?&`, `#-`)
 - **LATERAL JOIN** - Full support with LEFT/INNER/CROSS variants
 - **DISTINCT ON** - PostgreSQL-specific row selection
@@ -783,7 +899,7 @@ gosqlx format --dialect mysql query.sql
 
 ### Suitable with Considerations
 
-- **Advanced dialect-specific features** (keyword recognition only for: PIVOT/UNPIVOT, CONNECT BY, PRAGMA, ATTACH/DETACH)
+- **Advanced dialect-specific features** (keyword recognition only for: CROSS/OUTER APPLY, ATTACH/DETACH)
 - **Complex XML operations** (syntax recognition only)
 - **Dialect-specific functions** (DECODE, NVL, recognized as generic functions)
 - **Newest SQL standard features (SQL-2011+)**
@@ -791,8 +907,6 @@ gosqlx format --dialect mysql query.sql
 
 ### Development Needed
 
-- **PIVOT/UNPIVOT parsing logic** (keywords reserved)
-- **CONNECT BY hierarchical queries** (keywords reserved)
 - **Full XML function support**
 - **Row pattern recognition (MATCH_RECOGNIZE)**
 - **Complete temporal table support**
@@ -836,69 +950,8 @@ gosqlx format --dialect mysql query.sql
 
 ---
 
-**Last Updated**: 2026-04-12
-**GoSQLX Version**: 1.14.0
-**Test Suite Version**: 1.14.0
 **Total Test Cases**: 800+
 **Coverage Percentage**: 95%+
 **SQL-99 Compliance**: ~85%
 **PostgreSQL Compliance**: ~95% (core features), ~85% (extensions)
 **MySQL Compliance**: ~95% (core features), ~85% (extensions)
-
-## Quick Reference: What's New in v1.9.0
-
-### SQLite Enhancements
-1. **PRAGMA** - Fully parsed: bare (`PRAGMA x`), arg (`PRAGMA x(n)`), assignment (`PRAGMA x=v`)
-2. **WITHOUT ROWID** - `CREATE TABLE ... WITHOUT ROWID` fully supported
-3. **Reserved keywords as DDL column names** - No longer cause parse errors
-
-### Security Scanner
-1. **Tautology detection** - `1=1`, `'a'='a'`, `col=col`, `OR TRUE` → CRITICAL (`PatternTautology`)
-2. **UNION split** - `PatternUnionInjection` (CRITICAL) vs `PatternUnionGeneric` (HIGH)
-
-### Parser Fixes
-1. **KEY/INDEX/VIEW** in qualified identifiers (e.g., `a.key`)
-2. **NATURAL JOIN** - type stored as `"NATURAL"` not `"NATURAL INNER"`
-3. **OVER window_name** - bare window name reference (SQL:2003 §7.11)
-4. **MySQL backtick** + **SQL Server bracket** reserved-word identifiers
-
-### Error Codes
-1. **E1009** - `ErrCodeUnterminatedBlockComment` for unterminated `/* ... */`
-
----
-
-## Quick Reference: What's New in v1.8.0
-
-### Dialect Engine
-1. **ParseWithDialect()** - Parse SQL with dialect-specific syntax
-2. **ValidateWithDialect()** - Validate with dialect awareness
-3. **--dialect CLI flag** - Specify dialect for CLI commands
-4. **8 Supported Dialects** - PostgreSQL, MySQL, MariaDB, SQL Server, Oracle, SQLite, Snowflake, ClickHouse
-
-### MySQL Syntax (11 Features)
-1. **SHOW statements** - SHOW TABLES, DATABASES, CREATE TABLE
-2. **DESCRIBE/EXPLAIN** - Table description
-3. **REPLACE INTO** - Insert-or-replace
-4. **ON DUPLICATE KEY UPDATE** - MySQL upsert
-5. **LIMIT offset, count** - MySQL-style pagination
-6. **UPDATE/DELETE with LIMIT** - Row limiting extension
-7. **GROUP_CONCAT** - With ORDER BY and SEPARATOR
-8. **MATCH AGAINST** - Full-text search
-9. **REGEXP/RLIKE** - Regular expression operators
-10. **INTERVAL number unit** - MySQL-style intervals
-11. **IF()/REPLACE() as functions** - Keywords as function names
-
-### New Capabilities
-1. **Query Transform API** - `pkg/transform/` for programmatic SQL rewriting
-2. **Comment Preservation** - Comments survive parse-format round-trips
-3. **AST-to-SQL** - `SQL()` methods on all nodes for roundtrip serialization
-4. **WASM Playground** - Browser-based SQL parsing and formatting
-5. **Error Recovery** - `ParseWithRecovery()` for multi-error diagnostics
-6. **Dollar-Quoted Strings** - PostgreSQL `$$body$$` support
-7. **~50% Faster Parsing** - O(1) integer token comparison
-
-### Migration Notes
-- **From v1.7.0**: High-level API (`gosqlx.Parse()`, `gosqlx.Validate()`) is fully backward compatible
-- **Breaking**: `token.Token.ModelType` renamed to `Type`; string-based `token.Type` removed. See [MIGRATION.md](https://github.com/ajitpratap0/GoSQLX/blob/main/docs/MIGRATION.md)
-- **MySQL Users**: Use `parser.ParseWithDialect(sql, "mysql")` for MySQL-specific syntax
-- **Performance**: ~50% faster parsing from token type overhaul

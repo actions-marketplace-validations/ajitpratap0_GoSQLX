@@ -25,6 +25,7 @@ import (
 	"sync/atomic"
 
 	"github.com/ajitpratap0/GoSQLX/pkg/metrics"
+	"github.com/ajitpratap0/GoSQLX/pkg/models"
 )
 
 // poolLeakCount counts expressions that exceeded PutExpression's iterative
@@ -183,9 +184,13 @@ var (
 	// AST node pools
 	astPool = sync.Pool{
 		New: func() interface{} {
-			return &AST{
-				Statements: make([]Statement, 0, 8), // Increased initial capacity
-			}
+			// One allocation holds the AST and backing arrays covering the
+			// parser's 1-2 statement estimate, so a fresh AST needs no further
+			// allocation; ReleaseAST keeps any grown capacity.
+			b := &astBlock{}
+			b.ast.Statements = b.stmts[:0]
+			b.ast.StatementStarts = b.starts[:0]
+			return &b.ast
 		},
 	}
 
@@ -423,6 +428,24 @@ var (
 	}
 )
 
+// maxPooledWorkQueueCap is the largest work-queue capacity that
+// putExpressionImpl returns to putExpressionWorkQueuePool. Queues that grew
+// beyond this (one wide IN/VALUES list) are dropped instead of returned, so
+// the pool never pins a large backing array nor makes later Puts pay for it.
+const maxPooledWorkQueueCap = 1024
+
+// astBlock lays out a pooled AST together with the initial backing arrays of
+// its Statements and StatementStarts slices.
+type astBlock struct {
+	ast    AST
+	stmts  [2]Statement
+	starts [2]models.Location
+}
+
+// maxPooledComments is the largest AST.Comments capacity ReleaseAST keeps
+// (64 KiB of models.Comment); larger slices are dropped.
+const maxPooledComments = 1024
+
 // NewAST retrieves a new AST container from the pool.
 //
 // NewAST returns a pooled AST container with pre-allocated statement capacity.
@@ -476,10 +499,24 @@ func NewAST() *AST {
 // and performance.
 //
 // Cleanup Process:
-//  1. Returns all statement objects to their respective pools
-//  2. Clears all statement references
-//  3. Resets the Statements slice (preserves capacity)
+//  1. Walks every statement and Puts only these node types: TupleExpression,
+//     ArrayConstructorExpression, ArraySubscriptExpression and
+//     ArraySliceExpression nested anywhere in the tree, and Unsupported,
+//     Alter, Show, Describe, Replace and the three sequence statements
+//  2. Leaves every other node (Identifier, LiteralValue, BinaryExpression,
+//     FunctionCall, Select/Insert/Update/DeleteStatement, ...) to the GC:
+//     the parser builds those as heap literals, so putting them would only
+//     grow pools nobody reads from. DDL statements (CREATE TABLE/INDEX/VIEW,
+//     DROP, ...) are not drawn from pools either, but their Put* functions
+//     still recycle everything they reach, and so does the query inside
+//     CREATE VIEW / CREATE MATERIALIZED VIEW (possible follow-up)
+//  3. Clears all statement references and resets the Statements slice
+//     (preserves capacity)
 //  4. Returns the AST container to astPool
+//
+// Trees built by hand from Get* nodes should be returned with the matching
+// Put* function (PutSelectStatement, PutExpression, ...), which still
+// recycles every pooled node type. No node may be used after ReleaseAST.
 //
 // Usage Pattern (MANDATORY):
 //
@@ -495,9 +532,8 @@ func NewAST() *AST {
 // Use defer immediately after NewAST() to ensure cleanup even on error paths.
 //
 // Performance Impact:
-//   - Prevents memory leaks by returning objects to pools
-//   - Maintains 95%+ pool hit rates
-//   - Reduces GC overhead by reusing allocations
+//   - Returns the AST container and parser-drawn nodes for reuse
+//   - Does no pool work for node types the parser never draws
 //   - Essential for sustained high throughput (1.38M+ ops/sec)
 //
 // Example - Correct usage:
@@ -518,15 +554,21 @@ func ReleaseAST(ast *AST) {
 
 	// Clean up all statements
 	for i := range ast.Statements {
-		releaseStatement(ast.Statements[i])
+		releaseStatement(ast.Statements[i], releaseDrawn)
 		ast.Statements[i] = nil
 	}
 
 	// Reset slice but keep capacity
 	ast.Statements = ast.Statements[:0]
+	ast.StatementStarts = ast.StatementStarts[:0]
 
-	// Reset comments but keep capacity
-	if cap(ast.Comments) > 0 {
+	// Reset comments but keep capacity; clear drops the Text strings so the
+	// pooled AST does not retain them (clear on nil is a no-op). A slice
+	// grown past maxPooledComments is dropped instead of kept in the pool.
+	if cap(ast.Comments) > maxPooledComments {
+		ast.Comments = nil
+	} else {
+		clear(ast.Comments)
 		ast.Comments = ast.Comments[:0]
 	}
 
@@ -537,7 +579,8 @@ func ReleaseAST(ast *AST) {
 
 // ReleaseStatements returns a slice of statements back to their respective pools.
 // Use this to clean up statements returned by ParseWithRecovery, which returns
-// []Statement rather than an *AST.
+// []Statement rather than an *AST. It applies the same release policy as
+// ReleaseAST: only node types the parser draws from pools are recycled.
 //
 // Example:
 //
@@ -549,34 +592,37 @@ func ReleaseStatements(stmts []Statement) {
 		if stmts[i] == nil {
 			continue
 		}
-		releaseStatement(stmts[i])
+		releaseStatement(stmts[i], releaseDrawn)
 		stmts[i] = nil
 	}
 }
 
 // releaseStatement returns a single Statement to its pool.
-// This is the central dispatch used by both ReleaseAST and ReleaseStatements.
-func releaseStatement(stmt Statement) {
+// This is the central dispatch used by both ReleaseAST and ReleaseStatements
+// (mode releaseDrawn) and by PutCreateView/MaterializedViewStatement
+// (mode releaseAll). Only Select/Insert/Update/Delete/Merge/Replace/CreateTable honour mode; every other
+// pooled statement is always Put.
+func releaseStatement(stmt Statement, mode releaseMode) {
 	if stmt == nil {
 		return
 	}
 	switch s := stmt.(type) {
 	case *SelectStatement:
-		PutSelectStatement(s)
+		releaseSelectStatement(s, mode)
 	case *InsertStatement:
-		PutInsertStatement(s)
+		releaseInsertStatement(s, mode)
 	case *UpdateStatement:
-		PutUpdateStatement(s)
+		releaseUpdateStatement(s, mode)
 	case *DeleteStatement:
-		PutDeleteStatement(s)
+		releaseDeleteStatement(s, mode)
 	case *CreateTableStatement:
-		PutCreateTableStatement(s)
+		releaseCreateTableStatement(s, mode)
 	case *AlterTableStatement:
 		PutAlterTableStatement(s)
 	case *CreateIndexStatement:
 		PutCreateIndexStatement(s)
 	case *MergeStatement:
-		PutMergeStatement(s)
+		releaseMergeStatement(s, mode)
 	case *CreateViewStatement:
 		PutCreateViewStatement(s)
 	case *CreateMaterializedViewStatement:
@@ -594,9 +640,15 @@ func releaseStatement(stmt Statement) {
 	case *UnsupportedStatement:
 		PutUnsupportedStatement(s)
 	case *ReplaceStatement:
-		PutReplaceStatement(s)
+		releaseReplaceStatement(s, mode)
 	case *AlterStatement:
 		PutAlterStatement(s)
+	case *SetOperation:
+		// Not pooled itself; its operands are. Operand links are cleared,
+		// so a second visit releases nothing.
+		releaseSetOperationOperands(s, mode)
+	case *Values:
+		releaseValues(s, mode)
 	// Sequence statements are pooled via NewXxx/ReleaseXxx helpers.
 	// Without a dispatch here, a CTE or subquery that contained one
 	// would silently leak it (the stmt type audit found these three
@@ -631,12 +683,11 @@ func PutCreateIndexStatement(stmt *CreateIndexStatement) {
 	PutExpression(stmt.Where)
 
 	for i := range stmt.Columns {
-		stmt.Columns[i].Column = ""
-		stmt.Columns[i].Collate = ""
-		stmt.Columns[i].Direction = ""
-		stmt.Columns[i].NullsLast = false
+		PutExpression(stmt.Columns[i].Expr)
+		stmt.Columns[i] = IndexColumn{}
 	}
 	stmt.Columns = stmt.Columns[:0]
+	resetCreateIndexExtras(&stmt.CreateIndexExtras, releaseAll)
 
 	stmt.Where = nil
 	stmt.Unique = false
@@ -644,6 +695,8 @@ func PutCreateIndexStatement(stmt *CreateIndexStatement) {
 	stmt.Name = ""
 	stmt.Table = ""
 	stmt.Using = ""
+	stmt.NameQuote = 0
+	stmt.TableQuote = 0
 
 	createIndexStmtPool.Put(stmt)
 }
@@ -663,7 +716,7 @@ func PutCreateViewStatement(stmt *CreateViewStatement) {
 	}
 
 	// Recursively release the nested SELECT query
-	releaseStatement(stmt.Query)
+	releaseStatement(stmt.Query, releaseAll)
 
 	stmt.OrReplace = false
 	stmt.Temporary = false
@@ -672,6 +725,9 @@ func PutCreateViewStatement(stmt *CreateViewStatement) {
 	stmt.Columns = stmt.Columns[:0]
 	stmt.Query = nil
 	stmt.WithOption = ""
+	resetViewExtras(&stmt.ViewExtras, releaseAll)
+	stmt.NameQuote = 0
+	stmt.ColumnQuotes = nil
 
 	createViewStmtPool.Put(stmt)
 }
@@ -691,7 +747,7 @@ func PutCreateMaterializedViewStatement(stmt *CreateMaterializedViewStatement) {
 	}
 
 	// Recursively release the nested SELECT query
-	releaseStatement(stmt.Query)
+	releaseStatement(stmt.Query, releaseAll)
 
 	stmt.IfNotExists = false
 	stmt.Name = ""
@@ -699,6 +755,10 @@ func PutCreateMaterializedViewStatement(stmt *CreateMaterializedViewStatement) {
 	stmt.Query = nil
 	stmt.WithData = nil
 	stmt.Tablespace = ""
+	stmt.OrReplace = false
+	resetViewExtras(&stmt.ViewExtras, releaseAll)
+	stmt.NameQuote = 0
+	stmt.ColumnQuotes = nil
 
 	createMaterializedViewStmtPool.Put(stmt)
 }
@@ -738,6 +798,8 @@ func PutDropStatement(stmt *DropStatement) {
 	stmt.IfExists = false
 	stmt.Names = stmt.Names[:0]
 	stmt.CascadeType = ""
+	stmt.DropExtras = DropExtras{}
+	stmt.NameQuotes = nil
 
 	dropStmtPool.Put(stmt)
 }
@@ -759,6 +821,8 @@ func PutTruncateStatement(stmt *TruncateStatement) {
 	stmt.RestartIdentity = false
 	stmt.ContinueIdentity = false
 	stmt.CascadeType = ""
+	stmt.Storage = ""
+	stmt.TableQuotes = nil
 
 	truncateStmtPool.Put(stmt)
 }
@@ -793,6 +857,8 @@ func PutDescribeStatement(stmt *DescribeStatement) {
 	}
 
 	stmt.TableName = ""
+	stmt.Keyword = ""
+	stmt.ObjectKind = ""
 
 	describeStmtPool.Put(stmt)
 }
@@ -830,6 +896,15 @@ func PutAlterStatement(stmt *AlterStatement) {
 	stmt.Type = 0
 	stmt.Name = ""
 	stmt.Operation = nil
+	stmt.IfExists = false
+	stmt.Only = false
+	stmt.Modifiers = nil
+	stmt.OnCluster = ""
+	for i := range stmt.Operations {
+		stmt.Operations[i] = nil
+	}
+	stmt.Operations = stmt.Operations[:0]
+	stmt.NameQuote = 0
 
 	alterStmtPool.Put(stmt)
 }

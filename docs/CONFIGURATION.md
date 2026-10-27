@@ -1,7 +1,5 @@
 # Configuration Guide
 
-**Version**: v1.6.0
-**Last Updated**: December 2025
 
 GoSQLX provides a comprehensive configuration system through YAML configuration files.
 
@@ -101,7 +99,7 @@ GoSQLX searches for configuration files in this order:
 
 | Option | Default | Type | Options |
 |--------|---------|------|---------|
-| `validate.dialect` | `postgresql` | string | postgresql, mysql, sqlserver, oracle, sqlite, generic |
+| `validate.dialect` | `postgresql` | string | generic, postgresql, mysql, mariadb, sqlserver, oracle, sqlite, snowflake, bigquery, redshift, clickhouse |
 | `validate.strict_mode` | `false` | bool | - |
 | `validate.recursive` | `false` | bool | - |
 | `validate.pattern` | `*.sql` | string | Any glob pattern |
@@ -179,7 +177,7 @@ format:
 
 SQL dialect for validation.
 
-**Options**: `postgresql`, `mysql`, `sqlserver`, `oracle`, `sqlite`, `generic`
+**Options**: `generic`, `postgresql`, `mysql`, `mariadb`, `sqlserver`, `oracle`, `sqlite`, `snowflake`, `bigquery`, `redshift`, `clickhouse`
 
 ```yaml
 validate:
@@ -380,7 +378,7 @@ analyze:
 
 ### Dialect Validation
 
-Valid values: `postgresql`, `mysql`, `sqlserver`, `oracle`, `sqlite`, `generic`
+Valid values: `generic`, `postgresql`, `mysql`, `mariadb`, `sqlserver`, `oracle`, `sqlite`, `snowflake`, `bigquery`, `redshift`, `clickhouse`
 
 ### Output Format Validation
 
@@ -489,9 +487,9 @@ git commit -m "config: update GoSQLX settings"
 
 ## Related Documentation
 
-- [CLI Guide](/docs/cli-guide) - Complete CLI reference
-- [Linting Rules](/docs/linting-rules) - Linting rules reference
-- [API Reference](/docs/api-reference) - Full API documentation
+- [CLI Guide](CLI_GUIDE.md) - Complete CLI reference
+- [Linting Rules](LINTING_RULES.md) - Linting rules reference
+- [API Reference](API_REFERENCE.md) - Full API documentation
 
 ---
 
@@ -524,9 +522,4 @@ GOSQLX_MCP_HOST=0.0.0.0 GOSQLX_MCP_PORT=8080 GOSQLX_MCP_AUTH_TOKEN=my-secret gos
 - `GOSQLX_MCP_PORT` rejects out-of-range or non-integer values at startup with a descriptive error.
 - MCP server configuration is independent of `.gosqlx.yml` - the YAML config file is not read by `gosqlx-mcp`.
 
-See [MCP Server Guide](/docs/mcp-guide) for the full startup and auth reference.
-
----
-
-**Last Updated**: December 2025
-**Version**: v1.6.0
+See [MCP Server Guide](MCP_GUIDE.md) for the full startup and auth reference.

@@ -19,34 +19,32 @@ import (
 	"sync"
 
 	"github.com/ajitpratap0/GoSQLX/pkg/metrics"
+	"github.com/ajitpratap0/GoSQLX/pkg/models"
+	sqldialect "github.com/ajitpratap0/GoSQLX/pkg/sql/dialect"
+	"github.com/ajitpratap0/GoSQLX/pkg/sql/keywords"
 )
 
-// bufferPool is used to reuse bytes.Buffer instances during tokenization.
-// This reduces allocations for string building operations (identifiers, literals).
-// Initial capacity is set to 256 bytes to handle typical SQL token sizes.
-var bufferPool = sync.Pool{
-	New: func() interface{} {
-		// Increase initial capacity for better performance with typical SQL queries
-		return bytes.NewBuffer(make([]byte, 0, 256))
-	},
-}
+// maxRetainedLitBuf is the largest litBuf capacity Reset keeps. A pooled
+// tokenizer that scanned a huge escaped literal drops the buffer instead of
+// holding it for later callers.
+const maxRetainedLitBuf = 64 << 10
 
-// getBuffer retrieves a buffer from the pool for internal use.
-// The buffer is pre-allocated and ready for writing operations.
-// Always pair with putBuffer() to return the buffer to the pool.
-func getBuffer() *bytes.Buffer {
-	return bufferPool.Get().(*bytes.Buffer)
-}
+// maxRetainedComments is the largest Comments capacity (in entries, 64 bytes
+// each, so 64 KiB) Reset keeps. A pooled tokenizer that collected more
+// comments drops the slice instead of holding it for later callers.
+const maxRetainedComments = 1024
 
-// putBuffer returns a buffer to the pool after use.
-// The buffer is reset (cleared) before being returned to the pool.
-// Nil buffers are safely ignored.
-func putBuffer(buf *bytes.Buffer) {
-	if buf != nil {
-		buf.Reset()
-		bufferPool.Put(buf)
-	}
-}
+// maxRetainedLineStarts is the largest lineStarts capacity (in entries, 8
+// bytes each on 64-bit platforms, so 64 KiB) Reset keeps. A pooled tokenizer
+// that scanned an input with many lines drops the slice instead of holding it
+// for later callers; load re-grows it for the next large input.
+const maxRetainedLineStarts = 8 << 10
+
+// maxRetainedTokBuf is the largest scratch token slice capacity (in tokens,
+// about 288 KiB at 72 B per token) Reset keeps, matching the parser's
+// maxPooledTokenBuf. A larger slice is dropped so one huge query does not pin
+// memory in the tokenizer pool.
+const maxRetainedTokBuf = 4096
 
 // tokenizerPool provides object pooling for Tokenizer instances.
 // This dramatically reduces allocations in high-throughput scenarios.
@@ -123,12 +121,22 @@ func GetTokenizer() *Tokenizer {
 // State Reset:
 //   - Input reference cleared (enables GC of SQL bytes)
 //   - Position tracking reset to initial state
-//   - Line tracking cleared but capacity preserved
+//   - Line tracking cleared; capacity preserved up to 8192 entries (64 KiB), a larger slice is dropped
 //   - Debug logger cleared
-//   - Keywords preserved (immutable configuration)
+//   - Dialect restored to the default (PostgreSQL) so a configured dialect
+//     does not leak to the next caller
 func PutTokenizer(t *Tokenizer) {
 	if t != nil {
 		t.Reset()
+
+		// Restore the default dialect so a pooled tokenizer never leaks a
+		// configured dialect to a later caller. This is done here (at the pool
+		// boundary) rather than in Reset, which also runs at the start of every
+		// Tokenize call where the configured dialect must persist. The dialect
+		// is a plain field, so restoring it is a single assignment.
+		t.dialect = keywords.DialectPostgreSQL
+		t.strEscape = sqldialect.StringEscapeStrict
+
 		tokenizerPool.Put(t)
 
 		// Record pool return
@@ -144,45 +152,107 @@ func PutTokenizer(t *Tokenizer) {
 // you want to reuse a tokenizer instance without going through the pool.
 //
 // Memory Optimization:
-//   - Clears input reference (allows GC of SQL bytes)
+//   - Clears input references (input, src and the current Word chunk), so a
+//     pooled tokenizer does not keep the previous SQL alive
+//   - Zeroes the used Comments entries and truncates the slice (capacity is
+//     preserved up to 1024 entries; a larger slice is dropped). Comments is
+//     therefore valid only until the next Tokenize, Reset or PutTokenizer;
+//     copy it first if it must outlive those
 //   - Resets position tracking to initial values
-//   - Preserves lineStarts slice capacity (avoids reallocation)
+//   - Preserves lineStarts capacity up to 8192 entries (avoids reallocation); a larger slice is dropped
 //   - Clears debug logger reference
 //
 // State After Reset:
 //   - pos: Line 1, Column 0, Index 0
-//   - lineStarts: Empty slice with preserved capacity (contains [0])
-//   - input: nil (ready for new input)
-//   - keywords: Preserved (immutable, no need to reset)
+//   - lineStarts: [0], capacity preserved up to 8192 entries, or a fresh 16-entry slice when it was larger
+//   - input: nil, src: "" (ready for new input)
+//   - Word chunk: nil (Words already returned stay valid; the chunk is never reused)
+//   - litBuf (slow-path literal scratch): zeroed and truncated, or dropped
+//     above 64 KiB
+//   - Comments: length 0, previously used entries zeroed, or nil when its
+//     capacity exceeded 1024 entries
+//   - dialect: preserved (Reset also runs at the start of every
+//     Tokenize call, so the configured dialect must persist; the pool restores
+//     the default dialect in PutTokenizer instead)
 //   - logger: nil (must be set again if needed)
+//   - position column cursor: invalidated
 //
 // Performance: By preserving slice capacity, subsequent Tokenize() calls
-// avoid reallocation of lineStarts for similarly-sized inputs.
+// avoid reallocation of lineStarts for similarly-sized inputs, up to the
+// retention caps above.
 func (t *Tokenizer) Reset() {
-	// Clear input reference to allow garbage collection
+	// Clear input references to allow garbage collection. The Word chunk is
+	// dropped, never truncated: its elements belong to tokens already
+	// returned to callers.
 	t.input = nil
+	t.src = ""
+	t.wordChunk = nil
+	t.wordHint = 0
+
+	// litBuf contents never escape (slow paths copy them out with String),
+	// but truncating alone would leave the previous request's decoded
+	// literal text in pooled memory. Zero the whole backing array (every
+	// slow reader restarts at offset 0, so earlier literals of the same call
+	// may lie beyond the current length); drop an oversized buffer. The
+	// clear is free for tokenizers that never took a slow path (cap 0).
+	if t.litBuf.Cap() > maxRetainedLitBuf {
+		t.litBuf = bytes.Buffer{}
+	} else {
+		t.litBuf.Reset()
+		b := t.litBuf.Bytes()
+		clear(b[:cap(b)])
+	}
 
 	// Reset position tracking
 	t.pos = NewPosition(1, 0)
 	t.lineStart = Position{}
 
-	// Preserve lineStarts slice capacity but reset length
-	if cap(t.lineStarts) > 0 {
-		t.lineStarts = t.lineStarts[:0]
-		t.lineStarts = append(t.lineStarts, 0)
+	// Keep the lineStarts backing array for reuse up to maxRetainedLineStarts
+	// entries; a larger one (an input with many lines) is dropped so the pool
+	// does not hold it for later callers.
+	if c := cap(t.lineStarts); c > 0 && c <= maxRetainedLineStarts {
+		t.lineStarts = append(t.lineStarts[:0], 0)
 	} else {
-		// Initialize if not yet allocated
 		t.lineStarts = make([]int, 1, 16) // Start with reasonable capacity
-		t.lineStarts[0] = 0
 	}
 
 	t.line = 0
 
-	// Don't reset keywords as they're constant
+	// Invalidate the toSQLPosition line hint: it is only valid for the
+	// input and lineStarts it was built on.
+	t.posCacheLine = 0
+	t.tokStart = models.Location{}
+	t.inlLine, t.inlScan, t.inlCode = 0, 0, false
+
+	// Don't reset the dialect here: Reset also runs at the start of every
+	// Tokenize call, where the configured dialect must persist across calls.
+	// Dialect is restored to the default in PutTokenizer, at the pool boundary.
 	t.logger = nil
 
-	// Preserve Comments slice capacity but reset length
-	if cap(t.Comments) > 0 {
+	// Zero the used Comments (their Text is a substring of the previous
+	// input, which would otherwise stay pinned by the pooled tokenizer) and
+	// reset the length, preserving capacity. Elements beyond len are already
+	// zero from earlier Resets. A slice grown past maxRetainedComments is
+	// dropped instead, so a pooled tokenizer does not hold a large backing
+	// array for later callers.
+	if cap(t.Comments) > maxRetainedComments {
+		t.Comments = nil
+	} else {
+		clear(t.Comments)
 		t.Comments = t.Comments[:0]
 	}
+	t.emitted = 0
+
+	// Zero the scratch tokens and the Words handed out from the scratch slab
+	// (their strings belong to the previous input) and keep the backing
+	// arrays unless the token slice has grown large. useWordSlab never grows
+	// wordSlab past maxRetainedWordSlab.
+	if cap(t.tokBuf) > maxRetainedTokBuf {
+		t.tokBuf = nil
+	} else {
+		clear(t.tokBuf)
+		t.tokBuf = t.tokBuf[:0]
+	}
+	clear(t.wordSlab[:t.wordSlabUsed])
+	t.wordSlabUsed = 0
 }

@@ -1,20 +1,29 @@
 import type { Metadata } from 'next';
+import { pageMeta } from '@/lib/seo';
+import { JsonLd } from '@/components/JsonLd';
+import { pageJsonLd } from '@/lib/jsonld';
 import { BenchmarksContent } from './BenchmarksContent';
 
-export const metadata: Metadata = {
-  title: { absolute: 'GoSQLX Performance Benchmarks — 1.38M+ ops/sec SQL Parsing for Go' },
+export const metadata: Metadata = pageMeta({
+  title: 'GoSQLX Benchmarks: Reproducible Go SQL Parser Numbers',
   description:
-    'Detailed performance benchmarks for GoSQLX: 1.38M+ ops/sec sustained throughput, 8M+ tokens/sec, zero race conditions across 20K+ concurrent operations. Compare against xwb1989/sqlparser, pg_query_go, and blastrain/sqlparser.',
-  alternates: {
-    canonical: '/benchmarks/',
-  },
-  openGraph: {
-    title: 'GoSQLX Performance Benchmarks — 1.38M+ ops/sec SQL Parsing for Go',
-    description: 'Detailed performance benchmarks for GoSQLX: 1.38M+ ops/sec sustained throughput, 8M+ tokens/sec, zero race conditions across 20K+ concurrent operations.',
-    url: '/benchmarks/',
-  },
-};
+    'GoSQLX benchmarks: parse-stage ns/op per query shape and a reproducible end-to-end comparison with pg_query_go, Vitess, TiDB and xwb1989, with commands.',
+  path: '/benchmarks/',
+  absolute: true,
+});
+
+const jsonLd = pageJsonLd({
+  name: 'GoSQLX Benchmarks',
+  description: metadata.description as string,
+  path: '/benchmarks/',
+  crumbs: [{ name: 'Benchmarks', path: '/benchmarks/' }],
+});
 
 export default function BenchmarksPage() {
-  return <BenchmarksContent />;
+  return (
+    <>
+      <JsonLd data={jsonLd} />
+      <BenchmarksContent />
+    </>
+  );
 }

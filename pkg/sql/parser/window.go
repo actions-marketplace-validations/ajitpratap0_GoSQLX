@@ -23,6 +23,7 @@ import (
 
 	"github.com/ajitpratap0/GoSQLX/pkg/models"
 	"github.com/ajitpratap0/GoSQLX/pkg/sql/ast"
+	"github.com/ajitpratap0/GoSQLX/pkg/sql/dialect"
 	"github.com/ajitpratap0/GoSQLX/pkg/sql/keywords"
 )
 
@@ -37,20 +38,35 @@ func (p *Parser) parseFunctionCall(funcName string) (*ast.FunctionCall, error) {
 	// Parse function arguments
 	var arguments []ast.Expression
 	var distinct bool
+	var distinctPos models.Location
 
 	// Check for DISTINCT keyword
 	if p.isType(models.TokenTypeDistinct) {
 		distinct = true
+		distinctPos = p.currentLocation()
 		p.advance()
 	}
 
 	// Parse arguments if not empty
-	if !p.isType(models.TokenTypeRParen) {
+	var separator *ast.LiteralValue
+	if form := specialFormOf(funcName); form != formNone && !p.isType(models.TokenTypeRParen) {
+		// Keyword-introduced arguments: SUBSTRING(s FROM 1 FOR 2), TRIM(BOTH ' ' FROM s), ...
+		args, err := p.parseSpecialFormArgs(form)
+		if err != nil {
+			return nil, err
+		}
+		arguments = args
+	} else if !p.isType(models.TokenTypeRParen) {
+		// A few functions take arguments with their own syntax (CURSOR(SELECT
+		// ...), JSON_OBJECT(k VALUE v), XMLTABLE(... COLUMNS ...)); every other
+		// call skips those checks.
+		quirky := hasQuirkyArgs(funcName)
 		for !p.isType(models.TokenTypeOrder) {
 			// Named argument form: `name => expr` (Snowflake FLATTEN,
 			// BigQuery, Oracle, PostgreSQL procedural calls). Detect by a
-			// bare identifier immediately followed by =>.
-			if p.isIdentifier() &&
+			// bare identifier or keyword (FLATTEN's outer => / recursive =>)
+			// immediately followed by =>.
+			if (p.isIdentifier() || p.isWordToken()) &&
 				p.peekToken().Token.Type == models.TokenTypeRArrow {
 				namePos := p.currentLocation()
 				argName := p.currentToken.Token.Value
@@ -75,9 +91,46 @@ func (p *Parser) parseFunctionCall(funcName string) (*ast.FunctionCall, error) {
 				return nil, p.expectedError(", or )")
 			}
 
-			arg, err := p.parseExpression()
-			if err != nil {
+			var arg ast.Expression
+			var err error
+			if quirky && p.isBareSubqueryArg(funcName) {
+				// Oracle CURSOR(SELECT ...) / MULTISET(SELECT ...): the query is
+				// the argument, with no parentheses of its own.
+				pos := p.currentLocation()
+				sub, err := p.parseSubquery()
+				if err != nil {
+					return nil, err
+				}
+				arguments = append(arguments, &ast.SubqueryExpression{Subquery: sub, Pos: pos, Bare: true})
+				if p.isType(models.TokenTypeRParen) {
+					break
+				}
+				return nil, p.expectedError(")")
+			}
+			if quirky && p.isJSONObjectFunc(funcName) {
+				if arg, err = p.parseJSONObjectArg(); err != nil {
+					return nil, err
+				}
+			} else if quirky && p.isOpenRowsetBulk(funcName) {
+				// SQL Server OPENROWSET(BULK 'path', options): BULK introduces
+				// the file name.
+				ka := &ast.KeywordArgument{Keyword: "BULK", Pos: p.currentLocation()}
+				p.advance() // Consume BULK
+				if ka.Value, err = p.parseExpression(); err != nil {
+					return nil, err
+				}
+				arg = ka
+			} else if arg, err = p.parseExpression(); err != nil {
 				return nil, err
+			}
+			if quirky && p.isType(models.TokenTypeAs) && isXMLNamedArgFunc(funcName) {
+				// XMLATTRIBUTES(col AS "name") / XMLFOREST(col AS name)
+				p.advance() // Consume AS
+				if !p.isAliasAfterAS() {
+					return nil, p.expectedError("name after AS")
+				}
+				arg = &ast.AliasedExpression{Expr: arg, Alias: p.currentToken.Token.Value, AliasQuote: p.currentNameQuote()}
+				p.advance()
 			}
 			arguments = append(arguments, arg)
 
@@ -86,14 +139,18 @@ func (p *Parser) parseFunctionCall(funcName string) (*ast.FunctionCall, error) {
 				p.advance() // Consume comma
 			} else if p.isType(models.TokenTypeRParen) || p.isType(models.TokenTypeOrder) {
 				break
-			} else if strings.ToUpper(p.currentToken.Token.Value) == "SEPARATOR" {
-				// MySQL GROUP_CONCAT SEPARATOR clause
-				p.advance() // Consume SEPARATOR
-				sepArg, err := p.parseExpression()
+			} else if p.isWord("SEPARATOR") {
+				// MySQL GROUP_CONCAT SEPARATOR clause; parsed below.
+				break
+			} else if quirky && p.isClauseArgument(funcName) {
+				// JSON_TABLE(doc, path COLUMNS (...)), XMLTABLE(xpath PASSING x
+				// COLUMNS ...): the argument and its clause words are one
+				// argument.
+				last, err := p.parseClauseArgument(funcName, arg)
 				if err != nil {
 					return nil, err
 				}
-				arguments = append(arguments, sepArg)
+				arguments[len(arguments)-1] = last
 				break
 			} else {
 				return nil, p.expectedError(", or )")
@@ -150,7 +207,7 @@ func (p *Parser) parseFunctionCall(funcName string) (*ast.FunctionCall, error) {
 				p.advance() // Consume comma
 			} else if p.isType(models.TokenTypeRParen) {
 				break
-			} else if strings.EqualFold(p.currentToken.Token.Value, "SEPARATOR") {
+			} else if p.isWord("SEPARATOR") {
 				break // Let SEPARATOR be handled below
 			} else {
 				return nil, p.expectedError(", or )")
@@ -158,14 +215,15 @@ func (p *Parser) parseFunctionCall(funcName string) (*ast.FunctionCall, error) {
 		}
 	}
 
-	// Handle MySQL SEPARATOR clause (GROUP_CONCAT)
-	if strings.EqualFold(p.currentToken.Token.Value, "SEPARATOR") {
+	// Handle MySQL SEPARATOR clause (GROUP_CONCAT). It is kept apart from the
+	// arguments: GROUP_CONCAT(a SEPARATOR '|') is not GROUP_CONCAT(a, '|').
+	if p.isWord("SEPARATOR") {
 		p.advance() // Consume SEPARATOR
-		sepExpr, err := p.parseExpression()
+		sep, err := p.parseSeparatorLiteral()
 		if err != nil {
 			return nil, err
 		}
-		arguments = append(arguments, sepExpr)
+		separator = sep
 	}
 
 	// Expect closing parenthesis
@@ -181,35 +239,28 @@ func (p *Parser) parseFunctionCall(funcName string) (*ast.FunctionCall, error) {
 		Distinct:  distinct,
 		OrderBy:   orderByExprs,
 	}
+	if separator != nil {
+		funcCall.EnsureExtras().Separator = separator
+	}
 
 	// ClickHouse parametric aggregates: funcName(params)(args).
 	// e.g. quantileTDigest(0.95)(value), topK(10)(name).
 	// What we just parsed becomes Parameters; the next paren group is the
 	// real arguments. Gated to ClickHouse to avoid false positives.
+	// DISTINCT belongs to the argument group only: fn(p)(DISTINCT a) (#605).
 	if p.dialect == string(keywords.DialectClickHouse) && p.isType(models.TokenTypeLParen) {
-		funcCall.Parameters = funcCall.Arguments
-		funcCall.Arguments = nil
-		p.advance() // Consume second (
-		if !p.isType(models.TokenTypeRParen) {
-			for {
-				arg, err := p.parseExpression()
-				if err != nil {
-					return nil, err
-				}
-				funcCall.Arguments = append(funcCall.Arguments, arg)
-				if p.isType(models.TokenTypeComma) {
-					p.advance()
-				} else if p.isType(models.TokenTypeRParen) {
-					break
-				} else {
-					return nil, p.expectedError(", or )")
-				}
-			}
+		if err := p.parseClickHouseParametricArgs(funcCall, distinctPos); err != nil {
+			return nil, err
 		}
-		if !p.isType(models.TokenTypeRParen) {
-			return nil, p.expectedError(")")
+	}
+
+	// Oracle KEEP (DENSE_RANK FIRST|LAST ORDER BY ...) aggregate modifier.
+	if p.isKeepClause() {
+		keep, err := p.parseKeepClause()
+		if err != nil {
+			return nil, err
 		}
-		p.advance() // Consume second )
+		funcCall.EnsureExtras().Keep = keep
 	}
 
 	// Check for IGNORE NULLS / RESPECT NULLS (SQL:2016 null treatment).
@@ -361,7 +412,7 @@ func (p *Parser) parseWindowSpec() (*ast.WindowSpec, error) {
 	// This must be checked before the '(' path so that e.g. OVER w is not
 	// mistakenly rejected.
 	if p.isIdentifier() {
-		spec := &ast.WindowSpec{Name: p.currentToken.Token.Value}
+		spec := &ast.WindowSpec{Name: p.currentToken.Token.Value, NameQuote: p.currentNameQuote()}
 		p.advance()
 		return spec, nil
 	}
@@ -373,6 +424,15 @@ func (p *Parser) parseWindowSpec() (*ast.WindowSpec, error) {
 	p.advance() // Consume (
 
 	windowSpec := &ast.WindowSpec{}
+
+	// Existing window name refined by this spec: OVER (w ORDER BY z)
+	// (SQL:2003 §7.11 <existing window name>). PARTITION, ORDER, ROWS and RANGE
+	// have dedicated token types, so a leading identifier can only be a name.
+	if p.isIdentifier() {
+		windowSpec.BaseWindow = p.currentToken.Token.Value
+		windowSpec.BaseWindowQuote = p.currentNameQuote()
+		p.advance()
+	}
 
 	// Parse PARTITION BY clause
 	if p.isType(models.TokenTypePartition) {
@@ -446,10 +506,10 @@ func (p *Parser) parseWindowSpec() (*ast.WindowSpec, error) {
 		}
 	}
 
-	// Parse frame clause (ROWS/RANGE with bounds)
-	if p.isAnyType(models.TokenTypeRows, models.TokenTypeRange) {
+	// Parse frame clause (ROWS/RANGE/GROUPS with bounds)
+	if p.isAnyType(models.TokenTypeRows, models.TokenTypeRange, models.TokenTypeGroups) {
 		frameType := p.currentToken.Token.Value
-		p.advance() // Consume ROWS/RANGE
+		p.advance() // Consume ROWS/RANGE/GROUPS
 
 		frameClause, err := p.parseWindowFrame(frameType)
 		if err != nil {
@@ -506,7 +566,51 @@ func (p *Parser) parseWindowFrame(frameType string) (*ast.WindowFrame, error) {
 		// End is nil for single bound
 	}
 
+	// Optional frame exclusion (SQL:2011)
+	if p.isType(models.TokenTypeExclude) {
+		excl, err := p.parseFrameExclusion()
+		if err != nil {
+			return nil, err
+		}
+		frame.Exclude = excl
+	}
+
 	return frame, nil
+}
+
+// parseFrameExclusion parses the SQL:2011 frame exclusion that may follow the
+// frame bounds and returns its canonical upper-case text:
+//
+//	EXCLUDE CURRENT ROW | EXCLUDE GROUP | EXCLUDE TIES | EXCLUDE NO OTHERS
+//
+// The current token must be EXCLUDE.
+func (p *Parser) parseFrameExclusion() (string, error) {
+	p.advance() // Consume EXCLUDE
+
+	switch {
+	case p.isType(models.TokenTypeCurrent):
+		p.advance() // Consume CURRENT
+		if !p.isType(models.TokenTypeRow) {
+			return "", p.expectedError("ROW after EXCLUDE CURRENT")
+		}
+		p.advance() // Consume ROW
+		return "CURRENT ROW", nil
+	case p.isType(models.TokenTypeGroup):
+		p.advance() // Consume GROUP
+		return "GROUP", nil
+	case p.isType(models.TokenTypeTies):
+		p.advance() // Consume TIES
+		return "TIES", nil
+	case p.isType(models.TokenTypeIdentifier) && equalsUpper(p.currentToken.Token.Value, "NO"):
+		p.advance() // Consume NO
+		if !p.isType(models.TokenTypeIdentifier) || !equalsUpper(p.currentToken.Token.Value, "OTHERS") {
+			return "", p.expectedError("OTHERS after EXCLUDE NO")
+		}
+		p.advance() // Consume OTHERS
+		return "NO OTHERS", nil
+	default:
+		return "", p.expectedError("CURRENT ROW, GROUP, TIES or NO OTHERS after EXCLUDE")
+	}
 }
 
 // parseFrameBound parses a window frame bound
@@ -574,3 +678,100 @@ func (p *Parser) parseNullsClause() (*bool, error) {
 }
 
 // parseGroupingExpressionList parses a parenthesized, comma-separated list of expressions
+
+// isOpenRowsetBulk reports whether the current tokens are the BULK 'file' that
+// starts the arguments of a SQL Server OPENROWSET call named funcName.
+func (p *Parser) isOpenRowsetBulk(funcName string) bool {
+	if !p.IsSQLServer() || !p.isUnquotedWord("BULK") || !equalsUpper(funcName, "OPENROWSET") {
+		return false
+	}
+	t := p.peekToken().Token.Type
+	return t == models.TokenTypeString || t == models.TokenTypeSingleQuotedString
+}
+
+// isBareSubqueryArg reports whether the current token starts the query that
+// is the argument of an Oracle CURSOR(...) or MULTISET(...) call.
+func (p *Parser) isBareSubqueryArg(funcName string) bool {
+	if !p.IsOracle() || !p.isAnyType(models.TokenTypeSelect, models.TokenTypeWith) {
+		return false
+	}
+	return equalsUpper(funcName, "CURSOR") || equalsUpper(funcName, "MULTISET")
+}
+
+// isJSONObjectFunc reports whether funcName is a JSON_OBJECT / JSON_OBJECTAGG
+// call whose arguments may use the KEY ... VALUE ... and name: value forms.
+func (p *Parser) isJSONObjectFunc(funcName string) bool {
+	if !p.dialectAllows(dialect.Oracle, dialect.SQLServer, dialect.PostgreSQL) {
+		return false
+	}
+	return equalsUpper(funcName, "JSON_OBJECT") || equalsUpper(funcName, "JSON_OBJECTAGG")
+}
+
+// parseJSONObjectArg parses one argument of JSON_OBJECT: a plain expression,
+// or a pair written [KEY] name VALUE value or name : value.
+func (p *Parser) parseJSONObjectArg() (ast.Expression, error) {
+	pos := p.currentLocation()
+	keyword := false
+	if p.isUnquotedWord("KEY") {
+		switch p.peekToken().Token.Type {
+		case models.TokenTypeComma, models.TokenTypeRParen, models.TokenTypeColon, models.TokenTypePeriod, models.TokenTypeLParen:
+		default:
+			keyword = !p.peekValueIs(1, "VALUE")
+		}
+	}
+	if keyword {
+		p.advance() // Consume KEY
+	}
+	key, err := p.parseExpression()
+	if err != nil {
+		return nil, err
+	}
+	colon := false
+	switch {
+	case p.isUnquotedWord("VALUE"):
+		p.advance() // Consume VALUE
+	case p.isType(models.TokenTypeColon):
+		colon = true
+		p.advance() // Consume :
+	default:
+		if keyword {
+			return nil, p.expectedError("VALUE or : after the JSON_OBJECT key")
+		}
+		return key, nil
+	}
+	value, err := p.parseExpression()
+	if err != nil {
+		return nil, err
+	}
+	return &ast.JSONObjectEntry{Key: key, Value: value, KeyKeyword: keyword, Colon: colon, Pos: pos}, nil
+}
+
+// isXMLNamedArgFunc reports whether funcName is an SQL/XML constructor whose
+// arguments are named with AS: XMLATTRIBUTES(a AS "x"), XMLFOREST(a AS x).
+func isXMLNamedArgFunc(funcName string) bool {
+	return equalsUpper(funcName, "XMLATTRIBUTES") || equalsUpper(funcName, "XMLFOREST")
+}
+
+// hasQuirkyArgs reports whether funcName is one of the functions whose
+// arguments have syntax of their own: CURSOR, MULTISET, XMLTABLE, XMLFOREST,
+// OPENROWSET, JSON_TABLE, JSON_OBJECT, XMLATTRIBUTES and JSON_OBJECTAGG. It
+// looks at the name length first so ordinary calls pay almost nothing.
+func hasQuirkyArgs(funcName string) bool {
+	switch len(funcName) {
+	case 6:
+		return equalsUpper(funcName, "CURSOR")
+	case 8:
+		return equalsUpper(funcName, "MULTISET") || equalsUpper(funcName, "XMLTABLE")
+	case 9:
+		return equalsUpper(funcName, "XMLFOREST")
+	case 10:
+		return equalsUpper(funcName, "OPENROWSET") || equalsUpper(funcName, "JSON_TABLE")
+	case 11:
+		return equalsUpper(funcName, "JSON_OBJECT")
+	case 13:
+		return equalsUpper(funcName, "XMLATTRIBUTES")
+	case 14:
+		return equalsUpper(funcName, "JSON_OBJECTAGG")
+	}
+	return false
+}

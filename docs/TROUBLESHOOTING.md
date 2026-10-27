@@ -1,21 +1,5 @@
 # GoSQLX Troubleshooting Guide
 
-**Version:** v1.6.0
-**Last Updated:** 2025-12-12
-
-## Table of Contents
-- [Common Issues](#common-issues)
-- [v1.6.0 Feature Issues](#v160-feature-issues)
-  - [LSP Server Issues](#lsp-server-issues)
-  - [Linter Issues](#linter-issues)
-  - [Security Scanner Issues](#security-scanner-issues)
-  - [Parser Issues (v1.6.0)](#parser-issues-v160)
-- [Error Codes Reference](#error-codes-reference)
-- [Performance Issues](#performance-issues)
-- [Memory Issues](#memory-issues)
-- [Debugging Techniques](#debugging-techniques)
-- [FAQ](#faq)
-
 ## Common Issues
 
 ### Issue: "panic: runtime error: invalid memory address or nil pointer dereference"
@@ -111,7 +95,7 @@ func ConcurrentGood(queries []string) {
 }
 ```
 
-## v1.6.0 Feature Issues
+## Feature Issues
 
 ### LSP Server Issues
 
@@ -252,32 +236,23 @@ lsp:
     severity_threshold: "hint"  # Show all levels
     debounce_ms: 300
     max_diagnostics: 100
-
-linter:
-  enabled: true
-  rules:
-    - L001  # Ensure key rules enabled
-    - L002
-    - L003
 ```
 
 **Verify Diagnostics Programmatically:**
+
+The LSP server publishes parse errors, so reproduce them with the same recovering parser (this is not the linter):
 ```go
 import (
-    "github.com/ajitpratap0/GoSQLX/pkg/lsp"
-    "github.com/ajitpratap0/GoSQLX/pkg/linter"
+    "log"
+
+    "github.com/ajitpratap0/GoSQLX/pkg/gosqlx"
 )
 
-func TestDiagnostics(sqlContent string) {
-    // Create linter
-    l := linter.NewLinter()
-
-    // Run lint
-    violations := l.Lint(sqlContent)
-
-    for _, v := range violations {
-        log.Printf("Line %d: [%s] %s",
-            v.Location.Line, v.Rule, v.Message)
+func CheckDiagnostics(sqlContent string) {
+    // ParseWithRecovery is what the LSP server uses to build diagnostics
+    _, errs := gosqlx.ParseWithRecovery(sqlContent)
+    for _, err := range errs {
+        log.Printf("parse error: %v", err)
     }
 }
 ```
@@ -299,11 +274,10 @@ lsp:
   diagnostics:
     max_diagnostics: 50  # Limit diagnostic count
     debounce_ms: 1000    # Reduce parsing frequency
-
-parser:
-  max_recursion_depth: 100
-  max_tokens: 50000
 ```
+
+The parser's own limits (`parser.MaxRecursionDepth`, `tokenizer.MaxTokens`) are
+fixed constants, not settings; see "Complex Nested Query Parsing" below.
 
 **Monitor Memory Usage:**
 ```go
@@ -371,7 +345,7 @@ func TestHover(content string, line, char int) {
 
 #### Issue: Auto-Fix Not Working
 
-**Symptom:** Running `gosqlx lint --fix` doesn't modify files
+**Symptom:** Running `gosqlx lint --auto-fix` doesn't modify files
 
 **Common Causes:**
 1. Rule doesn't support auto-fix
@@ -379,18 +353,8 @@ func TestHover(content string, line, char int) {
 3. Syntax errors prevent parsing
 
 **Diagnosis:**
-```bash
-# Check which rules support auto-fix
-gosqlx lint --list-rules
 
-# Output shows:
-# L001: keyword-capitalization (auto-fixable)
-# L002: indentation (auto-fixable)
-# L003: trailing-whitespace (auto-fixable)
-# L004: semicolon-required (auto-fixable)
-# L005: line-length (not auto-fixable)
-# ...
-```
+The CLI auto-fixes only the style rules that support it: L001 (Trailing Whitespace), L002 (Mixed Indentation), L003 (Consecutive Blank Lines), L007 (Keyword Case Consistency) and L010 (Redundant Whitespace). See the [Linting Rules reference](LINTING_RULES.md) for the full list of rules and which ones are auto-fixable. Violations from other rules, for example L004 (Indentation Depth) and L005 (Long Lines), are reported but never rewritten.
 
 **Solutions:**
 ```bash
@@ -403,17 +367,22 @@ gosqlx validate query.sql
 # Fix syntax errors before linting
 
 # Solution 3: Enable verbose mode
-gosqlx lint --fix --verbose query.sql
+gosqlx lint --auto-fix --verbose query.sql
 
-# Solution 4: Use specific rules
-gosqlx lint --fix --rules L001,L002,L003 query.sql
+# Solution 4: Run auto-fix without verbose output
+gosqlx lint --auto-fix query.sql
 ```
 
 **Programmatic Auto-Fix:**
+
+Auto-fix is a method of each rule: `Rule.CanAutoFix()` reports support and `Rule.Fix(content, violations)` returns the corrected text.
+
 ```go
 import (
-    "github.com/ajitpratap0/GoSQLX/pkg/linter"
     "os"
+
+    "github.com/ajitpratap0/GoSQLX/pkg/linter"
+    "github.com/ajitpratap0/GoSQLX/pkg/linter/rules/whitespace"
 )
 
 func AutoFixFile(filename string) error {
@@ -422,13 +391,20 @@ func AutoFixFile(filename string) error {
         return err
     }
 
-    l := linter.NewLinter()
-    l.EnableAutoFix(true)
-    l.EnableRules([]string{"L001", "L002", "L003", "L004"})
+    rule := whitespace.NewTrailingWhitespaceRule()
+    l := linter.New(rule)
 
-    fixed, err := l.Fix(string(content))
-    if err != nil {
-        return err
+    result := l.LintString(string(content), filename)
+    if result.Error != nil {
+        return result.Error
+    }
+
+    fixed := string(content)
+    if rule.CanAutoFix() && len(result.Violations) > 0 {
+        fixed, err = rule.Fix(fixed, result.Violations)
+        if err != nil {
+            return err
+        }
     }
 
     return os.WriteFile(filename, []byte(fixed), 0644)
@@ -446,86 +422,46 @@ func AutoFixFile(filename string) error {
 
 **Diagnosis:**
 ```bash
-# Check active configuration
-gosqlx lint --show-config
-
-# Test specific rule
-gosqlx lint --rules L001 query.sql
-
-# Show all violations regardless of severity
-gosqlx lint --severity hint query.sql
+# Run the CLI on the file; it reports every violation from the style rules L001-L010
+gosqlx lint query.sql
 ```
+
+The CLI runs only the style rules L001-L010 (see [Linting Rules](LINTING_RULES.md)). The safety, performance and naming rules (L011-L030) run only through the Go library, so a missing L011-L030 violation on the command line is expected.
 
 **Solutions:**
 ```yaml
-# .gosqlx.yml - Enable all rules with detailed config
-linter:
-  enabled: true
-  auto_fix: false
-  severity_threshold: "hint"
-
-  rules:
-    L001:  # Keyword capitalization
-      enabled: true
-      severity: "warning"
-      style: "upper"  # or "lower"
-
-    L002:  # Indentation
-      enabled: true
-      severity: "warning"
-      indent_size: 4
-      indent_type: "space"  # or "tab"
-
-    L003:  # Trailing whitespace
-      enabled: true
-      severity: "info"
-
-    L004:  # Semicolon required
-      enabled: true
-      severity: "warning"
-
-    L005:  # Line length
-      enabled: true
-      severity: "info"
+# .gosqlx.yml - read by pkg/linter/config (Go library), not by the gosqlx lint CLI
+rules:
+  L001:
+    enabled: true
+    severity: warning
+  L005:
+    enabled: true
+    params:
       max_length: 120
-
-    L006:  # Table alias required
-      enabled: true
-      severity: "warning"
-
-    L007:  # No SELECT *
-      enabled: true
-      severity: "info"
-
-    L008:  # Column naming convention
-      enabled: true
-      severity: "info"
-      pattern: "^[a-z_][a-z0-9_]*$"
-
-    L009:  # No implicit JOIN
-      enabled: true
-      severity: "warning"
-
-    L010:  # Consistent quoting
-      enabled: true
-      severity: "info"
-      quote_style: "double"  # or "single", "backtick"
+  L011:
+    enabled: true
+    severity: error
+ignore:
+  - "migrations/*.sql"
+default_severity: warning
 ```
+
+Rule IDs are `L001` to `L030`; severities are `error`, `warning` and `info`. Unknown rule IDs become `Config.Warnings` rather than errors, but an unknown top-level key (for example a `linter:` wrapper) is a load error.
 
 **Test Rule Detection:**
 ```go
-func TestRuleDetection(sql string, ruleID string) {
-    l := linter.NewLinter()
-    l.EnableRules([]string{ruleID})
+func TestRuleDetection(sql string, rule linter.Rule) {
+    l := linter.New(rule)
 
-    violations := l.Lint(sql)
+    result := l.LintString(sql, "inline.sql")
 
-    if len(violations) == 0 {
-        log.Printf("Rule %s: No violations detected", ruleID)
+    if len(result.Violations) == 0 {
+        log.Printf("Rule %s: No violations detected", rule.ID())
     } else {
-        for _, v := range violations {
+        for _, v := range result.Violations {
             log.Printf("Rule %s: Line %d - %s",
-                ruleID, v.Location.Line, v.Message)
+                v.Rule, v.Location.Line, v.Message)
         }
     }
 }
@@ -542,58 +478,70 @@ func TestRuleDetection(sql string, ruleID string) {
 4. Config file not in project root
 
 **Diagnosis:**
-```bash
-# Check config file search path
-gosqlx lint --show-config-path
 
+The `gosqlx lint` command does not read `.gosqlx.yml`; it always runs the style rules L001-L010 with its own flags (`--max-length`, `--auto-fix`, `--fail-on-warn`, `--dialect`, `--security`). `.gosqlx.yml` is read by the Go package `pkg/linter/config`.
+
+```bash
 # Validate YAML syntax
 yamllint .gosqlx.yml
-
-# Show effective configuration
-gosqlx lint --show-config query.sql
 ```
 
 **Solutions:**
-```bash
-# Solution 1: Place config in correct location
-# Priority order:
-# 1. .gosqlx.yml in current directory
-# 2. .gosqlx.yml in parent directories (up to git root)
-# 3. ~/.gosqlx.yml (user home)
+```go
+import (
+    "errors"
+    "log"
 
-# Solution 2: Specify config explicitly
-gosqlx lint --config ./custom-config.yml query.sql
+    "github.com/ajitpratap0/GoSQLX/pkg/linter"
+    "github.com/ajitpratap0/GoSQLX/pkg/linter/config"
+)
 
-# Solution 3: Validate config structure
-cat > .gosqlx.yml <<EOF
-linter:
-  enabled: true
-  rules:
-    - L001
-    - L002
-EOF
+func NewConfiguredLinter(allRules []linter.Rule) (*linter.Linter, error) {
+    // LoadDefault walks up from the working directory looking for .gosqlx.yml
+    cfg, err := config.LoadDefault()
+    if errors.Is(err, config.ErrNotFound) {
+        return linter.New(allRules...), nil // no config: built-in defaults
+    }
+    if err != nil {
+        return nil, err
+    }
+    for _, w := range cfg.Warnings {
+        log.Printf("config warning: %s", w)
+    }
 
-# Solution 4: Use default config template
-gosqlx lint --init-config
+    // Load(path) reads an explicit file instead:
+    //   cfg, err := config.Load("ci/.gosqlx.yml")
+    rules := cfg.Apply(allRules)
+    return linter.NewWithIgnore(cfg, rules...), nil
+}
+```
+
+A valid file uses the top-level keys `rules`, `ignore` and `default_severity`:
+```yaml
+rules:
+  L001:
+    enabled: true
+  L011:
+    enabled: false
+ignore:
+  - "vendor/**"
+default_severity: warning
 ```
 
 #### Issue: Performance Degradation with Many Rules
 
-**Symptom:** Linting very slow with all 10 rules enabled
+**Symptom:** Linting very slow with all 30 rules enabled
 
 **Solutions:**
-```yaml
-# .gosqlx.yml - Optimize linter performance
-linter:
-  enabled: true
-  parallel: true  # Enable parallel rule execution
-  max_workers: 4  # Limit concurrent workers
 
-  # Enable only essential rules for fast feedback
-  rules:
-    - L001  # Keywords
-    - L003  # Whitespace
-    - L004  # Semicolon
+Pass only the rules you need to `linter.New(...)`, or disable rules in `.gosqlx.yml` and filter with `cfg.Apply(rules)`:
+```yaml
+# .gosqlx.yml
+rules:
+  L011:
+    enabled: false
+  L016:
+    enabled: false
 ```
 
 **Benchmark Linter:**
@@ -602,11 +550,11 @@ import "testing"
 
 func BenchmarkLinter(b *testing.B) {
     sql := `SELECT * FROM users WHERE id = 1`
-    l := linter.NewLinter()
+    l := linter.New(whitespace.NewTrailingWhitespaceRule())
 
     b.ResetTimer()
     for i := 0; i < b.N; i++ {
-        _ = l.Lint(sql)
+        _ = l.LintString(sql, "bench.sql")
     }
 }
 
@@ -768,7 +716,7 @@ func SelectiveScan(files []string) error {
 }
 ```
 
-### Parser Issues (v1.6.0)
+### Parser Issues
 
 #### Issue: LATERAL JOIN Parsing Problems
 
@@ -918,37 +866,44 @@ func TestJSONOperatorParsing(sql string) {
 
 **Symptom:** Deeply nested queries fail with "recursion depth limit" error
 
-**Common Cause:** Parser hits max recursion depth (default 200)
+**Common Cause:** The parser hits its recursion limit. `parser.MaxRecursionDepth`
+is 100 and, like the tokenizer's `MaxTokens` (1,000,000 tokens per input,
+comments included) and `MaxInputSize` (10 MB), it is a compile-time constant:
+there is no config key and no setter (`SetMaxRecursionDepth` and `SetMaxTokens`
+do not exist). The limits protect the process from stack exhaustion and
+runaway memory on hostile input.
 
 **Solutions:**
-```yaml
-# .gosqlx.yml - Increase recursion limit
-parser:
-  max_recursion_depth: 500  # Increase for complex queries
-  max_tokens: 100000        # Increase token limit if needed
-```
 
-**Code Solution:**
+- Flatten the query. Replace deeply nested derived tables with CTEs (see
+  below); each CTE parses at a shallow depth.
+- For input over the token or size limit, split it into statements and parse
+  them one at a time. Each statement gets its own budget:
+
 ```go
-import "github.com/ajitpratap0/GoSQLX/pkg/sql/parser"
+import (
+    "fmt"
+    "strings"
 
-func ParseComplexQuery(sql string) error {
-    p := parser.NewParser()
+    "github.com/ajitpratap0/GoSQLX/pkg/gosqlx"
+)
 
-    // Increase limits for complex queries
-    p.SetMaxRecursionDepth(500)
-    p.SetMaxTokens(100000)
-
-    tokens, _ := /* tokenize */
-    astTree, err := p.Parse(tokens)
-    if err != nil {
-        return err
+func ParseLargeScript(script string) error {
+    for i, stmt := range gosqlx.SplitStatements(script, "postgresql") {
+        if strings.TrimSpace(stmt) == "" {
+            continue
+        }
+        if _, err := gosqlx.Parse(stmt); err != nil {
+            return fmt.Errorf("statement %d: %w", i+1, err)
+        }
     }
-    defer ast.ReleaseAST(astTree)
-
     return nil
 }
 ```
+
+`gosqlx validate` does this for you: when a file fails as a whole it re-checks
+it statement by statement, so a file past the token limit validates as long as
+each statement is under it.
 
 **Refactor Complex Query:**
 ```sql
@@ -1078,11 +1033,11 @@ SELECT * FROM users WHERE name = 'John''s Pizza';
 
 **E1006 - Input Too Large**
 - **Cause:** SQL input exceeds size limits (DoS protection)
-- **Fix:** Split large queries or increase limits if appropriate
+- **Fix:** Split the input into smaller statements (the 10 MB limit is a constant)
 
 **E1007 - Token Limit Reached**
 - **Cause:** Too many tokens generated (DoS protection)
-- **Fix:** Simplify query or increase limits
+- **Fix:** Split the input into smaller statements; the 1,000,000 token limit is a constant (see `gosqlx.SplitStatements`)
 
 **E1008 - Tokenizer Panic**
 - **Cause:** Internal tokenizer error (recovered panic)
@@ -1266,10 +1221,6 @@ lsp:
   incremental_sync: true
 
 parser:
-  # Reduce recursion depth for faster parsing
-  max_recursion_depth: 200
-  max_tokens: 50000
-
   # Enable parser caching
   cache_enabled: true
   cache_ttl_seconds: 300  # 5 minutes
@@ -1322,26 +1273,20 @@ func (s *LSPServer) OnDocumentChange(content string) {
 **Issue:** Linting large files or codebases is slow
 
 **Solutions:**
-```yaml
-# .gosqlx.yml - Linter optimization
-linter:
-  enabled: true
-  parallel: true  # Run rules in parallel
-  max_workers: 8  # Use 8 workers for parallel execution
 
-  # Cache results
-  cache_enabled: true
-  cache_dir: ".gosqlx-cache"
+The linter has no worker, cache or timeout settings. Lint fewer files and run fewer rules:
+```bash
+# Lint only the SQL you changed
+gosqlx lint --pattern "*.sql" -r migrations/
+```
 
-  # Limit processing
-  max_file_size: 524288  # 512KB
-  timeout_seconds: 10
-
-  # Enable only fast rules
-  rules:
-    - L001  # Keyword case (fast)
-    - L003  # Trailing whitespace (fast)
-    - L004  # Semicolon (fast)
+In Go, build the linter from only the rules you need, and reuse one `*linter.Linter` across goroutines (it is thread-safe):
+```go
+l := linter.New(
+    whitespace.NewTrailingWhitespaceRule(), // L001
+    whitespace.NewRedundantWhitespaceRule(), // L010
+)
+result := l.LintDirectory("migrations", "*.sql")
 ```
 
 **Benchmark and Optimize:**
@@ -1354,16 +1299,18 @@ func BenchmarkLinterRules(b *testing.B) {
         WHERE u.active = true
     `
 
-    l := linter.NewLinter()
-
     // Benchmark individual rules
-    rules := []string{"L001", "L002", "L003", "L004", "L005"}
+    rules := []linter.Rule{
+        whitespace.NewTrailingWhitespaceRule(),
+        whitespace.NewMixedIndentationRule(),
+        whitespace.NewLongLinesRule(100),
+    }
     for _, rule := range rules {
-        b.Run(rule, func(b *testing.B) {
-            l.EnableRules([]string{rule})
+        l := linter.New(rule)
+        b.Run(rule.ID(), func(b *testing.B) {
             b.ResetTimer()
             for i := 0; i < b.N; i++ {
-                _ = l.Lint(testSQL)
+                _ = l.LintString(testSQL, "bench.sql")
             }
         })
     }
@@ -1418,9 +1365,6 @@ parser:
 lsp:
   max_documents: 100  # Limit open documents
   gc_interval_seconds: 300  # Run GC every 5 minutes
-
-linter:
-  max_workers: 4  # Limit parallel workers
 ```
 
 **Code-Level Optimization:**
@@ -1602,10 +1546,6 @@ parser:
 lsp:
   max_file_size: 10485760  # 10MB limit
   stream_large_files: true
-
-linter:
-  max_file_size: 5242880  # 5MB limit
-  skip_large_files: true  # Skip instead of error
 ```
 
 ## Memory Issues
@@ -1835,7 +1775,7 @@ func ValidateBeforeExecute(db *sql.DB, query string) error {
 }
 ```
 
-### v1.6.0 LSP Questions
+### LSP Questions
 
 #### Q: How do I configure my IDE to use the GoSQLX LSP server?
 
@@ -1862,21 +1802,19 @@ require('lspconfig').gosqlx.setup{
 
 **A:** Check these common issues:
 1. Ensure file is saved
-2. Check `.gosqlx.yml` has linter enabled
+2. Check that the file is a `.sql` file the editor associates with the SQL language
 3. Verify `gosqlx` is in PATH: `which gosqlx`
 4. Check LSP server logs: `gosqlx lsp --log /tmp/lsp.log`
 
 #### Q: Can I disable specific linter rules in the LSP?
 
-**A:** Yes, configure in `.gosqlx.yml`:
+**A:** The LSP server does not run lint rules; it reports parse/syntax errors only. To lint, use `gosqlx lint` (L001-L010) or `gosqlx.Lint` / `pkg/linter` (all 30 rules), and disable rules with the `rules` map read by `pkg/linter/config`:
 ```yaml
-linter:
-  enabled: true
-  rules:
-    L001:
-      enabled: false  # Disable keyword capitalization
-    L002:
-      enabled: true   # Keep indentation
+rules:
+  L001:
+    enabled: false  # Disable trailing whitespace
+  L002:
+    enabled: true
 ```
 
 #### Q: How do I get hover documentation to work?
@@ -1891,51 +1829,47 @@ lsp:
     show_documentation: true
 ```
 
-### v1.6.0 Linter Questions
+### Linter Questions
 
 #### Q: Which linter rules support auto-fix?
 
-**A:** Auto-fixable rules:
-- **L001**: Keyword capitalization
-- **L002**: Indentation
-- **L003**: Trailing whitespace
-- **L004**: Semicolon required
+**A:** Five rules, as listed in the [Linting Rules reference](LINTING_RULES.md):
+- **L001**: Trailing Whitespace
+- **L002**: Mixed Indentation
+- **L003**: Consecutive Blank Lines
+- **L007**: Keyword Case Consistency
+- **L010**: Redundant Whitespace
 
-Not auto-fixable:
-- **L005**: Line length
-- **L006**: Table alias required
-- **L007**: No SELECT *
-- **L008**: Column naming convention
-- **L009**: No implicit JOIN
-- **L010**: Consistent quoting
+Not auto-fixable: L004 (Indentation Depth), L005 (Long Lines), L006 (Column Alignment), L008 (Comma Placement), L009 (Aliasing Consistency) and the safety, performance and naming rules L011-L030.
 
 #### Q: How do I run only specific linter rules?
 
-**A:** Use the `--rules` flag:
-```bash
-gosqlx lint --rules L001,L002,L003 query.sql
+**A:** The CLI cannot select rules; `gosqlx lint` always runs the style rules L001-L010. To run a subset, use `.gosqlx.yml` with `pkg/linter/config`, or pass just the rules you want to `linter.New(rules...)`:
+```go
+l := linter.New(
+    whitespace.NewTrailingWhitespaceRule(),
+    whitespace.NewMixedIndentationRule(),
+)
 ```
 
-Or configure in `.gosqlx.yml`:
+Or disable rules in `.gosqlx.yml`:
 ```yaml
-linter:
-  enabled: true
-  rules:
-    - L001
-    - L002
-    - L003
+rules:
+  L004:
+    enabled: false
+  L005:
+    enabled: false
 ```
 
 #### Q: Can I customize linter rule severity?
 
-**A:** Yes, in `.gosqlx.yml`:
+**A:** Yes, in `.gosqlx.yml` (read by `pkg/linter/config`):
 ```yaml
-linter:
-  rules:
-    L001:
-      severity: "error"    # error, warning, info, hint
-    L002:
-      severity: "warning"
+rules:
+  L001:
+    severity: error    # error, warning, info
+  L002:
+    severity: warning
 ```
 
 #### Q: How do I ignore linter warnings for specific queries?
@@ -1950,7 +1884,7 @@ select * from orders;
 -- gosqlx-enable L001
 ```
 
-### v1.6.0 Parser Questions
+### Parser Questions
 
 #### Q: Does GoSQLX support PostgreSQL JSON operators?
 
@@ -1971,7 +1905,7 @@ SELECT * FROM users WHERE profile ? 'email';
 
 #### Q: Can I parse LATERAL JOINs?
 
-**A:** Yes, LATERAL JOIN support added in v1.6.0:
+**A:** Yes, LATERAL JOIN is supported:
 ```sql
 SELECT u.name, r.order_date
 FROM users u,
@@ -2006,16 +1940,11 @@ VALUES ('John', 'john@example.com')
 RETURNING id, created_at;
 ```
 
-### v1.6.0 Security Questions
+### Security Questions
 
 #### Q: How do I scan SQL for injection vulnerabilities?
 
-**A:** Use the security scanner:
-```bash
-gosqlx security scan query.sql
-```
-
-Or programmatically:
+**A:** Use the security scanner API (there is no `gosqlx security` subcommand):
 ```go
 import "github.com/ajitpratap0/GoSQLX/pkg/sql/security"
 
@@ -2065,11 +1994,13 @@ gosqlx config init
 # Creates .gosqlx.yml with default settings
 ```
 
+> **Note:** The CLI config written by `gosqlx config init` (top-level `format`, `validate`, `output`, `analyze` keys) and the `pkg/linter/config` schema (`rules`, `ignore`) cannot share one `.gosqlx.yml`, because the linter config rejects unknown keys. Keep the linter config in a separate file and pass its path explicitly to `config.Load`.
+
 #### Q: Can I use different configs for different environments?
 
-**A:** Yes, specify config file explicitly:
-```bash
-gosqlx lint --config .gosqlx.production.yml query.sql
+**A:** Yes. `gosqlx lint` does not read `.gosqlx.yml`, so choose the file in Go code with `config.Load`:
+```go
+cfg, err := config.Load("ci/.gosqlx.yml") // pick the file per environment
 ```
 
 ### Performance Questions
@@ -2087,21 +2018,11 @@ lsp:
 
 #### Q: How can I improve linter performance?
 
-**A:** Enable parallel processing:
-```yaml
-linter:
-  parallel: true
-  max_workers: 8
-  cache_enabled: true
-```
+**A:** Run only the rules you need and reuse one `*linter.Linter` (it is thread-safe) across goroutines. See [Linter Performance Issues](#linter-performance-issues).
 
 #### Q: What's the expected performance for parsing?
 
-**A:** v1.6.0 performance benchmarks:
-- **Throughput**: 1.38M+ ops/sec sustained, 1.5M peak
-- **Tokenization**: 8M+ tokens/sec
-- **Latency**: <1μs for complex queries
-- **Memory**: 60-80% reduction with object pooling
+**A:** See the [benchmarks page](/benchmarks/) for measured numbers, each labelled with stage (tokenize / parse / end-to-end), hardware and Go version. Reproduce them locally with `task bench`.
 
 ### Contributing
 
@@ -2137,7 +2058,7 @@ linter:
 1. **Quick Start**: `docs/GETTING_STARTED.md` - Basic usage and setup
 2. **Comprehensive Guide**: `docs/USAGE_GUIDE.md` - Detailed SDK documentation
 3. **LSP Guide**: `docs/LSP_GUIDE.md` - LSP server setup and IDE integration
-4. **Linting Rules**: `docs/LINTING_RULES.md` - All 10 linter rules reference
+4. **Linting Rules**: `docs/LINTING_RULES.md` - All 30 linter rules reference
 5. **Configuration**: `docs/CONFIGURATION.md` - .gosqlx.yml file structure
 6. **SQL Compatibility**: `docs/SQL_COMPATIBILITY.md` - Dialect support matrix
 
@@ -2181,7 +2102,7 @@ Before submitting an issue, verify:
 - [ ] Error messages captured completely
 - [ ] Environment details documented (OS, Go version)
 
-### v1.6.0 Specific Troubleshooting
+### Specific Troubleshooting
 
 **LSP Issues:**
 1. Check server is running: `ps aux | grep gosqlx`
@@ -2190,9 +2111,9 @@ Before submitting an issue, verify:
 4. Check logs: `tail -f /tmp/gosqlx-lsp.log`
 
 **Linter Issues:**
-1. List available rules: `gosqlx lint --list-rules`
-2. Show config: `gosqlx lint --show-config`
-3. Test specific rule: `gosqlx lint --rules L001 query.sql`
+1. See the available rules: [Linting Rules](LINTING_RULES.md)
+2. Run the linter on a single file: `gosqlx lint query.sql`
+3. Verbose output: `gosqlx lint --verbose query.sql`
 
 **Parser Issues:**
 1. Test tokenization: `gosqlx parse --tokens query.sql`
@@ -2203,7 +2124,7 @@ Before submitting an issue, verify:
 
 When submitting bug reports, include:
 
-```markdown
+````markdown
 ### Environment
 - GoSQLX version: `gosqlx --version`
 - Go version: `go version`
@@ -2228,7 +2149,7 @@ SELECT * FROM users WHERE id = 1;
 - Configuration file (if relevant)
 - IDE/editor being used (for LSP issues)
 - Relevant code snippets
-```
+````
 
 ### Performance Issues
 

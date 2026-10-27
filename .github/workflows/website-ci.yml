@@ -1,0 +1,103 @@
+name: Website CI
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'website/**'
+      - '.github/workflows/website-ci.yml'
+      - 'README.md'
+      - 'CHANGELOG.md'
+      - 'llms.txt'
+      - 'docs/**'
+      - 'pkg/linter/rules/**'
+      - 'cmd/gosqlx/cmd/lint.go'
+      - 'cmd/gosqlx/cmd/root.go'
+      - 'pkg/errors/errors.go'
+      - 'benchmarks/compare/results/**'
+  pull_request:
+    paths:
+      - 'website/**'
+      - '.github/workflows/website-ci.yml'
+      - 'README.md'
+      - 'CHANGELOG.md'
+      - 'llms.txt'
+      - 'docs/**'
+      - 'pkg/linter/rules/**'
+      - 'cmd/gosqlx/cmd/lint.go'
+      - 'cmd/gosqlx/cmd/root.go'
+      - 'pkg/errors/errors.go'
+      - 'benchmarks/compare/results/**'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: website-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  website:
+    name: Typecheck, lint and build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: website
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Setup Go
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version: '1.26'
+          check-latest: true
+
+      - name: Setup Node
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: website/package-lock.json
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Lint
+        run: npm run lint
+
+      - name: Unit tests (changelog splitter and renderer)
+        run: npm test
+
+      - name: Metrics drift check
+        run: |
+          node scripts/check-metrics-drift.mjs --self-test
+          node scripts/check-metrics-drift.mjs
+
+      - name: Docs content check (rule coverage, version labels, Go version)
+        run: |
+          node scripts/check-docs-content.mjs --self-test
+          node scripts/check-docs-content.mjs
+      - name: Dialect anchor check
+        run: npm run check:anchors
+      - name: Docs link check (relative links, resolvable anchors, no local paths)
+        run: npm run check:docs-links
+
+      - name: Contrast check (WCAG AA, dark and light tokens)
+        run: npm run check:contrast
+
+      - name: Layout regression guards
+        run: npm run check:layout
+
+      - name: Build (prebuild compiles the playground WASM)
+        run: npm run build
+
+      - name: SEO regression check (reads the built HTML)
+        run: npm run check:seo
+
+      - name: Rendered markdown check (highlighting, copy buttons, line breaks)
+        run: npm run check:rendered

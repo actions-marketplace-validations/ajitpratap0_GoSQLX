@@ -126,7 +126,7 @@ func (g GroupingSetsExpression) Children() []Node {
 //	        OrderBy: []OrderByExpression{{Expression: &Identifier{Name: "date"}, Ascending: true}},
 //	        FrameClause: &WindowFrame{
 //	            Type:  "ROWS",
-//	            Start: WindowFrameBound{Type: "2 PRECEDING"},
+//	            Start: WindowFrameBound{Type: "PRECEDING", Value: &LiteralValue{Value: "2", Type: "int"}},
 //	            End:   &WindowFrameBound{Type: "CURRENT ROW"},
 //	        },
 //	    },
@@ -143,19 +143,32 @@ type FunctionCall struct {
 	Parameters    []Expression // ClickHouse parametric aggregates: quantile(0.5)(x) — params before args
 	Over          *WindowSpec  // For window functions
 	Distinct      bool
+	NameQuote     NameQuote           // Delimited parts of Name to keep, as in s."select"(1) (see NameQuote); shares Distinct's padding
 	Filter        Expression          // WHERE clause for aggregate functions
 	OrderBy       []OrderByExpression // ORDER BY clause for aggregate functions (STRING_AGG, ARRAY_AGG, etc.)
 	WithinGroup   []OrderByExpression // ORDER BY clause for ordered-set aggregates (PERCENTILE_CONT, etc.)
 	NullTreatment string              // "IGNORE NULLS" or "RESPECT NULLS" on window functions (Snowflake, Oracle, BigQuery, SQL:2016)
 	Pos           models.Location     // Source position of the function name (1-based line and column)
+	// Extras holds the optional SEPARATOR and KEEP clauses.
+	Extras *FunctionExtras
 }
 
 func (f *FunctionCall) expressionNode()     {}
 func (f FunctionCall) TokenLiteral() string { return f.Name }
 func (f FunctionCall) Children() []Node {
-	children := nodifyExpressions(f.Arguments)
-	if len(f.Parameters) > 0 {
-		children = append(children, nodifyExpressions(f.Parameters)...)
+	n := len(f.Arguments) + len(f.Parameters) + len(f.OrderBy) + len(f.WithinGroup)
+	if f.Over != nil {
+		n++
+	}
+	if f.Filter != nil {
+		n++
+	}
+	children := make([]Node, 0, n)
+	for _, e := range f.Arguments {
+		children = append(children, e)
+	}
+	for _, e := range f.Parameters {
+		children = append(children, e)
 	}
 	if f.Over != nil {
 		children = append(children, f.Over)
@@ -163,15 +176,13 @@ func (f FunctionCall) Children() []Node {
 	if f.Filter != nil {
 		children = append(children, f.Filter)
 	}
-	for _, orderBy := range f.OrderBy {
-		orderBy := orderBy // G601: Create local copy to avoid memory aliasing
-		children = append(children, &orderBy)
+	for i := range f.OrderBy {
+		children = append(children, &f.OrderBy[i])
 	}
-	for _, orderBy := range f.WithinGroup {
-		orderBy := orderBy // G601: Create local copy to avoid memory aliasing
-		children = append(children, &orderBy)
+	for i := range f.WithinGroup {
+		children = append(children, &f.WithinGroup[i])
 	}
-	return children
+	return f.appendClauseChildren(children)
 }
 
 // CaseExpression represents a CASE expression
@@ -185,13 +196,19 @@ type CaseExpression struct {
 func (c *CaseExpression) expressionNode()     {}
 func (c CaseExpression) TokenLiteral() string { return "CASE" }
 func (c CaseExpression) Children() []Node {
-	children := make([]Node, 0)
+	n := len(c.WhenClauses)
+	if c.Value != nil {
+		n++
+	}
+	if c.ElseClause != nil {
+		n++
+	}
+	children := make([]Node, 0, n)
 	if c.Value != nil {
 		children = append(children, c.Value)
 	}
-	for _, when := range c.WhenClauses {
-		when := when // G601: Create local copy to avoid memory aliasing
-		children = append(children, &when)
+	for i := range c.WhenClauses {
+		children = append(children, &c.WhenClauses[i])
 	}
 	if c.ElseClause != nil {
 		children = append(children, c.ElseClause)
@@ -239,7 +256,15 @@ type InExpression struct {
 	List     []Expression // For value list: IN (1, 2, 3)
 	Subquery Statement    // For subquery: IN (SELECT ...)
 	Not      bool
-	Pos      models.Location // Source position of the IN keyword (1-based line and column)
+	// Global records the ClickHouse GLOBAL modifier (a GLOBAL IN (...)),
+	// which makes a distributed query evaluate the right side once on the
+	// initiator rather than on every shard.
+	Global bool
+	// Bare records a right side written without parentheses (SQLite
+	// "a IN tbl", "a IN fn(1)"). List then holds the single table or
+	// table-function reference.
+	Bare bool
+	Pos  models.Location // Source position of the IN keyword (1-based line and column)
 }
 
 func (i *InExpression) expressionNode()     {}
@@ -260,6 +285,9 @@ func (i InExpression) Children() []Node {
 type SubqueryExpression struct {
 	Subquery Statement
 	Pos      models.Location // Source position of the opening parenthesis (1-based line and column)
+	// Bare marks a query that is the whole argument of CURSOR(...) or
+	// MULTISET(...) (Oracle) and is written without parentheses of its own.
+	Bare bool
 }
 
 func (s *SubqueryExpression) expressionNode()     {}
@@ -269,6 +297,60 @@ func (s SubqueryExpression) Children() []Node {
 		return nil
 	}
 	return []Node{s.Subquery}
+}
+
+// ParenthesizedExpression represents an expression wrapped in parentheses to
+// preserve grouping/operator-precedence, e.g. `WHERE (a OR b) AND c`.
+// SQL requires them to round-trip unchanged; discarding the node would silently
+// change AND/OR precedence on re-render.
+type ParenthesizedExpression struct {
+	Expr Expression
+	Pos  models.Location // Source position of the opening parenthesis
+}
+
+func (p *ParenthesizedExpression) expressionNode()     {}
+func (p ParenthesizedExpression) TokenLiteral() string { return "PAREN" }
+func (p ParenthesizedExpression) Children() []Node {
+	if p.Expr == nil {
+		return nil
+	}
+	return []Node{p.Expr}
+}
+
+// FieldAccessExpression selects a field of a composite value, as in
+// (get_item(payload)).name. An unquoted "*" expands all fields; a quoted
+// "*" names a single field. Expr remains a child so visitors can inspect
+// function calls and subqueries inside the composite value.
+type FieldAccessExpression struct {
+	Expr   Expression
+	Field  string
+	Quoted bool
+	Pos    models.Location // Source position of the dot
+	// IsCall marks a method call on the value, (expr).name(args), as SQL
+	// Server writes on xml values: (SELECT ... FOR XML PATH(''), TYPE).value(
+	// '.', 'NVARCHAR(MAX)'). Field is the method name and Args its arguments.
+	IsCall bool
+	Args   []Expression
+}
+
+func (f *FieldAccessExpression) expressionNode() {}
+
+// TokenLiteral returns the field-selection operator.
+func (f FieldAccessExpression) TokenLiteral() string { return "." }
+
+// Children exposes the composite value for AST traversal.
+func (f FieldAccessExpression) Children() []Node {
+	if f.Expr == nil {
+		return nil
+	}
+	nodes := make([]Node, 0, 1+len(f.Args))
+	nodes = append(nodes, f.Expr)
+	for _, a := range f.Args {
+		if a != nil {
+			nodes = append(nodes, a)
+		}
+	}
+	return nodes
 }
 
 // AnyExpression represents expr op ANY (subquery)
@@ -449,9 +531,23 @@ type BinaryExpression struct {
 	Left     Expression
 	Operator string
 	Right    Expression
-	Not      bool                  // For NOT (expr)
-	CustomOp *CustomBinaryOperator // For PostgreSQL custom operators
-	Pos      models.Location       // Source position of the operator (1-based line and column)
+	Not      bool // For NOT (expr)
+	// PipesOr records that an Operator "OR" was spelled || in the source
+	// (MySQL / MariaDB, where || is logical OR unless PIPES_AS_CONCAT is set;
+	// #781). Analysis code sees a plain OR; SQL() writes || back so that
+	// formatting does not change the meaning for servers running with
+	// PIPES_AS_CONCAT. Code that emits SQL for a dialect where || is
+	// concatenation must clear it first (the transpiler does).
+	PipesOr bool
+	// BitwiseXor records that an Operator "^" is bitwise XOR (MySQL,
+	// MariaDB, SQL Server) rather than exponentiation (PostgreSQL), so code
+	// that emits SQL for another dialect can keep its meaning; the
+	// transpiler rewrites it for the target.
+	BitwiseXor bool
+	CustomOp   *CustomBinaryOperator // For PostgreSQL custom operators
+	// Extras holds the optional pattern ESCAPE clause.
+	Extras *BinaryExtras
+	Pos    models.Location // Source position of the operator (1-based line and column)
 }
 
 func (b *BinaryExpression) expressionNode() {}
@@ -470,6 +566,9 @@ func (b BinaryExpression) Children() []Node {
 	}
 	if b.Right != nil {
 		nodes = append(nodes, b.Right)
+	}
+	if b.DialectExtras().Escape != nil {
+		nodes = append(nodes, b.DialectExtras().Escape)
 	}
 	return nodes
 }
@@ -504,6 +603,13 @@ func (t TupleExpression) Children() []Node     { return nodifyExpressions(t.Expr
 type ArrayConstructorExpression struct {
 	Elements []Expression     // Elements inside ARRAY[...]
 	Subquery *SelectStatement // For ARRAY(SELECT ...) syntax (optional)
+	// Bracket reports a bare bracket literal [1, 2] (ClickHouse, Snowflake,
+	// and nested PostgreSQL ARRAY[[1, 2], [3, 4]] rows); SQL() then omits the
+	// ARRAY keyword.
+	Bracket bool
+	// Query is the body of ARRAY(<query>) when it is not a plain SELECT,
+	// e.g. ARRAY(SELECT 1 UNION SELECT 2); Subquery is nil then.
+	Query Statement
 }
 
 func (a *ArrayConstructorExpression) expressionNode()     {}
@@ -511,6 +617,9 @@ func (a ArrayConstructorExpression) TokenLiteral() string { return "ARRAY" }
 func (a ArrayConstructorExpression) Children() []Node {
 	if a.Subquery != nil {
 		return []Node{a.Subquery}
+	}
+	if a.Query != nil {
+		return append(nodifyExpressions(a.Elements), a.Query)
 	}
 	return nodifyExpressions(a.Elements)
 }
@@ -597,6 +706,9 @@ type CastExpression struct {
 	Expr Expression
 	Type string
 	Try  bool
+	// TypeAsString reports the ClickHouse form CAST(expr, 'Type'), where the
+	// target type is a string argument; Type holds its unquoted value.
+	TypeAsString bool
 }
 
 func (c *CastExpression) expressionNode() {}
@@ -617,6 +729,9 @@ func (c CastExpression) Children() []Node {
 type AliasedExpression struct {
 	Expr  Expression
 	Alias string
+	// AliasQuote records the delimiters the source wrote around Alias when
+	// they must be kept (see NameQuote).
+	AliasQuote NameQuote
 }
 
 func (a *AliasedExpression) expressionNode()     {}
@@ -680,18 +795,36 @@ func (s SubstringExpression) Children() []Node {
 }
 
 // IntervalExpression represents INTERVAL 'value' for date/time arithmetic
-// Examples: INTERVAL '1 day', INTERVAL '2 hours', INTERVAL '1 year 2 months'
+// Examples: INTERVAL '1 day', INTERVAL '2 hours', INTERVAL '1 year 2 months',
+// and the ANSI qualified forms INTERVAL '1' DAY, INTERVAL '1-2' YEAR TO MONTH.
 type IntervalExpression struct {
 	Value string // The interval specification string (e.g., '1 day', '2 hours')
+	// Qualifier is the ANSI interval qualifier written after the quoted value,
+	// upper-cased, e.g. "DAY", "YEAR TO MONTH", or a MySQL unit such as
+	// "YEAR_MONTH". Empty for INTERVAL '1 day' and for the MySQL numeric form
+	// INTERVAL 30 DAY, whose unit stays in Value.
+	Qualifier string
+	// ValueExpr is the unquoted value of INTERVAL <expr> <unit> (MySQL,
+	// MariaDB, ClickHouse, Oracle): INTERVAL 30 DAY, INTERVAL n DAY,
+	// INTERVAL -1 HOUR. When it is set, Unit holds the upper-cased unit, Value
+	// keeps the legacy "<expr> <UNIT>" text, and SQL() writes the value
+	// unquoted so the output parses in those dialects.
+	ValueExpr Expression
+	// Unit is the unit after an unquoted ValueExpr (DAY, YEAR_MONTH).
+	Unit string
 }
 
 func (i *IntervalExpression) expressionNode()     {}
 func (i IntervalExpression) TokenLiteral() string { return "INTERVAL" }
 
-// Children implements Node. IntervalExpression stores its value as a raw
-// string (not an Expression), so it has no child nodes. Returns nil for
-// consistency with other leaf nodes.
-func (i IntervalExpression) Children() []Node { return nil }
+// Children implements Node and returns the unquoted value expression, if
+// any; a quoted INTERVAL '1 day' has no child nodes.
+func (i IntervalExpression) Children() []Node {
+	if i.ValueExpr == nil {
+		return nil
+	}
+	return []Node{i.ValueExpr}
+}
 
 // ArraySubscriptExpression represents array element access syntax.
 // Supports single and multi-dimensional array subscripting.

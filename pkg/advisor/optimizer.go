@@ -222,7 +222,7 @@ func statementComplexity(stmt ast.Statement) int {
 
 		// Subqueries in FROM
 		for _, from := range s.From {
-			if from.Subquery != nil {
+			if from.Subquery != nil || from.SetSubquery != nil {
 				score += 2
 			}
 		}
@@ -282,6 +282,10 @@ func countSubqueries(expr ast.Expression) int {
 	case *ast.BinaryExpression:
 		count += countSubqueries(e.Left)
 		count += countSubqueries(e.Right)
+	case *ast.ParenthesizedExpression:
+		count += countSubqueries(e.Expr)
+	case *ast.FieldAccessExpression:
+		count += countSubqueries(e.Expr)
 	}
 
 	return count

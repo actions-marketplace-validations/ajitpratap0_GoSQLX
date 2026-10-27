@@ -15,18 +15,34 @@
 package cmd
 
 import (
+	"errors"
+
 	"github.com/spf13/cobra"
 
 	"github.com/ajitpratap0/GoSQLX/cmd/gosqlx/internal/actioncmd"
 	"github.com/ajitpratap0/GoSQLX/cmd/gosqlx/internal/cmdutil"
 	"github.com/ajitpratap0/GoSQLX/cmd/gosqlx/internal/lspcmd"
 	"github.com/ajitpratap0/GoSQLX/cmd/gosqlx/internal/optimizecmd"
+	"github.com/ajitpratap0/GoSQLX/pkg/gosqlx"
 )
 
 // Version is the current version of gosqlx CLI.
 //
 // This version tracks feature releases and compatibility.
 // Format: MAJOR.MINOR.PATCH (Semantic Versioning 2.0.0)
+//
+// Version 1.16.0 includes:
+//   - SQL syntax highlighting (pkg/highlight) for API, CLI (gosqlx highlight), LSP, WASM and playground
+//   - Dialect-aware LSP (diagnostics, formatting, completion, didChangeConfiguration)
+//   - --dialect on parse, format, analyze and lint; one list of 11 dialect names everywhere
+//   - Hardened gosqlx-mcp HTTP server, ChatGPT app support and a Claude Code plugin
+//   - Editor-accurate positions (a tab is one column) and MySQL/MariaDB || as logical OR
+//   - October 2026 performance audit (zero-copy tokens, fewer allocations) and correctness sweep
+//
+// Version 1.15.0 includes:
+//   - ParseTree opaque Tree API with typed walkers
+//   - ClickHouse dialect: 83/83 QA pass
+//   - Oracle gaps and architect-review correctness sweeps
 //
 // Version 1.14.0 includes:
 //   - Dialect-aware SQL formatting (TOP/FETCH FIRST/LIMIT per dialect)
@@ -43,7 +59,7 @@ import (
 //   - ClickHouse SQL dialect support (PREWHERE, FINAL, GLOBAL IN)
 //   - LSP semantic tokens + diagnostic debouncing
 //   - Parser API consolidation (ParseFromModelTokens canonical)
-var Version = "1.14.0"
+var Version = gosqlx.Version
 
 var (
 	// verbose enables detailed output for debugging and troubleshooting.
@@ -131,7 +147,6 @@ Key features:
 • CI/CD integration with proper exit codes
 
 Performance: 1.5M+ operations/second sustained, 1.97M peak. 100-1000x faster than competitors.`,
-	Version: "1.14.0",
 }
 
 // Execute adds all child commands to the root command and sets flags appropriately.
@@ -162,6 +177,19 @@ func Execute() error {
 	return rootCmd.Execute()
 }
 
+// silentError is a failure whose exit status matters but whose message the
+// user asked not to see (validate --quiet).
+type silentError struct{ error }
+
+func (e silentError) Unwrap() error { return e.error }
+
+// IsSilentError reports whether err must be turned into an exit status
+// without printing anything (the caller prints every other error once).
+func IsSilentError(err error) bool {
+	var s silentError
+	return errors.As(err, &s)
+}
+
 // init initializes the root command and registers global flags.
 //
 // This function is called automatically during package initialization.
@@ -175,6 +203,21 @@ func Execute() error {
 // Persistent flags are available to the command and all its children,
 // enabling consistent behavior across all subcommands.
 func init() {
+	// Report the Version variable from --version so release builds can set it
+	// with -ldflags "-X github.com/ajitpratap0/GoSQLX/cmd/gosqlx/cmd.Version=<tag>".
+	// A plain `go build` reports the library's gosqlx.Version, so the CLI and
+	// the library (and the LSP, which reports gosqlx.Version) cannot drift.
+	rootCmd.Version = Version
+
+	// Errors are returned to main, which prints each one exactly once, so
+	// cobra must not print them as well. Usage is printed for flag and
+	// argument errors (cobra validates those before this hook runs) but not
+	// for failures of the work itself, e.g. a syntax error in the input.
+	rootCmd.SilenceErrors = true
+	rootCmd.PersistentPreRun = func(cmd *cobra.Command, _ []string) {
+		cmd.SilenceUsage = true
+	}
+
 	// Global flags available to all subcommands
 	rootCmd.PersistentFlags().BoolVarP(&verbose, "verbose", "v", false, "enable verbose output")
 	rootCmd.PersistentFlags().StringVarP(&outputFile, "output", "o", "", "output file (default: stdout)")

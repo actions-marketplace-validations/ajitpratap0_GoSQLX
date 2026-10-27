@@ -194,6 +194,9 @@ func (v *Validator) validateSelect(s *ast.SelectStatement) []ValidationError {
 		if join.Condition != nil {
 			errors = append(errors, v.validateExpressionColumns(join.Condition, tableMap)...)
 		}
+		for _, u := range join.Using {
+			errors = append(errors, v.validateExpressionColumns(u, tableMap)...)
+		}
 	}
 
 	// Validate column references in GROUP BY
@@ -283,6 +286,26 @@ func (v *Validator) validateUpdate(s *ast.UpdateStatement) []ValidationError {
 		tableMap[s.Alias] = tableName
 	} else {
 		tableMap[tableName] = tableName
+	}
+
+	// UPDATE ... FROM: check the extra tables exist and make their names and
+	// aliases resolvable, as validateSelect does for its FROM list.
+	for _, ref := range s.From {
+		if ref.Name == "" {
+			continue // subquery, skip
+		}
+		if _, ok := v.Schema.GetTable(ref.Name); !ok {
+			errors = append(errors, ValidationError{
+				Message:    fmt.Sprintf("table %q does not exist in schema", ref.Name),
+				Severity:   "error",
+				Suggestion: v.suggestTable(ref.Name),
+			})
+		}
+		if ref.Alias != "" {
+			tableMap[ref.Alias] = ref.Name
+		} else {
+			tableMap[ref.Name] = ref.Name
+		}
 	}
 
 	// Validate SET column names
@@ -385,6 +408,11 @@ func (v *Validator) validateExpressionColumns(expr ast.Expression, tableMap map[
 		errors = append(errors, v.validateExpressionColumns(e.Right, tableMap)...)
 
 	case *ast.UnaryExpression:
+		errors = append(errors, v.validateExpressionColumns(e.Expr, tableMap)...)
+	case *ast.ParenthesizedExpression:
+		errors = append(errors, v.validateExpressionColumns(e.Expr, tableMap)...)
+
+	case *ast.FieldAccessExpression:
 		errors = append(errors, v.validateExpressionColumns(e.Expr, tableMap)...)
 
 	case *ast.FunctionCall:
@@ -626,6 +654,10 @@ func extractExprPos(expr ast.Expression) (line, column int) {
 	case *ast.BinaryExpression:
 		return e.Pos.Line, e.Pos.Column
 	case *ast.UnaryExpression:
+		return e.Pos.Line, e.Pos.Column
+	case *ast.ParenthesizedExpression:
+		return e.Pos.Line, e.Pos.Column
+	case *ast.FieldAccessExpression:
 		return e.Pos.Line, e.Pos.Column
 	default:
 		return 0, 0

@@ -14,6 +14,8 @@
 
 package ast
 
+import "github.com/ajitpratap0/GoSQLX/pkg/models"
+
 // GetInsertStatement gets an InsertStatement from the pool
 func GetInsertStatement() *InsertStatement {
 	return insertStmtPool.Get().(*InsertStatement)
@@ -31,6 +33,13 @@ func GetInsertStatement() *InsertStatement {
 //   - OnConflict.Target, OnConflict.Action.DoUpdate (Column, Value), OnConflict.Action.Where
 //   - OnDuplicateKey.Updates (Column, Value)
 func PutInsertStatement(stmt *InsertStatement) {
+	releaseInsertStatement(stmt, releaseAll)
+}
+
+// releaseInsertStatement implements PutInsertStatement. With releaseDrawn
+// (ReleaseAST) the walk and field reset are the same, but the statement
+// itself, which the parser never draws from the pool, is left to the GC.
+func releaseInsertStatement(stmt *InsertStatement, mode releaseMode) {
 	if stmt == nil {
 		return
 	}
@@ -41,9 +50,9 @@ func PutInsertStatement(stmt *InsertStatement) {
 			if cte == nil {
 				continue
 			}
-			releaseStatement(cte.Statement)
+			releaseStatement(cte.Statement, mode)
 			cte.Statement = nil
-			PutExpression(cte.ScalarExpr)
+			releaseExpression(cte.ScalarExpr, mode)
 			cte.ScalarExpr = nil
 		}
 		stmt.With.CTEs = nil
@@ -52,14 +61,14 @@ func PutInsertStatement(stmt *InsertStatement) {
 
 	// ── Column list ───────────────────────────────────────────────────
 	for i := range stmt.Columns {
-		PutExpression(stmt.Columns[i])
+		releaseExpression(stmt.Columns[i], mode)
 		stmt.Columns[i] = nil
 	}
 	stmt.Columns = stmt.Columns[:0]
 
 	// ── OUTPUT clause (SQL Server) ────────────────────────────────────
 	for i := range stmt.Output {
-		PutExpression(stmt.Output[i])
+		releaseExpression(stmt.Output[i], mode)
 		stmt.Output[i] = nil
 	}
 	stmt.Output = stmt.Output[:0]
@@ -67,7 +76,7 @@ func PutInsertStatement(stmt *InsertStatement) {
 	// ── VALUES (multi-row) ────────────────────────────────────────────
 	for i := range stmt.Values {
 		for j := range stmt.Values[i] {
-			PutExpression(stmt.Values[i][j])
+			releaseExpression(stmt.Values[i][j], mode)
 			stmt.Values[i][j] = nil
 		}
 		stmt.Values[i] = stmt.Values[i][:0]
@@ -77,13 +86,13 @@ func PutInsertStatement(stmt *InsertStatement) {
 	// ── Query (INSERT ... SELECT) ─────────────────────────────────────
 	if stmt.Query != nil {
 		// Query is a QueryExpression (Statement); dispatch via releaseStatement.
-		releaseStatement(stmt.Query)
+		releaseStatement(stmt.Query, mode)
 		stmt.Query = nil
 	}
 
 	// ── RETURNING ──────────────────────────────────────────────────────
 	for i := range stmt.Returning {
-		PutExpression(stmt.Returning[i])
+		releaseExpression(stmt.Returning[i], mode)
 		stmt.Returning[i] = nil
 	}
 	stmt.Returning = stmt.Returning[:0]
@@ -91,27 +100,29 @@ func PutInsertStatement(stmt *InsertStatement) {
 	// ── ON CONFLICT (PostgreSQL) ──────────────────────────────────────
 	if stmt.OnConflict != nil {
 		for i := range stmt.OnConflict.Target {
-			PutExpression(stmt.OnConflict.Target[i])
+			releaseExpression(stmt.OnConflict.Target[i], mode)
 			stmt.OnConflict.Target[i] = nil
 		}
 		stmt.OnConflict.Target = nil
 		for i := range stmt.OnConflict.Action.DoUpdate {
-			PutExpression(stmt.OnConflict.Action.DoUpdate[i].Column)
-			PutExpression(stmt.OnConflict.Action.DoUpdate[i].Value)
+			releaseExpression(stmt.OnConflict.Action.DoUpdate[i].Column, mode)
+			releaseExpression(stmt.OnConflict.Action.DoUpdate[i].Value, mode)
 			stmt.OnConflict.Action.DoUpdate[i].Column = nil
 			stmt.OnConflict.Action.DoUpdate[i].Value = nil
 		}
 		stmt.OnConflict.Action.DoUpdate = nil
-		PutExpression(stmt.OnConflict.Action.Where)
+		releaseExpression(stmt.OnConflict.Action.Where, mode)
 		stmt.OnConflict.Action.Where = nil
+		releaseExpression(stmt.OnConflict.TargetWhere, mode)
+		stmt.OnConflict.TargetWhere = nil
 		stmt.OnConflict = nil
 	}
 
 	// ── ON DUPLICATE KEY UPDATE (MySQL) ───────────────────────────────
 	if stmt.OnDuplicateKey != nil {
 		for i := range stmt.OnDuplicateKey.Updates {
-			PutExpression(stmt.OnDuplicateKey.Updates[i].Column)
-			PutExpression(stmt.OnDuplicateKey.Updates[i].Value)
+			releaseExpression(stmt.OnDuplicateKey.Updates[i].Column, mode)
+			releaseExpression(stmt.OnDuplicateKey.Updates[i].Value, mode)
 			stmt.OnDuplicateKey.Updates[i].Column = nil
 			stmt.OnDuplicateKey.Updates[i].Value = nil
 		}
@@ -120,9 +131,18 @@ func PutInsertStatement(stmt *InsertStatement) {
 	}
 
 	stmt.TableName = ""
+	stmt.Pos = models.Location{}
+	stmt.DefaultValues = false
+	stmt.SetSyntax = false
+	if stmt.Extras != nil {
+		releaseInsertDialectFields(stmt.Extras, mode)
+		stmt.Extras = nil
+	}
 
 	// Return to pool
-	insertStmtPool.Put(stmt)
+	if mode == releaseAll {
+		insertStmtPool.Put(stmt)
+	}
 }
 
 // GetUpdateStatement gets an UpdateStatement from the pool
@@ -139,6 +159,13 @@ func GetUpdateStatement() *UpdateStatement {
 //   - Where
 //   - Returning
 func PutUpdateStatement(stmt *UpdateStatement) {
+	releaseUpdateStatement(stmt, releaseAll)
+}
+
+// releaseUpdateStatement implements PutUpdateStatement. With releaseDrawn
+// (ReleaseAST) the walk and field reset are the same, but the statement
+// itself, which the parser never draws from the pool, is left to the GC.
+func releaseUpdateStatement(stmt *UpdateStatement, mode releaseMode) {
 	if stmt == nil {
 		return
 	}
@@ -149,9 +176,9 @@ func PutUpdateStatement(stmt *UpdateStatement) {
 			if cte == nil {
 				continue
 			}
-			releaseStatement(cte.Statement)
+			releaseStatement(cte.Statement, mode)
 			cte.Statement = nil
-			PutExpression(cte.ScalarExpr)
+			releaseExpression(cte.ScalarExpr, mode)
 			cte.ScalarExpr = nil
 		}
 		stmt.With.CTEs = nil
@@ -160,8 +187,8 @@ func PutUpdateStatement(stmt *UpdateStatement) {
 
 	// ── SET assignments ───────────────────────────────────────────────
 	for i := range stmt.Assignments {
-		PutExpression(stmt.Assignments[i].Column)
-		PutExpression(stmt.Assignments[i].Value)
+		releaseExpression(stmt.Assignments[i].Column, mode)
+		releaseExpression(stmt.Assignments[i].Value, mode)
 		stmt.Assignments[i].Column = nil
 		stmt.Assignments[i].Value = nil
 	}
@@ -169,17 +196,17 @@ func PutUpdateStatement(stmt *UpdateStatement) {
 
 	// ── FROM table references ─────────────────────────────────────────
 	for i := range stmt.From {
-		releaseTableReference(&stmt.From[i])
+		releaseTableReference(&stmt.From[i], mode)
 	}
 	stmt.From = stmt.From[:0]
 
 	// ── WHERE ──────────────────────────────────────────────────────────
-	PutExpression(stmt.Where)
+	releaseExpression(stmt.Where, mode)
 	stmt.Where = nil
 
 	// ── RETURNING ──────────────────────────────────────────────────────
 	for i := range stmt.Returning {
-		PutExpression(stmt.Returning[i])
+		releaseExpression(stmt.Returning[i], mode)
 		stmt.Returning[i] = nil
 	}
 	stmt.Returning = stmt.Returning[:0]
@@ -187,9 +214,17 @@ func PutUpdateStatement(stmt *UpdateStatement) {
 	// ── Scalars ────────────────────────────────────────────────────────
 	stmt.TableName = ""
 	stmt.Alias = ""
+	stmt.Pos = models.Location{}
+	stmt.TableNameQuote, stmt.AliasQuote = 0, 0
+	if stmt.Extras != nil {
+		releaseDMLTargetFields(stmt.Extras, mode)
+		stmt.Extras = nil
+	}
 
 	// Return to pool
-	updateStmtPool.Put(stmt)
+	if mode == releaseAll {
+		updateStmtPool.Put(stmt)
+	}
 }
 
 // GetDeleteStatement gets a DeleteStatement from the pool
@@ -205,6 +240,13 @@ func GetDeleteStatement() *DeleteStatement {
 //   - Where
 //   - Returning
 func PutDeleteStatement(stmt *DeleteStatement) {
+	releaseDeleteStatement(stmt, releaseAll)
+}
+
+// releaseDeleteStatement implements PutDeleteStatement. With releaseDrawn
+// (ReleaseAST) the walk and field reset are the same, but the statement
+// itself, which the parser never draws from the pool, is left to the GC.
+func releaseDeleteStatement(stmt *DeleteStatement, mode releaseMode) {
 	if stmt == nil {
 		return
 	}
@@ -215,9 +257,9 @@ func PutDeleteStatement(stmt *DeleteStatement) {
 			if cte == nil {
 				continue
 			}
-			releaseStatement(cte.Statement)
+			releaseStatement(cte.Statement, mode)
 			cte.Statement = nil
-			PutExpression(cte.ScalarExpr)
+			releaseExpression(cte.ScalarExpr, mode)
 			cte.ScalarExpr = nil
 		}
 		stmt.With.CTEs = nil
@@ -226,17 +268,21 @@ func PutDeleteStatement(stmt *DeleteStatement) {
 
 	// ── USING table references (PostgreSQL) ───────────────────────────
 	for i := range stmt.Using {
-		releaseTableReference(&stmt.Using[i])
+		releaseTableReference(&stmt.Using[i], mode)
 	}
 	stmt.Using = stmt.Using[:0]
 
+	// ── BEFORE SYSTEM_TIME (MariaDB DELETE HISTORY) ───────────────────
+	releaseExpression(stmt.BeforeSystemTime, mode)
+	stmt.BeforeSystemTime = nil
+
 	// ── WHERE ──────────────────────────────────────────────────────────
-	PutExpression(stmt.Where)
+	releaseExpression(stmt.Where, mode)
 	stmt.Where = nil
 
 	// ── RETURNING ──────────────────────────────────────────────────────
 	for i := range stmt.Returning {
-		PutExpression(stmt.Returning[i])
+		releaseExpression(stmt.Returning[i], mode)
 		stmt.Returning[i] = nil
 	}
 	stmt.Returning = stmt.Returning[:0]
@@ -244,9 +290,21 @@ func PutDeleteStatement(stmt *DeleteStatement) {
 	// ── Scalars ────────────────────────────────────────────────────────
 	stmt.TableName = ""
 	stmt.Alias = ""
+	stmt.Pos = models.Location{}
+	for i := range stmt.From {
+		releaseTableReference(&stmt.From[i], mode)
+	}
+	stmt.From = nil
+	stmt.TableNameQuote, stmt.AliasQuote = 0, 0
+	if stmt.Extras != nil {
+		releaseDMLTargetFields(stmt.Extras, mode)
+		stmt.Extras = nil
+	}
 
 	// Return to pool
-	deleteStmtPool.Put(stmt)
+	if mode == releaseAll {
+		deleteStmtPool.Put(stmt)
+	}
 }
 
 // GetSelectStatement gets a SelectStatement from the pool
@@ -270,7 +328,7 @@ func GetSelectStatement() *SelectStatement {
 //   - DistinctOnColumns
 //   - Columns
 //   - From (TableReference.Subquery, TableFunc, Pivot.AggregateFunction, MatchRecognize)
-//   - Joins (Left/Right TableRefs, Condition)
+//   - Joins (Right TableRef, Condition; Left is a non-owning copy, never released)
 //   - ArrayJoin (element Exprs)
 //   - PrewhereClause
 //   - Sample (no Expressions, but zeroed for hygiene)
@@ -282,8 +340,16 @@ func GetSelectStatement() *SelectStatement {
 //   - Windows (PartitionBy + OrderBy expressions + FrameClause bounds)
 //   - OrderBy
 //   - Fetch / For (no Expression children, just zero)
+//   - Settings (QuerySetting.Value)
 //   - Limit / Offset (*int — no release needed)
 func PutSelectStatement(stmt *SelectStatement) {
+	releaseSelectStatement(stmt, releaseAll)
+}
+
+// releaseSelectStatement implements PutSelectStatement. With releaseDrawn
+// (ReleaseAST) the walk and field reset are the same, but the statement
+// itself, which the parser never draws from the pool, is left to the GC.
+func releaseSelectStatement(stmt *SelectStatement, mode releaseMode) {
 	if stmt == nil {
 		return
 	}
@@ -294,9 +360,9 @@ func PutSelectStatement(stmt *SelectStatement) {
 			if cte == nil {
 				continue
 			}
-			releaseStatement(cte.Statement)
+			releaseStatement(cte.Statement, mode)
 			cte.Statement = nil
-			PutExpression(cte.ScalarExpr)
+			releaseExpression(cte.ScalarExpr, mode)
 			cte.ScalarExpr = nil
 		}
 		stmt.With.CTEs = nil
@@ -305,45 +371,54 @@ func PutSelectStatement(stmt *SelectStatement) {
 
 	// ── TOP clause ─────────────────────────────────────────────────────
 	if stmt.Top != nil {
-		PutExpression(stmt.Top.Count)
+		releaseExpression(stmt.Top.Count, mode)
 		stmt.Top.Count = nil
 		stmt.Top = nil
 	}
 
 	// ── DISTINCT ON columns ────────────────────────────────────────────
 	for i := range stmt.DistinctOnColumns {
-		PutExpression(stmt.DistinctOnColumns[i])
+		releaseExpression(stmt.DistinctOnColumns[i], mode)
 		stmt.DistinctOnColumns[i] = nil
 	}
 	stmt.DistinctOnColumns = stmt.DistinctOnColumns[:0]
 
 	// ── SELECT list columns ────────────────────────────────────────────
 	for i := range stmt.Columns {
-		PutExpression(stmt.Columns[i])
+		releaseExpression(stmt.Columns[i], mode)
 		stmt.Columns[i] = nil
 	}
 	stmt.Columns = stmt.Columns[:0]
 
 	// ── FROM table references (Subquery, TableFunc, Pivot, MatchRecognize) ─
 	for i := range stmt.From {
-		releaseTableReference(&stmt.From[i])
+		releaseTableReference(&stmt.From[i], mode)
 	}
 	stmt.From = stmt.From[:0]
 
 	// ── JOINs ──────────────────────────────────────────────────────────
+	// Left is never released: the parser builds Joins[0].Left as a value
+	// copy of From[0] (sharing its Subquery/TableFunc/Pivot/TimeTravel/
+	// MatchRecognize pointers) and later Lefts as synthetic name-only
+	// references, so releasing it would Put the derived-table subquery
+	// twice. Right, Condition and Using are uniquely owned. Zeroing the whole
+	// JoinClause also clears Pos and drops the Left copy's pointers so the
+	// pooled statement does not retain them.
 	for i := range stmt.Joins {
-		releaseTableReference(&stmt.Joins[i].Left)
-		releaseTableReference(&stmt.Joins[i].Right)
-		PutExpression(stmt.Joins[i].Condition)
-		stmt.Joins[i].Condition = nil
-		stmt.Joins[i].Type = ""
+		releaseTableReference(&stmt.Joins[i].Right, mode)
+		releaseExpression(stmt.Joins[i].Condition, mode)
+		releaseExpression(stmt.Joins[i].MatchCondition, mode)
+		for _, u := range stmt.Joins[i].Using {
+			releaseExpression(u, mode)
+		}
+		stmt.Joins[i] = JoinClause{}
 	}
 	stmt.Joins = stmt.Joins[:0]
 
 	// ── ARRAY JOIN (ClickHouse) ────────────────────────────────────────
 	if stmt.ArrayJoin != nil {
 		for i := range stmt.ArrayJoin.Elements {
-			PutExpression(stmt.ArrayJoin.Elements[i].Expr)
+			releaseExpression(stmt.ArrayJoin.Elements[i].Expr, mode)
 			stmt.ArrayJoin.Elements[i].Expr = nil
 			stmt.ArrayJoin.Elements[i].Alias = ""
 		}
@@ -352,20 +427,20 @@ func PutSelectStatement(stmt *SelectStatement) {
 	}
 
 	// ── PREWHERE / WHERE / HAVING / QUALIFY / START WITH ───────────────
-	PutExpression(stmt.PrewhereClause)
+	releaseExpression(stmt.PrewhereClause, mode)
 	stmt.PrewhereClause = nil
-	PutExpression(stmt.Where)
+	releaseExpression(stmt.Where, mode)
 	stmt.Where = nil
-	PutExpression(stmt.Having)
+	releaseExpression(stmt.Having, mode)
 	stmt.Having = nil
-	PutExpression(stmt.Qualify)
+	releaseExpression(stmt.Qualify, mode)
 	stmt.Qualify = nil
-	PutExpression(stmt.StartWith)
+	releaseExpression(stmt.StartWith, mode)
 	stmt.StartWith = nil
 
 	// ── CONNECT BY ─────────────────────────────────────────────────────
 	if stmt.ConnectBy != nil {
-		PutExpression(stmt.ConnectBy.Condition)
+		releaseExpression(stmt.ConnectBy.Condition, mode)
 		stmt.ConnectBy.Condition = nil
 		stmt.ConnectBy = nil
 	}
@@ -375,7 +450,7 @@ func PutSelectStatement(stmt *SelectStatement) {
 
 	// ── GROUP BY ───────────────────────────────────────────────────────
 	for i := range stmt.GroupBy {
-		PutExpression(stmt.GroupBy[i])
+		releaseExpression(stmt.GroupBy[i], mode)
 		stmt.GroupBy[i] = nil
 	}
 	stmt.GroupBy = stmt.GroupBy[:0]
@@ -384,33 +459,42 @@ func PutSelectStatement(stmt *SelectStatement) {
 	for i := range stmt.Windows {
 		w := &stmt.Windows[i]
 		for j := range w.PartitionBy {
-			PutExpression(w.PartitionBy[j])
+			releaseExpression(w.PartitionBy[j], mode)
 			w.PartitionBy[j] = nil
 		}
 		w.PartitionBy = w.PartitionBy[:0]
 		for j := range w.OrderBy {
-			PutExpression(w.OrderBy[j].Expression)
+			releaseExpression(w.OrderBy[j].Expression, mode)
 			w.OrderBy[j].Expression = nil
 		}
 		w.OrderBy = w.OrderBy[:0]
 		if w.FrameClause != nil {
-			PutExpression(w.FrameClause.Start.Value)
+			releaseExpression(w.FrameClause.Start.Value, mode)
 			w.FrameClause.Start.Value = nil
 			if w.FrameClause.End != nil {
-				PutExpression(w.FrameClause.End.Value)
+				releaseExpression(w.FrameClause.End.Value, mode)
 				w.FrameClause.End.Value = nil
 				w.FrameClause.End = nil
 			}
 			w.FrameClause = nil
 		}
 		w.Name = ""
+		w.BaseWindow = ""
+		w.NameQuote = 0
+		w.BaseWindowQuote = 0
 	}
 	stmt.Windows = stmt.Windows[:0]
 
 	// ── ORDER BY ───────────────────────────────────────────────────────
 	for i := range stmt.OrderBy {
-		PutExpression(stmt.OrderBy[i].Expression)
+		releaseExpression(stmt.OrderBy[i].Expression, mode)
 		stmt.OrderBy[i].Expression = nil
+		if wf := stmt.OrderBy[i].WithFill; wf != nil {
+			releaseExpression(wf.From, mode)
+			releaseExpression(wf.To, mode)
+			releaseExpression(wf.Step, mode)
+			stmt.OrderBy[i].WithFill = nil
+		}
 	}
 	stmt.OrderBy = stmt.OrderBy[:0]
 
@@ -418,40 +502,70 @@ func PutSelectStatement(stmt *SelectStatement) {
 	stmt.Limit = nil
 	stmt.Offset = nil
 
-	// ── FETCH / FOR (no Expression children) ───────────────────────────
+	// ── FETCH / FOR ────────────────────────────────────────────────────
+	if stmt.Fetch != nil {
+		releaseExpression(stmt.Fetch.FetchExpr, mode)
+	}
 	stmt.Fetch = nil
+	if stmt.For != nil {
+		releaseExpression(stmt.For.Wait, mode)
+	}
 	stmt.For = nil
+
+	// ── INTO, LIMIT BY, FOR JSON/XML, OPTION, ... (select_ext.go) ──────
+	releaseSelectExt(stmt, mode)
+
+	// ── ClickHouse SETTINGS ────────────────────────────────────────────
+	for i := range stmt.Settings {
+		releaseExpression(stmt.Settings[i].Value, mode)
+		stmt.Settings[i] = QuerySetting{}
+	}
+	stmt.Settings = stmt.Settings[:0]
 
 	// ── Scalars ────────────────────────────────────────────────────────
 	stmt.TableName = ""
 	stmt.Distinct = false
+	stmt.Pos = models.Location{}
 
 	// Return to pool
-	selectStmtPool.Put(stmt)
+	if mode == releaseAll {
+		selectStmtPool.Put(stmt)
+	}
 }
 
 // releaseTableReference releases all pooled Expression/Statement references
 // reachable from a TableReference. Zero-copies the TableReference back to a
 // clean state suitable for pool reuse.
-func releaseTableReference(tr *TableReference) {
+func releaseTableReference(tr *TableReference, mode releaseMode) {
 	if tr == nil {
 		return
 	}
 	// Subquery is itself a *SelectStatement — recurse through the statement
 	// dispatcher to release every nested pool reference.
 	if tr.Subquery != nil {
-		PutSelectStatement(tr.Subquery)
+		releaseSelectStatement(tr.Subquery, mode)
 		tr.Subquery = nil
+	}
+	// SetSubquery is a set-operation body: release its operands.
+	if tr.SetSubquery != nil {
+		releaseSetOperationOperands(tr.SetSubquery, mode)
+		tr.SetSubquery = nil
 	}
 	// TableFunc is a *FunctionCall — release as expression.
 	if tr.TableFunc != nil {
-		PutExpression(tr.TableFunc)
+		releaseExpression(tr.TableFunc, mode)
 		tr.TableFunc = nil
 	}
-	// Pivot.AggregateFunction is an Expression.
+	// Pivot.AggregateFunction and ExtraAggregates hold Expressions.
 	if tr.Pivot != nil {
-		PutExpression(tr.Pivot.AggregateFunction)
+		releasePivotExtensions(tr.Pivot, mode)
+		releaseExpression(tr.Pivot.AggregateFunction, mode)
 		tr.Pivot.AggregateFunction = nil
+		for i := range tr.Pivot.ExtraAggregates {
+			releaseExpression(tr.Pivot.ExtraAggregates[i].Function, mode)
+			tr.Pivot.ExtraAggregates[i].Function = nil
+		}
+		tr.Pivot.ExtraAggregates = nil
 		tr.Pivot = nil
 	}
 	// Unpivot holds only strings — drop the struct.
@@ -460,23 +574,23 @@ func releaseTableReference(tr *TableReference) {
 	if tr.MatchRecognize != nil {
 		mr := tr.MatchRecognize
 		for i := range mr.PartitionBy {
-			PutExpression(mr.PartitionBy[i])
+			releaseExpression(mr.PartitionBy[i], mode)
 			mr.PartitionBy[i] = nil
 		}
 		mr.PartitionBy = mr.PartitionBy[:0]
 		for i := range mr.OrderBy {
-			PutExpression(mr.OrderBy[i].Expression)
+			releaseExpression(mr.OrderBy[i].Expression, mode)
 			mr.OrderBy[i].Expression = nil
 		}
 		mr.OrderBy = mr.OrderBy[:0]
 		for i := range mr.Measures {
-			PutExpression(mr.Measures[i].Expr)
+			releaseExpression(mr.Measures[i].Expr, mode)
 			mr.Measures[i].Expr = nil
 			mr.Measures[i].Alias = ""
 		}
 		mr.Measures = mr.Measures[:0]
 		for i := range mr.Definitions {
-			PutExpression(mr.Definitions[i].Condition)
+			releaseExpression(mr.Definitions[i].Condition, mode)
 			mr.Definitions[i].Condition = nil
 			mr.Definitions[i].Name = ""
 		}
@@ -485,24 +599,73 @@ func releaseTableReference(tr *TableReference) {
 	}
 	// TimeTravel carries Named map of Expressions + Chained clauses.
 	if tr.TimeTravel != nil {
-		releaseTimeTravelClause(tr.TimeTravel)
+		releaseTimeTravelClause(tr.TimeTravel, mode)
 		tr.TimeTravel = nil
 	}
 	// ForSystemTime carries Point/Start/End expressions.
 	if tr.ForSystemTime != nil {
-		PutExpression(tr.ForSystemTime.Point)
-		PutExpression(tr.ForSystemTime.Start)
-		PutExpression(tr.ForSystemTime.End)
+		releaseExpression(tr.ForSystemTime.Point, mode)
+		releaseExpression(tr.ForSystemTime.Start, mode)
+		releaseExpression(tr.ForSystemTime.End, mode)
 		tr.ForSystemTime.Point = nil
 		tr.ForSystemTime.Start = nil
 		tr.ForSystemTime.End = nil
 		tr.ForSystemTime = nil
 	}
+	releaseTableFactorModifiers(tr, mode)
 	tr.Name = ""
 	tr.Alias = ""
+	tr.NameQuote = 0
+	tr.AliasQuote = 0
 	tr.Lateral = false
 	tr.Final = false
 	tr.TableHints = nil
+	tr.WithOrdinality = false
+	tr.ColumnAliases = nil // not pooled: a plain string list
+}
+
+// releaseSetOperationOperands releases the operands of a set operation held by
+// a derived table (TableReference.SetSubquery) and clears its operand links.
+// SetOperation itself is not pooled. Long chains such as a UNION b UNION c are
+// left-deep, so the left spine is walked iteratively; recursion happens only
+// for a Right operand that is itself a set operation, which the parser
+// produces only for a parenthesized operand and so is bounded by
+// MaxRecursionDepth.
+func releaseSetOperationOperands(s *SetOperation, mode releaseMode) {
+	for s != nil {
+		s.Tail.release(mode)
+		s.Tail = nil
+		if right, ok := s.Right.(*SetOperation); ok {
+			releaseSetOperationOperands(right, mode)
+		} else {
+			releaseStatement(s.Right, mode)
+		}
+		s.Right = nil
+		left := s.Left
+		s.Left = nil
+		next, ok := left.(*SetOperation)
+		if !ok {
+			releaseStatement(left, mode)
+			return
+		}
+		s = next
+	}
+}
+
+// releaseValues releases the expressions of a VALUES table constructor (a
+// statement, set operand, CTE body or derived table) and clears its rows.
+// Values itself is not pooled.
+func releaseValues(v *Values, mode releaseMode) {
+	if v == nil {
+		return
+	}
+	for _, row := range v.Rows {
+		for i := range row {
+			releaseExpression(row[i], mode)
+			row[i] = nil
+		}
+	}
+	v.Rows = nil
 }
 
 // ============================================================
@@ -522,6 +685,14 @@ func GetCreateTableStatement() *CreateTableStatement {
 // PutCreateTableStatement returns a CreateTableStatement to the pool.
 // It recursively releases any nested expressions (column defaults, check constraints, etc.).
 func PutCreateTableStatement(stmt *CreateTableStatement) {
+	releaseCreateTableStatement(stmt, releaseAll)
+}
+
+// releaseCreateTableStatement implements PutCreateTableStatement. Under
+// releaseDrawn (ReleaseAST, issue #556) only the drawn node types are
+// returned and the statement itself, which the parser allocates with a plain
+// composite literal, is left to the GC.
+func releaseCreateTableStatement(stmt *CreateTableStatement, mode releaseMode) {
 	if stmt == nil {
 		return
 	}
@@ -529,36 +700,29 @@ func PutCreateTableStatement(stmt *CreateTableStatement) {
 	// Release expressions embedded in column definitions
 	for i := range stmt.Columns {
 		for j := range stmt.Columns[i].Constraints {
-			PutExpression(stmt.Columns[i].Constraints[j].Default)
-			PutExpression(stmt.Columns[i].Constraints[j].Check)
-			stmt.Columns[i].Constraints[j].Default = nil
-			stmt.Columns[i].Constraints[j].Check = nil
-			stmt.Columns[i].Constraints[j].References = nil
+			releaseColumnConstraint(&stmt.Columns[i].Constraints[j], mode)
 		}
 		stmt.Columns[i].Constraints = stmt.Columns[i].Constraints[:0]
 		stmt.Columns[i].Name = ""
 		stmt.Columns[i].Type = ""
+		stmt.Columns[i].NameQuote = 0
 	}
 	stmt.Columns = stmt.Columns[:0]
 
 	// Release expressions in table constraints
 	for i := range stmt.Constraints {
-		PutExpression(stmt.Constraints[i].Check)
-		stmt.Constraints[i].Check = nil
-		stmt.Constraints[i].References = nil
-		stmt.Constraints[i].Name = ""
-		stmt.Constraints[i].Type = ""
-		stmt.Constraints[i].Columns = stmt.Constraints[i].Columns[:0]
+		releaseTableConstraint(&stmt.Constraints[i], mode)
 	}
 	stmt.Constraints = stmt.Constraints[:0]
 
 	// Release expressions in PartitionBy
 	if stmt.PartitionBy != nil {
 		for i, expr := range stmt.PartitionBy.Boundary {
-			PutExpression(expr)
+			releaseExpression(expr, mode)
 			stmt.PartitionBy.Boundary[i] = nil
 		}
 		stmt.PartitionBy.Boundary = stmt.PartitionBy.Boundary[:0]
+		releasePartitionByExtras(stmt.PartitionBy, mode)
 		stmt.PartitionBy.Columns = stmt.PartitionBy.Columns[:0]
 		stmt.PartitionBy.Type = ""
 		stmt.PartitionBy = nil
@@ -567,14 +731,14 @@ func PutCreateTableStatement(stmt *CreateTableStatement) {
 	// Release expressions in PartitionDefinitions
 	for i := range stmt.Partitions {
 		for j, expr := range stmt.Partitions[i].Values {
-			PutExpression(expr)
+			releaseExpression(expr, mode)
 			stmt.Partitions[i].Values[j] = nil
 		}
-		PutExpression(stmt.Partitions[i].LessThan)
-		PutExpression(stmt.Partitions[i].From)
-		PutExpression(stmt.Partitions[i].To)
+		releaseExpression(stmt.Partitions[i].LessThan, mode)
+		releaseExpression(stmt.Partitions[i].From, mode)
+		releaseExpression(stmt.Partitions[i].To, mode)
 		for j, expr := range stmt.Partitions[i].InValues {
-			PutExpression(expr)
+			releaseExpression(expr, mode)
 			stmt.Partitions[i].InValues[j] = nil
 		}
 		stmt.Partitions[i].Values = stmt.Partitions[i].Values[:0]
@@ -583,6 +747,7 @@ func PutCreateTableStatement(stmt *CreateTableStatement) {
 		stmt.Partitions[i].From = nil
 		stmt.Partitions[i].To = nil
 		stmt.Partitions[i].Name = ""
+		stmt.Partitions[i].NameQuote = 0
 		stmt.Partitions[i].Type = ""
 		stmt.Partitions[i].Tablespace = ""
 	}
@@ -590,18 +755,21 @@ func PutCreateTableStatement(stmt *CreateTableStatement) {
 
 	stmt.Inherits = stmt.Inherits[:0]
 
-	for i := range stmt.Options {
-		stmt.Options[i].Name = ""
-		stmt.Options[i].Value = ""
-	}
-	stmt.Options = stmt.Options[:0]
+	stmt.Options = resetTableOptions(stmt.Options, mode)
+	resetCreateTableExtras(&stmt.CreateTableExtras, mode)
 
 	// Reset scalar fields
 	stmt.IfNotExists = false
 	stmt.Temporary = false
 	stmt.Name = ""
+	stmt.WithoutRowID = false
+	stmt.WithSystemVersioning = false
+	stmt.PeriodDefinitions = nil
+	stmt.NameQuote = 0
 
-	createTableStmtPool.Put(stmt)
+	if mode == releaseAll {
+		createTableStmtPool.Put(stmt)
+	}
 }
 
 // GetAlterTableStatement gets an AlterTableStatement from the pool.
@@ -622,19 +790,14 @@ func PutAlterTableStatement(stmt *AlterTableStatement) {
 		// Release nested ColumnDef expressions
 		if stmt.Actions[i].ColumnDef != nil {
 			for j := range stmt.Actions[i].ColumnDef.Constraints {
-				PutExpression(stmt.Actions[i].ColumnDef.Constraints[j].Default)
-				PutExpression(stmt.Actions[i].ColumnDef.Constraints[j].Check)
-				stmt.Actions[i].ColumnDef.Constraints[j].Default = nil
-				stmt.Actions[i].ColumnDef.Constraints[j].Check = nil
-				stmt.Actions[i].ColumnDef.Constraints[j].References = nil
+				releaseColumnConstraint(&stmt.Actions[i].ColumnDef.Constraints[j], releaseAll)
 			}
 			stmt.Actions[i].ColumnDef.Constraints = stmt.Actions[i].ColumnDef.Constraints[:0]
 			stmt.Actions[i].ColumnDef = nil
 		}
 		// Release nested TableConstraint expressions
 		if stmt.Actions[i].Constraint != nil {
-			PutExpression(stmt.Actions[i].Constraint.Check)
-			stmt.Actions[i].Constraint.Check = nil
+			releaseTableConstraint(stmt.Actions[i].Constraint, releaseAll)
 			stmt.Actions[i].Constraint = nil
 		}
 		stmt.Actions[i].Type = ""
@@ -655,14 +818,24 @@ func GetMergeStatement() *MergeStatement {
 }
 
 // PutMergeStatement returns a MergeStatement to the pool.
-// It recursively releases nested expressions in WHEN clauses and OUTPUT.
+// It recursively releases nested expressions in WHEN clauses, OUTPUT and
+// RETURNING, and the statements of a derived-table source or target.
 func PutMergeStatement(stmt *MergeStatement) {
+	releaseMergeStatement(stmt, releaseAll)
+}
+
+// releaseMergeStatement implements PutMergeStatement. With releaseDrawn
+// (ReleaseAST) the walk and field reset are the same, but only the node
+// types the parser draws from pools are returned: the parser allocates a
+// MergeStatement with a plain composite literal, so the statement itself is
+// left to the GC (issue #556).
+func releaseMergeStatement(stmt *MergeStatement, mode releaseMode) {
 	if stmt == nil {
 		return
 	}
 
 	// Release OnCondition
-	PutExpression(stmt.OnCondition)
+	releaseExpression(stmt.OnCondition, mode)
 	stmt.OnCondition = nil
 
 	// Release WHEN clause expressions
@@ -670,23 +843,29 @@ func PutMergeStatement(stmt *MergeStatement) {
 		if stmt.WhenClauses[i] == nil {
 			continue
 		}
-		PutExpression(stmt.WhenClauses[i].Condition)
+		releaseExpression(stmt.WhenClauses[i].Condition, mode)
 		stmt.WhenClauses[i].Condition = nil
 		if stmt.WhenClauses[i].Action != nil {
 			for j := range stmt.WhenClauses[i].Action.SetClauses {
-				PutExpression(stmt.WhenClauses[i].Action.SetClauses[j].Value)
+				releaseExpression(stmt.WhenClauses[i].Action.SetClauses[j].Value, mode)
 				stmt.WhenClauses[i].Action.SetClauses[j].Value = nil
 				stmt.WhenClauses[i].Action.SetClauses[j].Column = ""
+				stmt.WhenClauses[i].Action.SetClauses[j].ColumnQuote = 0
 			}
 			stmt.WhenClauses[i].Action.SetClauses = stmt.WhenClauses[i].Action.SetClauses[:0]
 			for j, expr := range stmt.WhenClauses[i].Action.Values {
-				PutExpression(expr)
+				releaseExpression(expr, mode)
 				stmt.WhenClauses[i].Action.Values[j] = nil
 			}
 			stmt.WhenClauses[i].Action.Values = stmt.WhenClauses[i].Action.Values[:0]
 			stmt.WhenClauses[i].Action.Columns = stmt.WhenClauses[i].Action.Columns[:0]
+			stmt.WhenClauses[i].Action.ColumnQuotes = nil
 			stmt.WhenClauses[i].Action.ActionType = ""
 			stmt.WhenClauses[i].Action.DefaultValues = false
+			releaseExpression(stmt.WhenClauses[i].Action.Where, mode)
+			stmt.WhenClauses[i].Action.Where = nil
+			releaseExpression(stmt.WhenClauses[i].Action.DeleteWhere, mode)
+			stmt.WhenClauses[i].Action.DeleteWhere = nil
 			stmt.WhenClauses[i].Action = nil
 		}
 		stmt.WhenClauses[i].Type = ""
@@ -696,18 +875,36 @@ func PutMergeStatement(stmt *MergeStatement) {
 
 	// Release OUTPUT expressions
 	for i, expr := range stmt.Output {
-		PutExpression(expr)
+		releaseExpression(expr, mode)
 		stmt.Output[i] = nil
 	}
 	stmt.Output = stmt.Output[:0]
+	if stmt.OutputInto != nil {
+		for _, e := range stmt.OutputInto.Columns {
+			releaseExpression(e, mode)
+		}
+		stmt.OutputInto = nil
+	}
+	for i, expr := range stmt.Returning {
+		releaseExpression(expr, mode)
+		stmt.Returning[i] = nil
+	}
+	stmt.Returning = stmt.Returning[:0]
 
-	// Reset TargetTable / SourceTable (value types - zero them out)
+	// Release and reset TargetTable / SourceTable. A derived-table source
+	// (USING (SELECT ...) AS s) owns a subquery statement.
+	releaseTableReference(&stmt.TargetTable, mode)
+	releaseTableReference(&stmt.SourceTable, mode)
 	stmt.TargetTable = TableReference{}
 	stmt.SourceTable = TableReference{}
 	stmt.TargetAlias = ""
 	stmt.SourceAlias = ""
+	stmt.TargetAliasQuote = 0
+	stmt.SourceAliasQuote = 0
 
-	mergeStmtPool.Put(stmt)
+	if mode == releaseAll {
+		mergeStmtPool.Put(stmt)
+	}
 }
 
 // GetReplaceStatement gets a ReplaceStatement from the pool.
@@ -721,25 +918,44 @@ func GetReplaceStatement() *ReplaceStatement {
 // PutReplaceStatement returns a ReplaceStatement to the pool.
 // It recursively releases nested column and value expressions.
 func PutReplaceStatement(stmt *ReplaceStatement) {
+	releaseReplaceStatement(stmt, releaseAll)
+}
+
+// releaseReplaceStatement implements PutReplaceStatement. The parser draws
+// ReplaceStatement from its pool, so the statement is always returned, but
+// under releaseDrawn (ReleaseAST, issue #556) only the drawn node types
+// nested in it are: an embedded query is released with the same mode instead
+// of putting never-drawn SelectStatements into their pools.
+func releaseReplaceStatement(stmt *ReplaceStatement, mode releaseMode) {
 	if stmt == nil {
 		return
 	}
 
 	for i := range stmt.Columns {
-		PutExpression(stmt.Columns[i])
+		releaseExpression(stmt.Columns[i], mode)
 		stmt.Columns[i] = nil
 	}
 	stmt.Columns = stmt.Columns[:0]
 
 	for i := range stmt.Values {
 		for j := range stmt.Values[i] {
-			PutExpression(stmt.Values[i][j])
+			releaseExpression(stmt.Values[i][j], mode)
 			stmt.Values[i][j] = nil
 		}
 		stmt.Values[i] = stmt.Values[i][:0]
 	}
 	stmt.Values = stmt.Values[:0]
 
+	if stmt.Query != nil {
+		releaseStatement(stmt.Query, mode)
+		stmt.Query = nil
+	}
+	for i := range stmt.Returning {
+		releaseExpression(stmt.Returning[i], mode)
+		stmt.Returning[i] = nil
+	}
+	stmt.Returning = stmt.Returning[:0]
+	stmt.SetSyntax = false
 	stmt.TableName = ""
 
 	replaceStmtPool.Put(stmt)
@@ -749,16 +965,16 @@ func PutReplaceStatement(stmt *ReplaceStatement) {
 // Expression stored in Named maps and every chained sub-clause. Chained
 // cycles are not possible because the parser builds a tree, but we still
 // guard against nil to be defensive.
-func releaseTimeTravelClause(c *TimeTravelClause) {
+func releaseTimeTravelClause(c *TimeTravelClause, mode releaseMode) {
 	if c == nil {
 		return
 	}
 	for k, v := range c.Named {
-		PutExpression(v)
+		releaseExpression(v, mode)
 		delete(c.Named, k)
 	}
 	for _, ch := range c.Chained {
-		releaseTimeTravelClause(ch)
+		releaseTimeTravelClause(ch, mode)
 	}
 	c.Chained = nil
 	c.Named = nil

@@ -94,7 +94,12 @@ func LoadCatalogFromDDLFile(path string) (*Catalog, error) {
 
 // splitSchemaTable splits "schema.table" into ("schema", "table").
 // If there is no dot prefix, it returns ("", name).
+//
+// The results are stored in the returned schema, so they are split from a
+// copy of name: AST values are substrings of the DDL text, and keeping them
+// would keep the whole input alive for as long as the schema lives.
 func splitSchemaTable(name string) (schemaName, tableName string) {
+	name = strings.Clone(name)
 	if idx := strings.Index(name, "."); idx != -1 {
 		return name[:idx], name[idx+1:]
 	}
@@ -120,65 +125,104 @@ func applyAlterStatement(cat *Catalog, defaultSchema *Schema, stmt *ast.AlterSta
 	if stmt.Type != ast.AlterTypeTable {
 		return nil // ignore ALTER ROLE, ALTER POLICY, etc.
 	}
-	op, ok := stmt.Operation.(*ast.AlterTableOperation)
-	if !ok {
-		return nil
+	ops := stmt.Operations
+	if len(ops) == 0 && stmt.Operation != nil {
+		ops = []ast.AlterOperation{stmt.Operation}
 	}
+	for _, o := range ops {
+		if op, ok := o.(*ast.AlterTableOperation); ok && op != nil {
+			applyAlterTableOperation(cat, defaultSchema, stmt.Name, op)
+		}
+	}
+	return nil
+}
 
-	schemaName, tableName := splitSchemaTable(stmt.Name)
+// applyAlterTableOperation applies one ALTER TABLE action to the table name.
+func applyAlterTableOperation(cat *Catalog, defaultSchema *Schema, name string, op *ast.AlterTableOperation) {
+	schemaName, tableName := splitSchemaTable(name)
 	s := ensureSchema(cat, defaultSchema, schemaName)
 	table, tableExists := s.GetTable(tableName)
 
 	switch op.Type {
 	case ast.AddColumn:
-		if op.ColumnDef == nil {
-			return nil
+		defs := op.ColumnDefs
+		if len(defs) == 0 && op.ColumnDef != nil {
+			defs = []*ast.ColumnDef{op.ColumnDef}
+		}
+		if len(defs) == 0 {
+			return
 		}
 		// Create table on-demand if it doesn't exist yet
 		if !tableExists {
 			table = NewTable(tableName)
 			s.AddTable(table)
 		}
-		col := extractColumnFromDef(op.ColumnDef)
-		table.AddColumn(col)
+		for _, def := range defs {
+			table.AddColumn(extractColumnFromDef(def))
+		}
 
 	case ast.DropColumn:
 		if !tableExists {
-			return nil // nothing to drop
+			return // nothing to drop
 		}
 		if op.ColumnName != nil {
 			delete(table.Columns, strings.ToLower(op.ColumnName.Name))
 		}
+		for _, extra := range op.ExtraNames {
+			delete(table.Columns, strings.ToLower(extra.Name))
+		}
 
 	case ast.RenameColumn:
 		if !tableExists {
-			return nil
+			return
 		}
 		if op.ColumnName != nil && op.NewColumnName != nil {
 			oldKey := strings.ToLower(op.ColumnName.Name)
 			if col, ok := table.Columns[oldKey]; ok {
-				col.Name = op.NewColumnName.Name
+				col.Name = strings.Clone(op.NewColumnName.Name)
 				delete(table.Columns, oldKey)
 				table.Columns[strings.ToLower(col.Name)] = col
 			}
 		}
 
 	case ast.ModifyColumn, ast.ChangeColumn, ast.AlterColumn:
-		if !tableExists || op.ColumnDef == nil {
-			return nil
+		if !tableExists {
+			return
 		}
-		col := extractColumnFromDef(op.ColumnDef)
-		table.AddColumn(col)
+		defs := op.ColumnDefs
+		if len(defs) == 0 && op.ColumnDef != nil {
+			defs = []*ast.ColumnDef{op.ColumnDef}
+		}
+		if op.Type == ast.ChangeColumn && op.ColumnName != nil && len(defs) > 0 {
+			// CHANGE old new def renames the column.
+			delete(table.Columns, strings.ToLower(op.ColumnName.Name))
+		}
+		for _, def := range defs {
+			table.AddColumn(extractColumnFromDef(def))
+		}
 	}
-
-	return nil
 }
 
-// extractColumnFromDef builds a Column from an AST ColumnDef.
+// cloneStrings returns a copy of s whose elements are independent of the
+// DDL text (see splitSchemaTable). It also detaches the result from the
+// AST's backing array.
+func cloneStrings(s []string) []string {
+	if s == nil {
+		return nil
+	}
+	out := make([]string, len(s))
+	for i, v := range s {
+		out[i] = strings.Clone(v)
+	}
+	return out
+}
+
+// extractColumnFromDef builds a Column from an AST ColumnDef. Every string
+// is cloned so the Column does not keep the DDL text alive.
 func extractColumnFromDef(colDef *ast.ColumnDef) *Column {
 	col := &Column{
-		Name:     colDef.Name,
-		DataType: colDef.Type,
+		Name:     strings.Clone(colDef.Name),
+		DataType: strings.Clone(colDef.Type),
 		Nullable: true,
 	}
 	for _, constraint := range colDef.Constraints {
@@ -189,15 +233,15 @@ func extractColumnFromDef(colDef *ast.ColumnDef) *Column {
 			col.Nullable = false
 		case "DEFAULT":
 			if constraint.Default != nil {
-				col.Default = constraint.Default.TokenLiteral()
+				col.Default = strings.Clone(constraint.Default.TokenLiteral())
 			}
 		case "REFERENCES":
 			if constraint.References != nil {
 				col.References = &ForeignKeyRef{
-					Table: constraint.References.Table,
+					Table: strings.Clone(constraint.References.Table),
 				}
 				if len(constraint.References.Columns) > 0 {
-					col.References.Column = constraint.References.Columns[0]
+					col.References.Column = strings.Clone(constraint.References.Columns[0])
 				}
 			}
 		}
@@ -265,8 +309,10 @@ func LoadFromDDLFile(path string) (*Schema, error) {
 }
 
 // extractTable converts a CreateTableStatement AST node into a schema Table.
+// Every stored string is cloned, so the Table does not keep the DDL text
+// alive (see splitSchemaTable); column names reuse the Column's copy.
 func extractTable(ct *ast.CreateTableStatement) (*Table, error) {
-	table := NewTable(ct.Name)
+	table := NewTable(strings.Clone(ct.Name))
 
 	// Extract columns
 	for i := range ct.Columns {
@@ -277,19 +323,19 @@ func extractTable(ct *ast.CreateTableStatement) (*Table, error) {
 		for _, constraint := range colDef.Constraints {
 			switch strings.ToUpper(constraint.Type) {
 			case "PRIMARY KEY":
-				table.PrimaryKey = append(table.PrimaryKey, colDef.Name)
+				table.PrimaryKey = append(table.PrimaryKey, col.Name)
 			case "REFERENCES":
 				if constraint.References != nil {
 					fk := ForeignKey{
-						Columns:    []string{colDef.Name},
-						RefTable:   constraint.References.Table,
-						RefColumns: constraint.References.Columns,
+						Columns:    []string{col.Name},
+						RefTable:   strings.Clone(constraint.References.Table),
+						RefColumns: cloneStrings(constraint.References.Columns),
 					}
 					table.ForeignKeys = append(table.ForeignKeys, fk)
 				}
 			case "UNIQUE":
 				table.Indexes = append(table.Indexes, Index{
-					Columns: []string{colDef.Name},
+					Columns: []string{col.Name},
 					Unique:  true,
 				})
 			}
@@ -303,7 +349,7 @@ func extractTable(ct *ast.CreateTableStatement) (*Table, error) {
 		constraintType := strings.ToUpper(constraint.Type)
 		switch constraintType {
 		case "PRIMARY KEY":
-			table.PrimaryKey = constraint.Columns
+			table.PrimaryKey = cloneStrings(constraint.Columns)
 			// Mark PK columns as NOT NULL
 			for _, colName := range constraint.Columns {
 				if col, ok := table.GetColumn(colName); ok {
@@ -313,17 +359,17 @@ func extractTable(ct *ast.CreateTableStatement) (*Table, error) {
 		case "FOREIGN KEY":
 			if constraint.References != nil {
 				fk := ForeignKey{
-					Name:       constraint.Name,
-					Columns:    constraint.Columns,
-					RefTable:   constraint.References.Table,
-					RefColumns: constraint.References.Columns,
+					Name:       strings.Clone(constraint.Name),
+					Columns:    cloneStrings(constraint.Columns),
+					RefTable:   strings.Clone(constraint.References.Table),
+					RefColumns: cloneStrings(constraint.References.Columns),
 				}
 				table.ForeignKeys = append(table.ForeignKeys, fk)
 			}
 		case "UNIQUE":
 			table.Indexes = append(table.Indexes, Index{
-				Name:    constraint.Name,
-				Columns: constraint.Columns,
+				Name:    strings.Clone(constraint.Name),
+				Columns: cloneStrings(constraint.Columns),
 				Unique:  true,
 			})
 		}

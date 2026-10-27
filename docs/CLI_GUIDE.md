@@ -1,7 +1,5 @@
 # GoSQLX CLI Guide
 
-**Version**: v1.14.0
-**Last Updated**: 2026-04-12
 
 The GoSQLX Command Line Interface (CLI) provides high-performance SQL parsing, validation, formatting, and analysis capabilities directly from your terminal.
 
@@ -16,6 +14,7 @@ The GoSQLX Command Line Interface (CLI) provides high-performance SQL parsing, v
   - [analyze](#gosqlx-analyze---sql-analysis)
   - [lint](#gosqlx-lint---style-and-quality-checking)
   - [lsp](#gosqlx-lsp---language-server-protocol)
+  - [highlight](#gosqlx-highlight---syntax-highlighting)
   - [config](#gosqlx-config---configuration-management)
   - [completion](#gosqlx-completion---shell-autocompletion)
 - [Global Flags](#global-flags)
@@ -101,7 +100,7 @@ gosqlx validate [file...] [flags]
 
 | Flag | Type | Default | Description |
 |------|------|---------|-------------|
-| `--dialect` | string | postgresql | SQL dialect (postgresql, mysql, sqlserver, oracle, sqlite) |
+| `--dialect` | string | postgresql | SQL dialect (generic, postgresql, mysql, mariadb, sqlserver, oracle, sqlite, snowflake, bigquery, redshift, clickhouse) |
 | `-r, --recursive` | bool | false | Recursively process directories |
 | `-p, --pattern` | string | `*.sql` | File pattern for recursive processing |
 | `-q, --quiet` | bool | false | Quiet mode (exit code only) |
@@ -175,6 +174,13 @@ cat query.sql | gosqlx validate && echo "Valid SQL"
 | 0 | Valid SQL - no syntax errors |
 | 1 | Invalid SQL - syntax errors detected |
 
+Input with no statements (empty, whitespace only, or only comments) is valid.
+A file that fails as a whole is checked again statement by statement, so
+scripts that use the T-SQL `GO` batch separator or the MySQL `DELIMITER`
+directive validate, and a file over the tokenizer's 1,000,000 token limit
+validates when every statement is under it. Results read from stdin are named
+`<stdin>`.
+
 #### Performance Target
 
 - **Latency**: <10ms for typical queries (50-500 characters)
@@ -197,9 +203,10 @@ gosqlx format [file...] [flags]
 | Flag | Type | Default | Description |
 |------|------|---------|-------------|
 | `-i, --in-place` | bool | false | Edit files in place (not supported with stdin) |
+| `--dialect` | string | postgresql | SQL dialect (generic, postgresql, mysql, mariadb, sqlserver, oracle, sqlite, snowflake, bigquery, redshift, clickhouse); unknown names are rejected |
 | `--indent` | int | 2 | Indentation size in spaces (0-8) |
 | `--uppercase` | bool | true | Uppercase SQL keywords |
-| `--no-uppercase` | bool | false | Keep original keyword case |
+| `--no-uppercase` | bool | false | Write keywords in lower case (cannot be combined with `--uppercase`) |
 | `--compact` | bool | false | Compact format (minimal whitespace) |
 | `--check` | bool | false | Check if formatting is needed (CI mode) |
 | `--max-line` | int | 80 | Maximum line length (0-500) |
@@ -294,6 +301,7 @@ gosqlx parse [file|query] [flags]
 
 | Flag | Type | Default | Description |
 |------|------|---------|-------------|
+| `--dialect` | string | postgresql | SQL dialect (generic, postgresql, mysql, mariadb, sqlserver, oracle, sqlite, snowflake, bigquery, redshift, clickhouse); unknown names are rejected |
 | `--ast` | bool | false | Show detailed AST structure |
 | `--tokens` | bool | false | Show tokenization output |
 | `--tree` | bool | false | Show tree visualization |
@@ -368,6 +376,7 @@ gosqlx analyze [file|query] [flags]
 
 | Flag | Type | Default | Description |
 |------|------|---------|-------------|
+| `--dialect` | string | postgresql | SQL dialect (generic, postgresql, mysql, mariadb, sqlserver, oracle, sqlite, snowflake, bigquery, redshift, clickhouse); unknown names are rejected |
 | `--security` | bool | false | Focus on security vulnerability analysis |
 | `--performance` | bool | false | Focus on performance optimization analysis |
 | `--complexity` | bool | false | Focus on complexity metrics |
@@ -447,7 +456,7 @@ gosqlx analyze < query.sql
 
 ### `gosqlx lint` - Style and Quality Checking
 
-Check SQL files for style issues and best practices with 10 built-in rules (L001-L010).
+Check SQL files for style issues and best practices with the style rules L001-L010. The full set of 30 rules (L001-L030) is available from the Go library through `gosqlx.Lint`.
 
 #### Syntax
 
@@ -461,6 +470,7 @@ gosqlx lint [file...] [flags]
 |------|------|---------|-------------|
 | `-r, --recursive` | bool | false | Recursively process directories |
 | `-p, --pattern` | string | `*.sql` | File pattern for recursive processing |
+| `--dialect` | string | postgresql | SQL dialect (generic, postgresql, mysql, mariadb, sqlserver, oracle, sqlite, snowflake, bigquery, redshift, clickhouse); unknown names are rejected |
 | `--auto-fix` | bool | false | Automatically fix violations where possible |
 | `--max-length` | int | 100 | Maximum line length for L005 rule |
 | `--fail-on-warn` | bool | false | Exit with error code on warnings |
@@ -480,7 +490,7 @@ gosqlx lint [file...] [flags]
 | L009 | Aliasing Consistency | No | Detects mixed table aliasing |
 | L010 | Redundant Whitespace | Yes | Finds multiple consecutive spaces |
 
-See [Linting Rules](/docs/linting-rules) for complete rule documentation.
+See [Linting Rules](LINTING_RULES.md) for complete rule documentation.
 
 #### Examples
 
@@ -531,10 +541,14 @@ gosqlx lint -
 | Code | Meaning |
 |------|---------|
 | 0 | No violations found |
-| 1 | Any violation found (error, warning, or info) - usable as CI gate |
+| 1 | Any violation found (error, warning, or info), or the SQL has a syntax error - usable as CI gate |
 
-> **v1.9.0**: `gosqlx lint` now exits 1 whenever any violation is found (error, warning, or info).
-> Previous behavior required `--fail-on-warn` to exit 1 on warnings; that flag is now redundant.
+> Since v1.9.0, `gosqlx lint` exits 1 whenever any violation is found (error, warning, or info).
+> `--fail-on-warn` is therefore redundant for exit codes.
+>
+> SQL that does not tokenize or parse is reported as a syntax error and also exits 1; the style
+> rules that need no parse tree still report their violations. With `--auto-fix` the exit code
+> reflects what is left after the fixes.
 
 ---
 
@@ -617,7 +631,75 @@ require('lspconfig').gosqlx.setup{}
     :server-id 'gosqlx))
 ```
 
-See [LSP Guide](/docs/lsp-guide) for complete LSP documentation.
+See [LSP Guide](LSP_GUIDE.md) for complete LSP documentation.
+
+---
+
+### `gosqlx highlight` - Syntax Highlighting
+
+Syntax-highlight SQL as ANSI terminal colors, an HTML fragment or a standalone HTML page, a stylesheet, or JSON spans. Highlighting is lexical and never fails: SQL is highlighted up to the first lexical error and the rest is marked as an error. Alias: `hl`. See [Syntax Highlighting](HIGHLIGHTING.md) for the categories and the Go API.
+
+#### Syntax
+
+```bash
+gosqlx highlight [file|query] [flags]
+gosqlx hl [file|query] [flags]
+```
+
+Pass a file, an inline query, or `-` (or pipe SQL on stdin) to read from stdin. The `css` format reads no input.
+
+#### Flags
+
+| Flag | Type | Default | Description |
+|------|------|---------|-------------|
+| `-f, --format` | string | `ansi` | Output format: `ansi`, `html`, `json`, `css` |
+| `--theme` | string | `dark` | Color theme: `dark`, `light`, `mono` |
+| `--dialect` | string | generic keyword set | SQL dialect: `generic`, `postgresql`, `mysql`, `mariadb`, `sqlserver`, `oracle`, `sqlite`, `snowflake`, `bigquery`, `redshift`, `clickhouse` |
+| `--color` | string | `auto` | ANSI coloring: `auto`, `always`, `never` (ANSI format only) |
+| `--standalone` | bool | false | Emit a complete HTML document with an inline stylesheet (HTML format only) |
+| `-o, --output` | string | stdout | Write output to a file (global flag) |
+
+`--color auto` colors output only when stdout is a terminal and `NO_COLOR` is unset. `--color always` ignores both. `COLORTERM=truecolor` or `COLORTERM=24bit` selects 24-bit color; otherwise the 256-color palette is used.
+
+#### Formats
+
+| Format | Output |
+|--------|--------|
+| `ansi` | ANSI escape sequences (default). Without color, the SQL is printed unchanged. |
+| `html` | `<pre class="gsx-highlight"><code>` with `<span class="gsx-<category>">` elements. |
+| `json` | Array of `{start, end, category, text, line, column}`. `start` and `end` are 0-based byte offsets (`end` exclusive); `line` and `column` are 1-based, with `column` counted in bytes. |
+| `css` | Stylesheet for `--theme`, matching the HTML class names. |
+
+#### Examples
+
+```bash
+# Colored output in the terminal
+gosqlx highlight query.sql
+gosqlx hl "SELECT * FROM users WHERE id = 1"
+
+# Theme for light terminals, and keep colors when piping to a pager
+gosqlx highlight --theme light query.sql
+gosqlx highlight --color always query.sql | less -R
+
+# Dialect-specific keywords
+gosqlx highlight --dialect mysql query.sql
+
+# HTML fragment, or a complete page written to a file
+gosqlx highlight -f html query.sql > query.html
+gosqlx highlight -f html --standalone -o out.html query.sql
+
+# Stylesheet for the -f html output
+gosqlx highlight -f css --theme dark > gosqlx.css
+
+# Spans for editors and tools
+gosqlx highlight -f json "SELECT 1"
+
+# Stdin
+echo "SELECT 1" | gosqlx highlight
+gosqlx highlight < query.sql
+```
+
+An inline query is detected by the same rules as the other commands (see [Input Methods](#input-methods)). A query containing `/`, such as one with a block comment, is treated as a file path, so pipe such SQL on stdin instead. Files larger than 10 MB are rejected.
 
 ---
 
@@ -683,7 +765,7 @@ format:
 
 # Validation settings - controls SQL validation behavior
 validate:
-  dialect: postgresql          # SQL dialect (postgresql, mysql, sqlserver, oracle, sqlite, generic)
+  dialect: postgresql          # SQL dialect (generic, postgresql, mysql, mariadb, sqlserver, oracle, sqlite, snowflake, bigquery, redshift, clickhouse)
   strict_mode: false           # Enable strict validation
   recursive: false             # Recursively process directories
   pattern: "*.sql"             # File pattern for recursive processing
@@ -715,7 +797,7 @@ linter:
     L010: enabled              # Redundant whitespace
 ```
 
-See [Configuration](/docs/configuration) for complete configuration guide.
+See [Configuration](CONFIGURATION.md) for complete configuration guide.
 
 ---
 
@@ -1023,10 +1105,10 @@ jobs:
   validate:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v3
-      - uses: actions/setup-go@v4
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
         with:
-          go-version: '1.21'
+          go-version: '1.26'
       - name: Install GoSQLX
         run: go install github.com/ajitpratap0/GoSQLX/cmd/gosqlx@latest
       - name: Validate SQL
@@ -1231,6 +1313,12 @@ gosqlx validate --dialect mysql mysql_query.sql
 
 # SQL Server validation
 gosqlx validate --dialect sqlserver tsql_query.sql
+
+# parse, format, analyze and lint take the same flag
+gosqlx format --dialect mysql "SELECT * FROM t LIMIT 5, 10"
+gosqlx parse --dialect clickhouse query.sql
+gosqlx analyze --dialect sqlserver tsql_query.sql
+gosqlx lint --dialect oracle oracle_query.sql
 ```
 
 ### Pipeline Processing
@@ -1361,11 +1449,18 @@ GoSQLX supports multiple SQL dialects with dialect-specific features:
 | Dialect | Identifier | Special Features |
 |---------|-----------|------------------|
 | PostgreSQL | `postgresql` | JSONB, arrays, LATERAL JOIN, DISTINCT ON, FILTER clause |
-| MySQL | `mysql` | Backtick identifiers, MySQL-specific functions |
-| SQL Server | `sqlserver` | Bracket identifiers, T-SQL syntax |
-| Oracle | `oracle` | Oracle-specific syntax and functions |
-| SQLite | `sqlite` | SQLite-specific features |
+| MySQL | `mysql` | Backtick identifiers, `LIMIT offset, count`, `\|\|` as logical OR |
+| MariaDB | `mariadb` | MySQL syntax plus SEQUENCE DDL, temporal tables, CONNECT BY |
+| SQL Server | `sqlserver` | Bracket identifiers, T-SQL syntax, TOP, PIVOT/UNPIVOT |
+| Oracle | `oracle` | `:1`/`:name` bind variables, CONNECT BY, PRIOR |
+| SQLite | `sqlite` | SQLite-specific features, `?` placeholders |
+| Snowflake | `snowflake` | VARIANT paths, `@stage`, QUALIFY, MATCH_RECOGNIZE |
+| BigQuery | `bigquery` | Keyword set and composite field access |
+| Redshift | `redshift` | Keyword set |
+| ClickHouse | `clickhouse` | PREWHERE, FINAL, SETTINGS, table functions, parametric aggregates |
 | Generic | `generic` | Standard SQL only |
+
+Dialect names are case-sensitive. The same 11 names are accepted by every command's `--dialect` flag, the config file, the LSP server and the MCP `validate_sql` tool (see `keywords.DialectNames()`).
 
 ### Advanced SQL Features Supported
 
@@ -1394,20 +1489,15 @@ See [CONTRIBUTING.md](https://github.com/ajitpratap0/GoSQLX/blob/main/CONTRIBUTI
 
 ## Related Documentation
 
-- [LSP Guide](/docs/lsp-guide) - Complete LSP server documentation and IDE integration
-- [Linting Rules](/docs/linting-rules) - All 10 linting rules (L001-L010) reference
-- [Configuration Guide](/docs/configuration) - Configuration file (.gosqlx.yml) guide
-- [Getting Started](/docs/getting-started) - Quick start guide for new users
-- [Usage Guide](/docs/usage-guide) - Comprehensive usage guide
-- [SQL Compatibility](/docs/sql-compatibility) - SQL dialect compatibility matrix
+- [LSP Guide](LSP_GUIDE.md) - Complete LSP server documentation and IDE integration
+- [Linting Rules](LINTING_RULES.md) - All 30 linting rules (L001-L030) reference
+- [Configuration Guide](CONFIGURATION.md) - Configuration file (.gosqlx.yml) guide
+- [Getting Started](GETTING_STARTED.md) - Quick start guide for new users
+- [Usage Guide](USAGE_GUIDE.md) - Comprehensive usage guide
+- [SQL Compatibility](SQL_COMPATIBILITY.md) - SQL dialect compatibility matrix
 
 ---
 
 ## License
 
 GoSQLX CLI is licensed under the Apache License 2.0. See [LICENSE](../LICENSE) for details.
-
----
-
-**Last Updated**: December 2025
-**Version**: v1.6.0

@@ -1,20 +1,15 @@
 'use client';
 import { useState, useEffect, useCallback, useRef } from 'react';
 import Link from 'next/link';
+import sample from '@/generated/sample-ast.json';
 import { useWasm, type GoSQLXApi } from '@/components/playground/WasmLoader';
+import type { LintData } from '@/components/playground/bridgeTypes';
 
-const SAMPLE_SQL = `SELECT
-  u.name,
-  u.email,
-  COUNT(o.id) AS order_count,
-  SUM(o.total) AS lifetime_value
-FROM users u
-LEFT JOIN orders o ON o.user_id = u.id
-WHERE u.created_at > '2024-01-01'
-GROUP BY u.name, u.email
-HAVING COUNT(o.id) > 5
-ORDER BY lifetime_value DESC
-LIMIT 20;`;
+// Query, formatted SQL and AST are generated from sample.sql by the real
+// parser and formatter (scripts/gen-sample-ast), so the demo shows real output
+// before WASM loads.
+const SAMPLE_SQL = sample.sql;
+const SAMPLE_FORMATTED = sample.formatted;
 
 const DIALECTS = [
   { value: 'generic', label: 'Generic' },
@@ -25,53 +20,124 @@ const DIALECTS = [
   { value: 'clickhouse', label: 'ClickHouse' },
 ];
 
-type TabId = 'ast' | 'format' | 'lint';
+type TabId = 'format' | 'tree' | 'lint';
+
+const TABS: { id: TabId; label: string }[] = [
+  { id: 'format', label: 'Formatted' },
+  { id: 'tree', label: 'Tree' },
+  { id: 'lint', label: 'Lint' },
+];
 
 function formatDuration(us: number): string {
   if (us < 1000) return `${us.toFixed(1)}\u00B5s`;
   return `${(us / 1000).toFixed(2)}ms`;
 }
 
-function runParse(api: GoSQLXApi, sql: string, dialect: string, tab: TabId) {
-  const start = performance.now();
-  let result: unknown;
-  let error: string | null = null;
-  try {
-    if (tab === 'ast') {
-      result = api.parse(sql, dialect);
-    } else if (tab === 'format') {
-      const f = api.format(sql, dialect);
-      result = typeof f === 'string' ? f : (f as { result?: string }).result ?? JSON.stringify(f, null, 2);
-    } else {
-      result = api.lint(sql, dialect);
-    }
-  } catch (e: unknown) {
-    error = e instanceof Error ? e.message : String(e);
+/**
+ * Drops null, false, empty-string, empty-array and empty-object fields so the
+ * Tree tab shows the shape of the query rather than every unset struct field.
+ * Returns undefined when the value itself is empty.
+ */
+function pruneTree(value: unknown): unknown {
+  if (value === null || value === false || value === '' || value === undefined) return undefined;
+  if (Array.isArray(value)) {
+    const items = value.map(pruneTree).filter((v) => v !== undefined);
+    return items.length > 0 ? items : undefined;
   }
-  const elapsed = (performance.now() - start) * 1000; // to microseconds
-  return { result, error, elapsed };
+  if (typeof value === 'object') {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      const pruned = pruneTree(v);
+      if (pruned !== undefined) out[k] = pruned;
+    }
+    return Object.keys(out).length > 0 ? out : undefined;
+  }
+  return value;
 }
 
-function formatOutput(result: unknown, tab: TabId): string {
-  if (tab === 'format') return typeof result === 'string' ? result : '';
-  if (tab === 'lint') {
-    const violations = Array.isArray(result)
-      ? result
-      : (result as { violations?: unknown[] })?.violations ?? [];
-    if (Array.isArray(violations) && violations.length === 0) return 'No lint violations found.';
-    return JSON.stringify(violations, null, 2);
+function treeText(ast: unknown): string {
+  return JSON.stringify(pruneTree(ast) ?? {}, null, 2);
+}
+
+const STATEMENT_KEYWORDS = [
+  'SELECT', 'INSERT', 'UPDATE', 'DELETE', 'MERGE', 'CREATE', 'ALTER', 'DROP',
+  'TRUNCATE', 'WITH', 'VALUES', 'EXPLAIN', 'SHOW', 'DESCRIBE', 'GRANT', 'REVOKE',
+];
+
+/** Statement-type chip for a query the parser accepted, e.g. "SELECT" or "3 statements". */
+function statementLabel(sql: string, ast: unknown): string | null {
+  const stmts = (ast as { Statements?: unknown[] } | null)?.Statements;
+  const count = Array.isArray(stmts) ? stmts.length : 0;
+  if (count === 0) return null;
+  if (count > 1) return `${count} statements`;
+  const stripped = sql.replace(/--[^\n]*|\/\*[\s\S]*?\*\//g, ' ').trimStart();
+  const first = stripped.match(/^[A-Za-z]+/)?.[0]?.toUpperCase();
+  if (!first || !STATEMENT_KEYWORDS.includes(first)) return 'statement';
+  return first === 'WITH' ? 'WITH (CTE)' : first;
+}
+
+const SAMPLE_TREE = treeText(sample.ast);
+const SAMPLE_STATEMENT = statementLabel(SAMPLE_SQL, sample.ast);
+
+interface DemoResult {
+  output: string;
+  error: string | null;
+  /** Time spent in the WASM parse call only, in microseconds. */
+  parseUs: number | null;
+  statement: string | null;
+}
+
+function runDemo(api: GoSQLXApi, sql: string, dialect: string, tab: TabId): DemoResult {
+  let ast: unknown;
+  const start = performance.now();
+  try {
+    ast = api.parse(sql, dialect);
+  } catch (e: unknown) {
+    return { output: '', error: e instanceof Error ? e.message : String(e), parseUs: null, statement: null };
   }
-  return JSON.stringify(result, null, 2);
+  const parseUs = (performance.now() - start) * 1000;
+  const statement = statementLabel(sql, ast);
+  try {
+    if (tab === 'tree') return { output: treeText(ast), error: null, parseUs, statement };
+    if (tab === 'format') {
+      const f = api.format(sql, dialect);
+      const text = typeof f === 'string' ? f : (f as { result?: string }).result ?? '';
+      return { output: text, error: null, parseUs, statement };
+    }
+    const lint = api.lint(sql, dialect) as LintData;
+    if (lint?.error) return { output: '', error: lint.error, parseUs, statement };
+    const violations = lint?.violations ?? [];
+    const output = violations.length === 0
+      ? 'No lint violations found.'
+      : violations
+          .map((v) => `${v.rule} ${v.severity.toUpperCase()}${v.line > 0 ? ` ${v.line}:${v.column}` : ''}  ${v.message}`)
+          .join('\n');
+    return { output, error: null, parseUs, statement };
+  } catch (e: unknown) {
+    return { output: '', error: e instanceof Error ? e.message : String(e), parseUs, statement };
+  }
+}
+
+function Chip({ children }: { children: React.ReactNode }) {
+  return (
+    <span className="inline-flex items-center rounded-full border border-fg/[0.08] bg-fg/[0.04] px-2 py-0.5 text-[11px] font-mono text-fg-muted whitespace-nowrap">
+      {children}
+    </span>
+  );
 }
 
 export function MiniPlayground() {
-  const { loading, ready, api, progress } = useWasm();
+  // WASM is deferred until the user shows intent (focus, click, or tab/dialect change).
+  const [wasmRequested, setWasmRequested] = useState(false);
+  const requestWasm = useCallback(() => setWasmRequested(true), []);
+  const { loading, ready, api, progress } = useWasm(wasmRequested);
   const [sql, setSql] = useState(SAMPLE_SQL);
   const [dialect, setDialect] = useState('generic');
-  const [activeTab, setActiveTab] = useState<TabId>('ast');
+  const [activeTab, setActiveTab] = useState<TabId>('format');
   const [output, setOutput] = useState('');
   const [parseError, setParseError] = useState<string | null>(null);
   const [elapsed, setElapsed] = useState<number | null>(null);
+  const [statement, setStatement] = useState<string | null>(SAMPLE_STATEMENT);
   const debounceRef = useRef<ReturnType<typeof setTimeout>>(null);
 
   const parse = useCallback(
@@ -80,17 +146,14 @@ export function MiniPlayground() {
         setOutput('');
         setParseError(null);
         setElapsed(null);
+        setStatement(null);
         return;
       }
-      const { result, error, elapsed: us } = runParse(api, query, dial, tab);
-      setElapsed(us);
-      if (error) {
-        setParseError(error);
-        setOutput('');
-      } else {
-        setParseError(null);
-        setOutput(formatOutput(result, tab));
-      }
+      const res = runDemo(api, query, dial, tab);
+      setElapsed(res.parseUs);
+      setStatement(res.statement);
+      setParseError(res.error);
+      setOutput(res.error ? '' : res.output);
     },
     [api],
   );
@@ -118,27 +181,54 @@ export function MiniPlayground() {
     [parse, dialect, activeTab],
   );
 
-  const tabLabel = activeTab === 'ast' ? 'AST Output' : activeTab === 'format' ? 'Formatted' : 'Lint';
+  const tabRefs = useRef<(HTMLButtonElement | null)[]>([]);
+  const onTabKeyDown = (e: React.KeyboardEvent<HTMLButtonElement>, i: number) => {
+    const last = TABS.length - 1;
+    let next: number | null = null;
+    if (e.key === 'ArrowRight') next = i === last ? 0 : i + 1;
+    else if (e.key === 'ArrowLeft') next = i === 0 ? last : i - 1;
+    else if (e.key === 'Home') next = 0;
+    else if (e.key === 'End') next = last;
+    if (next === null) return;
+    e.preventDefault();
+    setActiveTab(TABS[next].id);
+    tabRefs.current[next]?.focus();
+  };
+  const dialectLabel = DIALECTS.find((d) => d.value === dialect)?.label ?? dialect;
+  // Before WASM is ready, show the precomputed output for the untouched sample.
+  const precomputed = activeTab === 'format' ? SAMPLE_FORMATTED : activeTab === 'tree' ? SAMPLE_TREE : '';
+  const shown = output || (!ready && sql === SAMPLE_SQL ? precomputed : '');
+  const status = !wasmRequested
+    ? 'Precomputed sample'
+    : loading
+      ? progress < 1
+        ? `Loading... ${Math.round(progress * 100)}%`
+        : 'Initializing...'
+      : '';
 
   return (
-    <div className="grid md:grid-cols-2 divide-y md:divide-y-0 divide-x-0 md:divide-x divide-white/[0.06]">
+    <div
+      className="grid md:grid-cols-2 divide-y md:divide-y-0 divide-x-0 md:divide-x divide-fg/[0.06]"
+      onFocusCapture={requestWasm}
+      onPointerDownCapture={requestWasm}
+    >
       {/* Left: SQL input */}
-      <div className="text-left min-w-0">
-        <div className="flex items-center gap-2 px-4 py-2.5 border-b border-white/[0.06]">
+      <div className="text-left min-w-0 flex flex-col">
+        <div className="flex items-center gap-2 px-4 py-2.5 border-b border-fg/[0.06]">
           <div className="flex gap-1.5">
-            <span className="w-2.5 h-2.5 rounded-full bg-red-500/60" />
-            <span className="w-2.5 h-2.5 rounded-full bg-yellow-500/60" />
-            <span className="w-2.5 h-2.5 rounded-full bg-green-500/60" />
+            <span className="w-2.5 h-2.5 rounded-full bg-dot-red" />
+            <span className="w-2.5 h-2.5 rounded-full bg-dot-yellow" />
+            <span className="w-2.5 h-2.5 rounded-full bg-dot-green" />
           </div>
-          <span className="text-xs text-zinc-300 font-mono ml-2">query.sql</span>
+          <span className="text-xs text-fg-muted font-mono ml-2">query.sql</span>
           <div className="ml-auto flex items-center gap-1.5">
-            <label htmlFor="mini-dialect" className="text-xs text-zinc-300 font-mono">Dialect:</label>
+            <label htmlFor="mini-dialect" className="text-xs text-fg-muted font-mono">Dialect:</label>
             <select
               id="mini-dialect"
               value={dialect}
               onChange={(e) => setDialect(e.target.value)}
               aria-label="SQL dialect"
-              className="bg-zinc-800/80 text-zinc-300 text-xs rounded px-1.5 py-0.5 border border-white/[0.06] focus:outline-none focus:border-indigo-500/50 appearance-none cursor-pointer"
+              className="bg-bg-overlay text-fg-muted text-xs rounded px-1.5 py-0.5 min-h-11 md:min-h-8 border border-fg/[0.06] focus:outline-none focus:border-accent/50 appearance-none cursor-pointer"
             >
               {DIALECTS.map((d) => (
                 <option key={d.value} value={d.value}>{d.label}</option>
@@ -146,18 +236,17 @@ export function MiniPlayground() {
             </select>
           </div>
         </div>
-        <div className="relative">
+        {/* The editor fills whatever height the card has (the output pane is fixed height) */}
+        <div className="code-surface relative flex-1 min-h-[200px]">
           <textarea
             value={sql}
             onChange={handleSqlChange}
             spellCheck={false}
             aria-label="SQL query input"
-            className="w-full p-4 text-[14px] leading-relaxed font-mono bg-transparent resize-none max-h-[320px] min-h-[200px] focus:outline-none focus:ring-2 focus:ring-accent-indigo/50 overflow-auto"
-            style={{ color: '#D4D4D8' }}
-            rows={12}
+            className="absolute inset-0 h-full w-full p-4 text-[14px] leading-relaxed font-mono text-fg bg-transparent resize-none focus:outline-none focus:ring-2 focus:ring-accent/50 overflow-auto"
           />
           <div
-            className="absolute right-0 top-0 bottom-0 w-8 bg-gradient-to-l from-zinc-950/60 to-transparent pointer-events-none md:hidden"
+            className="absolute right-0 top-0 bottom-0 w-8 bg-gradient-to-l from-bg-raised to-transparent pointer-events-none md:hidden"
             aria-hidden="true"
           />
         </div>
@@ -165,53 +254,64 @@ export function MiniPlayground() {
 
       {/* Right: output */}
       <div className="text-left min-w-0 flex flex-col">
-        <div className="flex items-center gap-2 px-4 py-2.5 border-b border-white/[0.06]">
+        <div className="flex items-center gap-2 px-4 py-2.5 border-b border-fg/[0.06]">
           <div className="flex gap-1" role="tablist" aria-label="Output format">
-            {(['ast', 'format', 'lint'] as TabId[]).map((tab) => (
+            {TABS.map((tab, i) => (
               <button
-                key={tab}
+                key={tab.id}
+                ref={(el) => {
+                  tabRefs.current[i] = el;
+                }}
+                type="button"
                 role="tab"
-                aria-selected={activeTab === tab}
-                onClick={() => setActiveTab(tab)}
-                className={`px-2 py-0.5 text-xs font-mono rounded transition-colors ${
-                  activeTab === tab
-                    ? 'bg-indigo-500/20 text-indigo-300 border border-indigo-500/30'
-                    : 'text-zinc-400 hover:text-zinc-200'
+                id={`mini-tab-${tab.id}`}
+                aria-selected={activeTab === tab.id}
+                aria-controls="mini-output-panel"
+                tabIndex={activeTab === tab.id ? 0 : -1}
+                onClick={() => setActiveTab(tab.id)}
+                onKeyDown={(e) => onTabKeyDown(e, i)}
+                className={`inline-flex items-center min-h-11 md:min-h-8 px-3 md:px-2 text-xs font-mono rounded transition-colors ${
+                  activeTab === tab.id
+                    ? 'bg-accent/20 text-accent border border-accent/30'
+                    : 'text-fg-muted hover:text-fg'
                 }`}
               >
-                {tab === 'ast' ? 'AST' : tab === 'format' ? 'Format' : 'Lint'}
+                {tab.label}
               </button>
             ))}
           </div>
-          <span className="ml-auto text-xs font-mono text-emerald-400">
-            {loading
-              ? progress < 1
-                ? `Loading... ${Math.round(progress * 100)}%`
-                : 'Initializing...'
-              : elapsed !== null
-                ? `Parsed in ${formatDuration(elapsed)}`
-                : ''}
-          </span>
+          {status && <span className="ml-auto text-xs font-mono text-fg-muted">{status}</span>}
+        </div>
+        <div className="flex flex-wrap items-center gap-1.5 px-4 py-2 border-b border-fg/[0.06]">
+          {elapsed !== null && !parseError && (
+            <Chip>
+              <span className="text-brand">parsed in {formatDuration(elapsed)}</span>
+            </Chip>
+          )}
+          <Chip>{dialectLabel}</Chip>
+          {statement && !parseError && (ready || sql === SAMPLE_SQL) && <Chip>{statement}</Chip>}
         </div>
         <div
           role="tabpanel"
-          aria-label={tabLabel}
-          className="flex-1 overflow-auto max-h-[320px]"
+          id="mini-output-panel"
+          aria-labelledby={`mini-tab-${activeTab}`}
+          tabIndex={0}
+          className="h-[260px] md:h-[320px] overflow-auto"
         >
           {parseError ? (
-            <pre className="p-4 text-[14px] leading-relaxed font-mono whitespace-pre-wrap" style={{ color: '#F87171' }}>
+            <pre className="p-4 text-[14px] leading-relaxed font-mono whitespace-pre-wrap text-danger">
               {parseError}
             </pre>
           ) : (
-            <pre className="p-4 text-[14px] leading-relaxed font-mono whitespace-pre-wrap" style={{ color: '#D4D4D8' }}>
-              <code>{output || (loading ? SAMPLE_AST_PLACEHOLDER : '')}</code>
+            <pre className="p-4 text-[14px] leading-relaxed font-mono whitespace-pre-wrap text-fg">
+              <code>{shown}</code>
             </pre>
           )}
         </div>
-        <div className="px-4 py-2 border-t border-white/[0.06]">
+        <div className="px-4 py-2 border-t border-fg/[0.06]">
           <Link
             href="/playground"
-            className="text-xs text-indigo-400 hover:text-indigo-300 transition-colors font-medium"
+            className="inline-flex min-h-11 md:min-h-8 items-center text-xs text-accent hover:underline font-medium"
           >
             Open Full Playground &rarr;
           </Link>
@@ -220,21 +320,3 @@ export function MiniPlayground() {
     </div>
   );
 }
-
-// Static placeholder shown while WASM loads
-const SAMPLE_AST_PLACEHOLDER = `{
-  "type": "Query",
-  "body": {
-    "type": "Select",
-    "projection": [
-      { "type": "CompoundIdentifier", "value": "u.name" },
-      { "type": "CompoundIdentifier", "value": "u.email" },
-      { "type": "Function", "name": "COUNT", "alias": "order_count" },
-      { "type": "Function", "name": "SUM", "alias": "lifetime_value" }
-    ],
-    "from": { "type": "Join", "join_type": "LEFT" },
-    "group_by": ["u.name", "u.email"],
-    "order_by": [{ "expr": "lifetime_value", "asc": false }],
-    "limit": 20
-  }
-}`;

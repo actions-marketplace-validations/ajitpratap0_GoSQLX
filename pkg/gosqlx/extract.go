@@ -55,7 +55,9 @@
 package gosqlx
 
 import (
+	"cmp"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/ajitpratap0/GoSQLX/pkg/sql/ast"
@@ -171,28 +173,22 @@ func (q QualifiedName) FullName() string {
 //   - Subqueries and CTEs
 //   - INSERT/UPDATE/DELETE statements
 //
-// Returns a deduplicated slice of table names.
+// Returns a deduplicated slice of table names, sorted in ascending byte order.
 //
 // Example:
 //
 //	sql := "SELECT * FROM users u JOIN orders o ON u.id = o.user_id"
 //	ast, _ := gosqlx.Parse(sql)
 //	tables := gosqlx.ExtractTables(ast)
-//	// tables = ["users", "orders"]
+//	// tables = ["orders", "users"]
 func ExtractTables(astNode *ast.AST) []string {
 	if astNode == nil {
 		return nil
 	}
 
-	collector := &tableCollector{
-		tables: make(map[string]bool),
-	}
-
-	for _, stmt := range astNode.Statements {
-		collector.collectFromNode(stmt)
-	}
-
-	return collector.toSlice()
+	c := &metadataCollector{want: extractTables, tables: make(map[string]struct{})}
+	c.collect(astNode)
+	return stringSetToSlice(c.tables)
 }
 
 // ExtractTablesQualified extracts all table names with their qualifiers (schema.table).
@@ -200,7 +196,8 @@ func ExtractTables(astNode *ast.AST) []string {
 // This function is similar to ExtractTables but preserves schema information
 // when present in the original query.
 //
-// Returns a deduplicated slice of QualifiedName objects.
+// Returns a deduplicated slice of QualifiedName objects, sorted by Schema,
+// then Table, then Name.
 //
 // Example:
 //
@@ -214,15 +211,9 @@ func ExtractTablesQualified(astNode *ast.AST) []QualifiedName {
 		return nil
 	}
 
-	collector := &qualifiedTableCollector{
-		tables: make(map[string]QualifiedName),
-	}
-
-	for _, stmt := range astNode.Statements {
-		collector.collectFromNode(stmt)
-	}
-
-	return collector.toSlice()
+	c := &metadataCollector{want: extractTablesQualified, tablesQualified: make(map[QualifiedName]struct{})}
+	c.collect(astNode)
+	return qualifiedSetToSlice(c.tablesQualified)
 }
 
 // ExtractColumns extracts all column references from an AST.
@@ -235,28 +226,26 @@ func ExtractTablesQualified(astNode *ast.AST) []QualifiedName {
 //   - JOIN conditions
 //   - HAVING clauses
 //
-// Returns a deduplicated slice of column names (without table qualifiers).
+// Unqualified SELECT-list aliases in the same SELECT's ORDER BY or HAVING
+// are excluded; qualified references are always treated as columns.
+//
+// Returns a deduplicated slice of column names (without table qualifiers),
+// sorted in ascending byte order.
 //
 // Example:
 //
 //	sql := "SELECT u.name, u.email FROM users u WHERE u.active = true ORDER BY u.created_at"
 //	ast, _ := gosqlx.Parse(sql)
 //	columns := gosqlx.ExtractColumns(ast)
-//	// columns = ["name", "email", "active", "created_at"]
+//	// columns = ["active", "created_at", "email", "name"]
 func ExtractColumns(astNode *ast.AST) []string {
 	if astNode == nil {
 		return nil
 	}
 
-	collector := &columnCollector{
-		columns: make(map[string]bool),
-	}
-
-	for _, stmt := range astNode.Statements {
-		collector.collectFromNode(stmt)
-	}
-
-	return collector.toSlice()
+	c := &metadataCollector{want: extractColumns, columns: make(map[string]struct{})}
+	c.collect(astNode)
+	return stringSetToSlice(c.columns)
 }
 
 // ExtractColumnsQualified extracts all column references with their table qualifiers.
@@ -270,7 +259,11 @@ func ExtractColumns(astNode *ast.AST) []string {
 //   - JOIN conditions
 //   - HAVING clauses
 //
-// Returns a deduplicated slice of QualifiedName objects representing columns.
+// Returns a deduplicated slice of QualifiedName objects representing columns,
+// sorted by Schema, then Table, then Name.
+// A multi-part reference is split at its last qualifier: db.t.col yields
+// QualifiedName{Schema: "db", Table: "t", Name: "col"}, and c.s.t.col yields
+// Schema "c.s".
 //
 // Example:
 //
@@ -284,15 +277,9 @@ func ExtractColumnsQualified(astNode *ast.AST) []QualifiedName {
 		return nil
 	}
 
-	collector := &qualifiedColumnCollector{
-		columns: make(map[string]QualifiedName),
-	}
-
-	for _, stmt := range astNode.Statements {
-		collector.collectFromNode(stmt)
-	}
-
-	return collector.toSlice()
+	c := &metadataCollector{want: extractColumnsQualified, columnsQualified: make(map[QualifiedName]struct{})}
+	c.collect(astNode)
+	return qualifiedSetToSlice(c.columnsQualified)
 }
 
 // ExtractFunctions extracts all function calls from an AST.
@@ -302,7 +289,7 @@ func ExtractColumnsQualified(astNode *ast.AST) []QualifiedName {
 //   - Window functions (ROW_NUMBER, RANK, etc.)
 //   - Scalar functions (UPPER, LOWER, NOW, etc.)
 //
-// Returns a deduplicated slice of function names.
+// Returns a deduplicated slice of function names, sorted in ascending byte order.
 //
 // Example:
 //
@@ -315,680 +302,433 @@ func ExtractFunctions(astNode *ast.AST) []string {
 		return nil
 	}
 
-	collector := &functionCollector{
-		functions: make(map[string]bool),
-	}
+	c := &metadataCollector{want: extractFunctions, functions: make(map[string]struct{})}
+	c.collect(astNode)
+	return stringSetToSlice(c.functions)
+}
 
+// extractKind is a bitmask selecting which outputs a metadataCollector gathers.
+type extractKind uint8
+
+const (
+	extractTables extractKind = 1 << iota
+	extractTablesQualified
+	extractColumns
+	extractColumnsQualified
+	extractFunctions
+
+	extractAll = extractTables | extractTablesQualified | extractColumns |
+		extractColumnsQualified | extractFunctions
+
+	// extractExprKinds is the subset of kinds that require walking expressions.
+	extractExprKinds = extractColumns | extractColumnsQualified | extractFunctions
+)
+
+// parseQualifiedTableName splits a dotted table name into a QualifiedName.
+//
+// Semantics: 1 part -> Name; 2 parts -> Schema.Name; 3 parts -> Schema.Table.Name;
+// 4 or more parts -> the whole string as Name. Empty parts are preserved.
+// It does not allocate; the returned strings alias name (qualifiedSetToSlice
+// copies them before they reach the caller).
+func parseQualifiedTableName(name string) QualifiedName {
+	schema, rest, ok := strings.Cut(name, ".")
+	if !ok {
+		return QualifiedName{Name: name}
+	}
+	table, last, ok := strings.Cut(rest, ".")
+	if !ok {
+		return QualifiedName{Schema: schema, Name: rest}
+	}
+	if strings.IndexByte(last, '.') >= 0 {
+		return QualifiedName{Name: name}
+	}
+	return QualifiedName{Schema: schema, Table: table, Name: last}
+}
+
+// metadataCollector gathers any combination of tables, columns and functions
+// in a single AST traversal. Maps for kinds that were not requested stay nil
+// and are never written to.
+type metadataCollector struct {
+	want             extractKind
+	tables           map[string]struct{}
+	tablesQualified  map[QualifiedName]struct{}
+	columns          map[string]struct{}
+	columnsQualified map[QualifiedName]struct{}
+	functions        map[string]struct{}
+}
+
+func (c *metadataCollector) collect(astNode *ast.AST) {
 	for _, stmt := range astNode.Statements {
-		collector.collectFromNode(stmt)
+		c.collectFromNode(stmt, nil)
 	}
-
-	return collector.toSlice()
 }
 
-// tableCollector collects table names from AST nodes
-type tableCollector struct {
-	tables map[string]bool
-}
-
-func (tc *tableCollector) collectFromNode(node ast.Node) {
-	if node == nil {
+func (c *metadataCollector) addTable(name string) {
+	if name == "" {
 		return
 	}
-
-	switch n := node.(type) {
-	case *ast.SelectStatement:
-		for _, from := range n.From {
-			if from.Name != "" {
-				tc.tables[from.Name] = true
-			}
-		}
-		for _, join := range n.Joins {
-			if join.Right.Name != "" {
-				tc.tables[join.Right.Name] = true
-			}
-		}
-		if n.With != nil {
-			tc.collectFromNode(n.With)
-		}
-	case *ast.InsertStatement:
-		if n.TableName != "" {
-			tc.tables[n.TableName] = true
-		}
-		if n.Query != nil {
-			tc.collectFromNode(n.Query)
-		}
-		if n.With != nil {
-			tc.collectFromNode(n.With)
-		}
-	case *ast.UpdateStatement:
-		if n.TableName != "" {
-			tc.tables[n.TableName] = true
-		}
-		for _, from := range n.From {
-			if from.Name != "" {
-				tc.tables[from.Name] = true
-			}
-		}
-		if n.With != nil {
-			tc.collectFromNode(n.With)
-		}
-	case *ast.DeleteStatement:
-		if n.TableName != "" {
-			tc.tables[n.TableName] = true
-		}
-		for _, using := range n.Using {
-			if using.Name != "" {
-				tc.tables[using.Name] = true
-			}
-		}
-		if n.With != nil {
-			tc.collectFromNode(n.With)
-		}
-	case *ast.WithClause:
-		for _, cte := range n.CTEs {
-			tc.collectFromNode(cte)
-		}
-	case *ast.CommonTableExpr:
-		tc.collectFromNode(n.Statement)
-	case *ast.SetOperation:
-		tc.collectFromNode(n.Left)
-		tc.collectFromNode(n.Right)
+	if c.want&extractTables != 0 {
+		c.tables[name] = struct{}{}
 	}
-
-	// Recursively collect from children
-	for _, child := range node.Children() {
-		tc.collectFromNode(child)
+	if c.want&extractTablesQualified != 0 {
+		c.tablesQualified[parseQualifiedTableName(name)] = struct{}{}
 	}
 }
 
-func (tc *tableCollector) toSlice() []string {
-	result := make([]string, 0, len(tc.tables))
-	for table := range tc.tables {
-		result = append(result, table)
-	}
-	return result
-}
-
-// qualifiedTableCollector collects qualified table names
-type qualifiedTableCollector struct {
-	tables map[string]QualifiedName
-}
-
-func (qtc *qualifiedTableCollector) collectFromNode(node ast.Node) {
-	if node == nil {
+// addTableRef adds the table a reference names; a parenthesized join group
+// adds the tables inside it.
+func (c *metadataCollector) addTableRef(t *ast.TableReference) {
+	if g := ast.TableRefJoinGroup(t); g != nil {
+		for i := range g.Tables {
+			c.addTableRef(&g.Tables[i])
+		}
+		for i := range g.Joins {
+			c.addTableRef(&g.Joins[i].Right)
+		}
 		return
 	}
+	c.addTable(t.Name)
+}
 
-	switch n := node.(type) {
-	case *ast.SelectStatement:
-		for _, from := range n.From {
-			if from.Name != "" {
-				qtc.addTable(from.Name)
-			}
-		}
-		for _, join := range n.Joins {
-			if join.Right.Name != "" {
-				qtc.addTable(join.Right.Name)
-			}
-		}
-		if n.With != nil {
-			qtc.collectFromNode(n.With)
-		}
-	case *ast.InsertStatement:
-		if n.TableName != "" {
-			qtc.addTable(n.TableName)
-		}
-		if n.Query != nil {
-			qtc.collectFromNode(n.Query)
-		}
-		if n.With != nil {
-			qtc.collectFromNode(n.With)
-		}
-	case *ast.UpdateStatement:
-		if n.TableName != "" {
-			qtc.addTable(n.TableName)
-		}
-		for _, from := range n.From {
-			if from.Name != "" {
-				qtc.addTable(from.Name)
-			}
-		}
-		if n.With != nil {
-			qtc.collectFromNode(n.With)
-		}
-	case *ast.DeleteStatement:
-		if n.TableName != "" {
-			qtc.addTable(n.TableName)
-		}
-		for _, using := range n.Using {
-			if using.Name != "" {
-				qtc.addTable(using.Name)
-			}
-		}
-		if n.With != nil {
-			qtc.collectFromNode(n.With)
-		}
-	case *ast.WithClause:
-		for _, cte := range n.CTEs {
-			qtc.collectFromNode(cte)
-		}
-	case *ast.CommonTableExpr:
-		qtc.collectFromNode(n.Statement)
-	case *ast.SetOperation:
-		qtc.collectFromNode(n.Left)
-		qtc.collectFromNode(n.Right)
+// addDMLTargetTables adds the extra UPDATE / DELETE targets and the joined
+// tables of a multi-table statement.
+func (c *metadataCollector) addDMLTargetTables(d *ast.DMLTargetFields) {
+	if d == nil {
+		return
 	}
-
-	// Recursively collect from children
-	for _, child := range node.Children() {
-		qtc.collectFromNode(child)
+	for i := range d.Tables {
+		c.addTable(d.Tables[i].Name)
+	}
+	for i := range d.Joins {
+		c.addTableRef(&d.Joins[i].Right)
 	}
 }
 
-func (qtc *qualifiedTableCollector) addTable(name string) {
-	// Parse the table name to extract schema if present
-	parts := strings.Split(name, ".")
-	var qn QualifiedName
-
-	switch len(parts) {
-	case 1:
-		qn = QualifiedName{Name: parts[0]}
-	case 2:
-		qn = QualifiedName{Schema: parts[0], Name: parts[1]}
-	case 3:
-		qn = QualifiedName{Schema: parts[0], Table: parts[1], Name: parts[2]}
-	default:
-		qn = QualifiedName{Name: name}
+func (c *metadataCollector) addColumn(table, name string, want extractKind, aliases map[string]struct{}) {
+	if name == "" || name == "*" {
+		return
 	}
-
-	qtc.tables[qn.String()] = qn
-}
-
-func (qtc *qualifiedTableCollector) toSlice() []QualifiedName {
-	result := make([]QualifiedName, 0, len(qtc.tables))
-	for _, table := range qtc.tables {
-		result = append(result, table)
+	if table == "" && len(aliases) != 0 {
+		if _, ok := aliases[strings.ToLower(name)]; ok {
+			return
+		}
 	}
-	return result
+	if want&extractColumns != 0 {
+		c.columns[name] = struct{}{}
+	}
+	if want&extractColumnsQualified != 0 {
+		q := QualifiedName{Table: table, Name: name}
+		// A multi-part reference (db.t.col) carries "db.t" as its qualifier;
+		// split it at the last dot so the column's Schema/Table match
+		// ExtractTablesQualified's {Schema: "db", Name: "t"} for table db.t.
+		if dot := strings.LastIndexByte(table, '.'); dot >= 0 {
+			q.Schema, q.Table = table[:dot], table[dot+1:]
+		}
+		c.columnsQualified[q] = struct{}{}
+	}
 }
 
-// columnCollector collects column names from AST nodes
-type columnCollector struct {
-	columns map[string]bool
+func (c *metadataCollector) addFunction(name string) {
+	if name != "" {
+		c.functions[name] = struct{}{}
+	}
 }
 
-func (cc *columnCollector) collectFromNode(node ast.Node) {
+func (c *metadataCollector) collectFromNode(node ast.Node, aliases map[string]struct{}) {
 	if node == nil {
 		return
 	}
 
 	switch n := node.(type) {
 	case *ast.Identifier:
-		if n.Name != "" && n.Name != "*" {
-			cc.columns[n.Name] = true
-		}
+		c.addColumn(n.Table, n.Name, c.want, aliases)
 	case *ast.SelectStatement:
+		// Each SELECT starts a new query block, independent of outer aliases.
+		aliases = nil
+		if c.want&(extractColumns|extractColumnsQualified) != 0 && (n.Having != nil || len(n.OrderBy) != 0) {
+			for _, col := range n.Columns {
+				if aliased, ok := col.(*ast.AliasedExpression); ok && aliased.Alias != "" {
+					if aliases == nil {
+						aliases = make(map[string]struct{})
+					}
+					// Fold alias names case-insensitively, like unquoted SQL identifiers.
+					aliases[strings.ToLower(aliased.Alias)] = struct{}{}
+				}
+			}
+		}
+		for i := range n.From {
+			c.addTableRef(&n.From[i])
+		}
+		for i := range n.Joins {
+			c.addTableRef(&n.Joins[i].Right)
+		}
 		for _, col := range n.Columns {
-			cc.collectFromExpression(col)
+			c.collectFromExpression(col, c.want, nil)
 		}
-		if n.Where != nil {
-			cc.collectFromExpression(n.Where)
-		}
+		c.collectFromExpression(n.Where, c.want, nil)
 		for _, gb := range n.GroupBy {
-			cc.collectFromExpression(gb)
+			c.collectFromExpression(gb, c.want, nil)
 		}
-		if n.Having != nil {
-			cc.collectFromExpression(n.Having)
-		}
+		c.collectFromExpression(n.Having, c.want, aliases)
 		for _, ob := range n.OrderBy {
-			if ob.Expression != nil {
-				cc.collectFromExpression(ob.Expression)
+			c.collectFromExpression(ob.Expression, c.want, aliases)
+		}
+		if n.With != nil {
+			c.collectFromNode(n.With, nil)
+		}
+		// The generic walk also visits clause expressions. Apply aliases there
+		// too, without leaking them into SELECT, WHERE, GROUP BY or JOIN children.
+		for _, child := range node.Children() {
+			_, orderBy := child.(*ast.OrderByExpression)
+			if orderBy || (n.Having != nil && child == n.Having) {
+				c.collectFromNode(child, aliases)
+			} else {
+				c.collectFromNode(child, nil)
 			}
 		}
-		if n.With != nil {
-			cc.collectFromNode(n.With)
-		}
+		return
 	case *ast.InsertStatement:
+		c.addTable(n.TableName)
 		for _, col := range n.Columns {
-			cc.collectFromExpression(col)
+			c.collectFromExpression(col, c.want&^extractFunctions, nil)
 		}
-		if n.Query != nil {
-			cc.collectFromNode(n.Query)
-		}
-		if n.With != nil {
-			cc.collectFromNode(n.With)
-		}
-	case *ast.UpdateStatement:
-		for _, assignment := range n.Assignments {
-			assignment := assignment // G601: Create local copy to avoid memory aliasing
-			cc.collectFromNode(&assignment)
-		}
-		if n.Where != nil {
-			cc.collectFromExpression(n.Where)
-		}
-		if n.With != nil {
-			cc.collectFromNode(n.With)
-		}
-	case *ast.DeleteStatement:
-		if n.Where != nil {
-			cc.collectFromExpression(n.Where)
-		}
-		if n.With != nil {
-			cc.collectFromNode(n.With)
-		}
-	case *ast.UpdateExpression:
-		cc.collectFromExpression(n.Column)
-		cc.collectFromExpression(n.Value)
-	case *ast.WithClause:
-		for _, cte := range n.CTEs {
-			cc.collectFromNode(cte)
-		}
-	case *ast.CommonTableExpr:
-		cc.collectFromNode(n.Statement)
-	case *ast.SetOperation:
-		cc.collectFromNode(n.Left)
-		cc.collectFromNode(n.Right)
-	}
-
-	// Recursively collect from children
-	for _, child := range node.Children() {
-		cc.collectFromNode(child)
-	}
-}
-
-func (cc *columnCollector) collectFromExpression(expr ast.Expression) {
-	if expr == nil {
-		return
-	}
-
-	switch e := expr.(type) {
-	case *ast.Identifier:
-		if e.Name != "" && e.Name != "*" {
-			cc.columns[e.Name] = true
-		}
-	case *ast.BinaryExpression:
-		cc.collectFromExpression(e.Left)
-		cc.collectFromExpression(e.Right)
-	case *ast.FunctionCall:
-		for _, arg := range e.Arguments {
-			cc.collectFromExpression(arg)
-		}
-		if e.Filter != nil {
-			cc.collectFromExpression(e.Filter)
-		}
-	case *ast.UnaryExpression:
-		cc.collectFromExpression(e.Expr)
-	case *ast.InExpression:
-		cc.collectFromExpression(e.Expr)
-		for _, item := range e.List {
-			cc.collectFromExpression(item)
-		}
-	case *ast.BetweenExpression:
-		cc.collectFromExpression(e.Expr)
-		cc.collectFromExpression(e.Lower)
-		cc.collectFromExpression(e.Upper)
-	case *ast.CaseExpression:
-		if e.Value != nil {
-			cc.collectFromExpression(e.Value)
-		}
-		for _, when := range e.WhenClauses {
-			cc.collectFromExpression(when.Condition)
-			cc.collectFromExpression(when.Result)
-		}
-		if e.ElseClause != nil {
-			cc.collectFromExpression(e.ElseClause)
-		}
-	case *ast.CastExpression:
-		cc.collectFromExpression(e.Expr)
-	case *ast.SubstringExpression:
-		cc.collectFromExpression(e.Str)
-		cc.collectFromExpression(e.Start)
-		if e.Length != nil {
-			cc.collectFromExpression(e.Length)
-		}
-	case *ast.ExtractExpression:
-		cc.collectFromExpression(e.Source)
-	case *ast.PositionExpression:
-		cc.collectFromExpression(e.Substr)
-		cc.collectFromExpression(e.Str)
-	case *ast.ListExpression:
-		for _, v := range e.Values {
-			cc.collectFromExpression(v)
-		}
-	case *ast.AliasedExpression:
-		// Unwrap the aliased expression and collect from inner expression
-		cc.collectFromExpression(e.Expr)
-	}
-}
-
-func (cc *columnCollector) toSlice() []string {
-	result := make([]string, 0, len(cc.columns))
-	for column := range cc.columns {
-		result = append(result, column)
-	}
-	return result
-}
-
-// qualifiedColumnCollector collects qualified column names from AST nodes
-type qualifiedColumnCollector struct {
-	columns map[string]QualifiedName
-}
-
-func (qcc *qualifiedColumnCollector) collectFromNode(node ast.Node) {
-	if node == nil {
-		return
-	}
-
-	switch n := node.(type) {
-	case *ast.Identifier:
-		if n.Name != "" && n.Name != "*" {
-			qcc.addColumn(n.Table, n.Name)
-		}
-	case *ast.SelectStatement:
-		for _, col := range n.Columns {
-			qcc.collectFromExpression(col)
-		}
-		if n.Where != nil {
-			qcc.collectFromExpression(n.Where)
-		}
-		for _, gb := range n.GroupBy {
-			qcc.collectFromExpression(gb)
-		}
-		if n.Having != nil {
-			qcc.collectFromExpression(n.Having)
-		}
-		for _, ob := range n.OrderBy {
-			if ob.Expression != nil {
-				qcc.collectFromExpression(ob.Expression)
-			}
-		}
-		if n.With != nil {
-			qcc.collectFromNode(n.With)
-		}
-	case *ast.InsertStatement:
-		for _, col := range n.Columns {
-			qcc.collectFromExpression(col)
-		}
-		if n.Query != nil {
-			qcc.collectFromNode(n.Query)
-		}
-		if n.With != nil {
-			qcc.collectFromNode(n.With)
-		}
-	case *ast.UpdateStatement:
-		for _, assignment := range n.Assignments {
-			assignment := assignment // G601: Create local copy to avoid memory aliasing
-			qcc.collectFromNode(&assignment)
-		}
-		if n.Where != nil {
-			qcc.collectFromExpression(n.Where)
-		}
-		if n.With != nil {
-			qcc.collectFromNode(n.With)
-		}
-	case *ast.DeleteStatement:
-		if n.Where != nil {
-			qcc.collectFromExpression(n.Where)
-		}
-		if n.With != nil {
-			qcc.collectFromNode(n.With)
-		}
-	case *ast.UpdateExpression:
-		qcc.collectFromExpression(n.Column)
-		qcc.collectFromExpression(n.Value)
-	case *ast.WithClause:
-		for _, cte := range n.CTEs {
-			qcc.collectFromNode(cte)
-		}
-	case *ast.CommonTableExpr:
-		qcc.collectFromNode(n.Statement)
-	case *ast.SetOperation:
-		qcc.collectFromNode(n.Left)
-		qcc.collectFromNode(n.Right)
-	}
-
-	// Recursively collect from children
-	for _, child := range node.Children() {
-		qcc.collectFromNode(child)
-	}
-}
-
-func (qcc *qualifiedColumnCollector) collectFromExpression(expr ast.Expression) {
-	if expr == nil {
-		return
-	}
-
-	switch e := expr.(type) {
-	case *ast.Identifier:
-		if e.Name != "" && e.Name != "*" {
-			qcc.addColumn(e.Table, e.Name)
-		}
-	case *ast.BinaryExpression:
-		qcc.collectFromExpression(e.Left)
-		qcc.collectFromExpression(e.Right)
-	case *ast.FunctionCall:
-		for _, arg := range e.Arguments {
-			qcc.collectFromExpression(arg)
-		}
-		if e.Filter != nil {
-			qcc.collectFromExpression(e.Filter)
-		}
-	case *ast.UnaryExpression:
-		qcc.collectFromExpression(e.Expr)
-	case *ast.InExpression:
-		qcc.collectFromExpression(e.Expr)
-		for _, item := range e.List {
-			qcc.collectFromExpression(item)
-		}
-	case *ast.BetweenExpression:
-		qcc.collectFromExpression(e.Expr)
-		qcc.collectFromExpression(e.Lower)
-		qcc.collectFromExpression(e.Upper)
-	case *ast.CaseExpression:
-		if e.Value != nil {
-			qcc.collectFromExpression(e.Value)
-		}
-		for _, when := range e.WhenClauses {
-			qcc.collectFromExpression(when.Condition)
-			qcc.collectFromExpression(when.Result)
-		}
-		if e.ElseClause != nil {
-			qcc.collectFromExpression(e.ElseClause)
-		}
-	case *ast.CastExpression:
-		qcc.collectFromExpression(e.Expr)
-	case *ast.SubstringExpression:
-		qcc.collectFromExpression(e.Str)
-		qcc.collectFromExpression(e.Start)
-		if e.Length != nil {
-			qcc.collectFromExpression(e.Length)
-		}
-	case *ast.ExtractExpression:
-		qcc.collectFromExpression(e.Source)
-	case *ast.PositionExpression:
-		qcc.collectFromExpression(e.Substr)
-		qcc.collectFromExpression(e.Str)
-	case *ast.ListExpression:
-		for _, v := range e.Values {
-			qcc.collectFromExpression(v)
-		}
-	case *ast.AliasedExpression:
-		// Unwrap the aliased expression and collect from inner expression
-		qcc.collectFromExpression(e.Expr)
-	}
-}
-
-func (qcc *qualifiedColumnCollector) addColumn(table, name string) {
-	// Parse qualified column name (table.column)
-	var qn QualifiedName
-	if table != "" {
-		qn = QualifiedName{Table: table, Name: name}
-	} else {
-		qn = QualifiedName{Name: name}
-	}
-	qcc.columns[qn.String()] = qn
-}
-
-func (qcc *qualifiedColumnCollector) toSlice() []QualifiedName {
-	result := make([]QualifiedName, 0, len(qcc.columns))
-	for _, column := range qcc.columns {
-		result = append(result, column)
-	}
-	return result
-}
-
-// functionCollector collects function names from AST nodes
-type functionCollector struct {
-	functions map[string]bool
-}
-
-func (fc *functionCollector) collectFromNode(node ast.Node) {
-	if node == nil {
-		return
-	}
-
-	switch n := node.(type) {
-	case *ast.SelectStatement:
-		for _, col := range n.Columns {
-			fc.collectFromExpression(col)
-		}
-		if n.Where != nil {
-			fc.collectFromExpression(n.Where)
-		}
-		for _, gb := range n.GroupBy {
-			fc.collectFromExpression(gb)
-		}
-		if n.Having != nil {
-			fc.collectFromExpression(n.Having)
-		}
-		for _, ob := range n.OrderBy {
-			if ob.Expression != nil {
-				fc.collectFromExpression(ob.Expression)
-			}
-		}
-		if n.With != nil {
-			fc.collectFromNode(n.With)
-		}
-	case *ast.InsertStatement:
 		for _, row := range n.Values {
 			for _, val := range row {
-				fc.collectFromExpression(val)
+				c.collectFromExpression(val, c.want&extractFunctions, nil)
 			}
 		}
 		if n.Query != nil {
-			fc.collectFromNode(n.Query)
+			c.collectFromNode(n.Query, nil)
 		}
 		if n.With != nil {
-			fc.collectFromNode(n.With)
+			c.collectFromNode(n.With, nil)
 		}
 	case *ast.UpdateStatement:
-		for _, assignment := range n.Assignments {
-			assignment := assignment // G601: Create local copy to avoid memory aliasing
-			fc.collectFromNode(&assignment)
+		c.addTable(n.TableName)
+		for _, from := range n.From {
+			c.addTable(from.Name)
 		}
-		if n.Where != nil {
-			fc.collectFromExpression(n.Where)
+		c.addDMLTargetTables(n.Extras)
+		for i := range n.Assignments {
+			c.collectFromNode(&n.Assignments[i], nil)
 		}
+		c.collectFromExpression(n.Where, c.want, nil)
 		if n.With != nil {
-			fc.collectFromNode(n.With)
+			c.collectFromNode(n.With, nil)
 		}
 	case *ast.DeleteStatement:
-		if n.Where != nil {
-			fc.collectFromExpression(n.Where)
+		// In DELETE t1 FROM t1 JOIN t2 the targets name FROM entries
+		// (often by alias), so the tables are the FROM list.
+		if len(n.From) == 0 {
+			c.addTable(n.TableName)
 		}
+		for _, using := range n.Using {
+			c.addTable(using.Name)
+		}
+		for _, from := range n.From {
+			c.addTable(from.Name)
+		}
+		if len(n.From) == 0 {
+			c.addDMLTargetTables(n.Extras)
+		} else if n.Extras != nil {
+			for i := range n.Extras.Joins {
+				c.addTableRef(&n.Extras.Joins[i].Right)
+			}
+		}
+		c.collectFromExpression(n.Where, c.want, nil)
 		if n.With != nil {
-			fc.collectFromNode(n.With)
+			c.collectFromNode(n.With, nil)
 		}
 	case *ast.UpdateExpression:
-		fc.collectFromExpression(n.Value)
+		c.collectFromExpression(n.Column, c.want&^extractFunctions, nil)
+		c.collectFromExpression(n.Value, c.want, nil)
 	case *ast.WithClause:
 		for _, cte := range n.CTEs {
-			fc.collectFromNode(cte)
+			c.collectFromNode(cte, nil)
 		}
 	case *ast.CommonTableExpr:
-		fc.collectFromNode(n.Statement)
+		c.collectFromNode(n.Statement, nil)
 	case *ast.SetOperation:
-		fc.collectFromNode(n.Left)
-		fc.collectFromNode(n.Right)
+		c.collectFromNode(n.Left, nil)
+		c.collectFromNode(n.Right, nil)
 	}
 
 	// Recursively collect from children
 	for _, child := range node.Children() {
-		fc.collectFromNode(child)
+		c.collectFromNode(child, aliases)
 	}
 }
 
-func (fc *functionCollector) collectFromExpression(expr ast.Expression) {
-	if expr == nil {
+// collectFromExpression walks an expression tree collecting the kinds in want
+// (restricted to the expression-level kinds). aliases applies only within the
+// current ORDER BY or HAVING expression, never across a query-block boundary.
+func (c *metadataCollector) collectFromExpression(expr ast.Expression, want extractKind, aliases map[string]struct{}) {
+	want &= extractExprKinds
+	if expr == nil || want == 0 {
 		return
 	}
 
 	switch e := expr.(type) {
+	case *ast.Identifier:
+		c.addColumn(e.Table, e.Name, want, aliases)
+	case *ast.BinaryExpression:
+		c.collectFromExpression(e.Left, want, aliases)
+		c.collectFromExpression(e.Right, want, aliases)
 	case *ast.FunctionCall:
-		if e.Name != "" {
-			fc.functions[e.Name] = true
+		if want&extractFunctions != 0 {
+			c.addFunction(e.Name)
 		}
 		for _, arg := range e.Arguments {
-			fc.collectFromExpression(arg)
+			c.collectFromExpression(arg, want, aliases)
 		}
 		if e.Filter != nil {
-			fc.collectFromExpression(e.Filter)
+			c.collectFromExpression(e.Filter, want, aliases)
 		}
-	case *ast.BinaryExpression:
-		fc.collectFromExpression(e.Left)
-		fc.collectFromExpression(e.Right)
 	case *ast.UnaryExpression:
-		fc.collectFromExpression(e.Expr)
+		c.collectFromExpression(e.Expr, want, aliases)
+	case *ast.ParenthesizedExpression:
+		c.collectFromExpression(e.Expr, want, aliases)
+	case *ast.FieldAccessExpression:
+		c.collectFromExpression(e.Expr, want, aliases)
 	case *ast.InExpression:
-		fc.collectFromExpression(e.Expr)
+		c.collectFromExpression(e.Expr, want, aliases)
 		for _, item := range e.List {
-			fc.collectFromExpression(item)
+			c.collectFromExpression(item, want, aliases)
 		}
 	case *ast.BetweenExpression:
-		fc.collectFromExpression(e.Expr)
-		fc.collectFromExpression(e.Lower)
-		fc.collectFromExpression(e.Upper)
+		c.collectFromExpression(e.Expr, want, aliases)
+		c.collectFromExpression(e.Lower, want, aliases)
+		c.collectFromExpression(e.Upper, want, aliases)
 	case *ast.CaseExpression:
 		if e.Value != nil {
-			fc.collectFromExpression(e.Value)
+			c.collectFromExpression(e.Value, want, aliases)
 		}
 		for _, when := range e.WhenClauses {
-			fc.collectFromExpression(when.Condition)
-			fc.collectFromExpression(when.Result)
+			c.collectFromExpression(when.Condition, want, aliases)
+			c.collectFromExpression(when.Result, want, aliases)
 		}
 		if e.ElseClause != nil {
-			fc.collectFromExpression(e.ElseClause)
+			c.collectFromExpression(e.ElseClause, want, aliases)
 		}
 	case *ast.CastExpression:
-		fc.collectFromExpression(e.Expr)
+		c.collectFromExpression(e.Expr, want, aliases)
 	case *ast.SubstringExpression:
-		fc.collectFromExpression(e.Str)
-		fc.collectFromExpression(e.Start)
+		c.collectFromExpression(e.Str, want, aliases)
+		c.collectFromExpression(e.Start, want, aliases)
 		if e.Length != nil {
-			fc.collectFromExpression(e.Length)
+			c.collectFromExpression(e.Length, want, aliases)
 		}
 	case *ast.ExtractExpression:
-		fc.collectFromExpression(e.Source)
+		c.collectFromExpression(e.Source, want, aliases)
 	case *ast.PositionExpression:
-		fc.collectFromExpression(e.Substr)
-		fc.collectFromExpression(e.Str)
+		c.collectFromExpression(e.Substr, want, aliases)
+		c.collectFromExpression(e.Str, want, aliases)
 	case *ast.ListExpression:
 		for _, v := range e.Values {
-			fc.collectFromExpression(v)
+			c.collectFromExpression(v, want, aliases)
 		}
 	case *ast.AliasedExpression:
 		// Unwrap the aliased expression and collect from inner expression
-		fc.collectFromExpression(e.Expr)
+		c.collectFromExpression(e.Expr, want, aliases)
+	case *ast.KeywordArgument:
+		c.collectFromExpression(e.Value, want, aliases)
+	case *ast.MatchAgainstExpression:
+		if want&extractFunctions != 0 {
+			c.addFunction("MATCH")
+		}
+		for _, col := range e.Columns {
+			c.collectFromExpression(col, want, aliases)
+		}
+		c.collectFromExpression(e.Query, want, aliases)
+	case *ast.OuterJoinMarker:
+		c.collectFromExpression(e.Expr, want, aliases)
+	case *ast.ConnectByRootExpression:
+		c.collectFromExpression(e.Expr, want, aliases)
+	case *ast.AssignmentExpression:
+		c.collectFromExpression(e.Value, want, aliases)
+	case *ast.IntervalExpression:
+		c.collectFromExpression(e.ValueExpr, want, aliases)
 	}
 }
 
-func (fc *functionCollector) toSlice() []string {
-	result := make([]string, 0, len(fc.functions))
-	for function := range fc.functions {
-		result = append(result, function)
+// stringSetToSlice returns the keys of m as independent strings. AST values
+// are substrings of the parsed SQL, so returning them as-is would let a
+// caller that keeps only a table name keep the whole input alive. Each
+// distinct value is copied once, into a single allocation shared by the
+// result (see detachStrings). The keys are returned in ascending byte order
+// so the output is deterministic regardless of map iteration order (#619).
+func stringSetToSlice(m map[string]struct{}) []string {
+	result := make([]string, 0, len(m))
+	for k := range m {
+		result = append(result, k)
+	}
+	slices.Sort(result)
+	detachStrings(result)
+	return result
+}
+
+// compareQualifiedName is a total order over all three fields: Schema, then
+// Table, then Name.
+func compareQualifiedName(a, b QualifiedName) int {
+	return cmp.Or(
+		strings.Compare(a.Schema, b.Schema),
+		strings.Compare(a.Table, b.Table),
+		strings.Compare(a.Name, b.Name),
+	)
+}
+
+// qualifiedSetToSlice returns the keys of m with every part copied; see
+// stringSetToSlice. The result is sorted by (Schema, Table, Name) so the
+// output is deterministic regardless of map iteration order (#619).
+func qualifiedSetToSlice(m map[QualifiedName]struct{}) []QualifiedName {
+	result := make([]QualifiedName, 0, len(m))
+	parts := 0
+	for k := range m {
+		result = append(result, k)
+		parts += len(k.Schema) + len(k.Table) + len(k.Name)
+	}
+	slices.SortFunc(result, compareQualifiedName)
+	if parts == 0 {
+		return result
+	}
+	var b strings.Builder
+	b.Grow(parts)
+	for _, q := range result {
+		b.WriteString(q.Schema)
+		b.WriteString(q.Table)
+		b.WriteString(q.Name)
+	}
+	arena, off := b.String(), 0
+	next := func(s string) string {
+		s, off = arena[off:off+len(s)], off+len(s)
+		return s
+	}
+	for i := range result {
+		q := &result[i]
+		q.Schema, q.Table, q.Name = next(q.Schema), next(q.Table), next(q.Name)
 	}
 	return result
+}
+
+// detachStrings rewrites each element of ss to an equal string backed by one
+// fresh allocation holding all of them, so none aliases the parsed SQL.
+func detachStrings(ss []string) {
+	n := 0
+	for _, s := range ss {
+		n += len(s)
+	}
+	if n == 0 {
+		return
+	}
+	var b strings.Builder
+	b.Grow(n)
+	for _, s := range ss {
+		b.WriteString(s)
+	}
+	arena, off := b.String(), 0
+	for i, s := range ss {
+		ss[i], off = arena[off:off+len(s)], off+len(s)
+	}
 }
 
 // ExtractMetadata extracts comprehensive metadata from an AST in a single call.
@@ -997,9 +737,9 @@ func (fc *functionCollector) toSlice() []string {
 // ExtractTablesQualified, ExtractColumns, ExtractColumnsQualified, ExtractFunctions)
 // and returns the results in a structured Metadata object.
 //
-// Performance: This function performs multiple AST traversals (one per extraction type).
-// For better performance when you only need specific metadata, call the individual
-// extraction functions directly instead of using ExtractMetadata.
+// Performance: This function performs a single AST traversal that gathers every
+// metadata kind at once. Calling the individual extraction functions is only
+// useful when you need fewer outputs.
 //
 // Thread Safety: This function is thread-safe and can be called concurrently on
 // different AST instances.
@@ -1018,7 +758,7 @@ func (fc *functionCollector) toSlice() []string {
 //	metadata := gosqlx.ExtractMetadata(ast)
 //	fmt.Printf("Tables: %v, Columns: %v, Functions: %v\n",
 //	    metadata.Tables, metadata.Columns, metadata.Functions)
-//	// Output: Tables: [users], Columns: [name active], Functions: [COUNT]
+//	// Output: Tables: [users], Columns: [active name], Functions: [COUNT]
 //
 // Example - Query dependency analysis:
 //
@@ -1029,7 +769,7 @@ func (fc *functionCollector) toSlice() []string {
 //	ast, _ := gosqlx.Parse(sql)
 //	metadata := gosqlx.ExtractMetadata(ast)
 //	fmt.Printf("Query depends on tables: %v\n", metadata.Tables)
-//	// Output: Query depends on tables: [users orders]
+//	// Output: Query depends on tables: [orders users]
 //
 // Example - Security analysis:
 //
@@ -1058,12 +798,26 @@ func (fc *functionCollector) toSlice() []string {
 //
 // See also: Individual extraction functions for targeted metadata retrieval.
 func ExtractMetadata(astNode *ast.AST) *Metadata {
+	if astNode == nil {
+		return &Metadata{}
+	}
+
+	c := &metadataCollector{
+		want:             extractAll,
+		tables:           make(map[string]struct{}),
+		tablesQualified:  make(map[QualifiedName]struct{}),
+		columns:          make(map[string]struct{}),
+		columnsQualified: make(map[QualifiedName]struct{}),
+		functions:        make(map[string]struct{}),
+	}
+	c.collect(astNode)
+
 	return &Metadata{
-		Tables:           ExtractTables(astNode),
-		TablesQualified:  ExtractTablesQualified(astNode),
-		Columns:          ExtractColumns(astNode),
-		ColumnsQualified: ExtractColumnsQualified(astNode),
-		Functions:        ExtractFunctions(astNode),
+		Tables:           stringSetToSlice(c.tables),
+		TablesQualified:  qualifiedSetToSlice(c.tablesQualified),
+		Columns:          stringSetToSlice(c.columns),
+		ColumnsQualified: qualifiedSetToSlice(c.columnsQualified),
+		Functions:        stringSetToSlice(c.functions),
 	}
 }
 
@@ -1075,6 +829,11 @@ func ExtractMetadata(astNode *ast.AST) *Metadata {
 //
 // All slices in Metadata are deduplicated - each identifier appears only once
 // regardless of how many times it appears in the original query.
+//
+// Ordering: every slice is sorted, so repeated calls on the same AST return
+// identical slices. String slices are in ascending byte order (as by
+// slices.Sort, so upper case sorts before lower case). QualifiedName slices
+// are ordered by Schema, then Table, then Name.
 //
 // Thread Safety: Metadata instances are safe to read concurrently but should not
 // be modified after creation.
@@ -1103,7 +862,7 @@ func ExtractMetadata(astNode *ast.AST) *Metadata {
 //	fmt.Printf("  Functions used: %d (%v)\n", len(metadata.Functions), metadata.Functions)
 type Metadata struct {
 	// Tables contains simple (unqualified) table names extracted from the query.
-	// Example: ["users", "orders", "products"]
+	// Example: ["orders", "products", "users"]
 	//
 	// This includes tables from:
 	//   - FROM clauses
@@ -1120,7 +879,7 @@ type Metadata struct {
 	TablesQualified []QualifiedName
 
 	// Columns contains simple (unqualified) column names extracted from the query.
-	// Example: ["name", "email", "created_at"]
+	// Example: ["created_at", "email", "name"]
 	//
 	// This includes columns from:
 	//   - SELECT lists
@@ -1139,7 +898,7 @@ type Metadata struct {
 	ColumnsQualified []QualifiedName
 
 	// Functions contains all function names used in the query.
-	// Example: ["COUNT", "SUM", "UPPER", "NOW"]
+	// Example: ["COUNT", "NOW", "SUM", "UPPER"]
 	//
 	// This includes:
 	//   - Aggregate functions (COUNT, SUM, AVG, MIN, MAX)

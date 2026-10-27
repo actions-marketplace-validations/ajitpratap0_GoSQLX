@@ -2,6 +2,63 @@
 
 All notable changes to the "GoSQLX" extension will be documented in this file.
 
+## [1.16.0] - 2026-10-22
+
+Bundles the GoSQLX v1.16.0 language server. See the
+[main CHANGELOG](https://github.com/ajitpratap0/GoSQLX/blob/main/CHANGELOG.md)
+for the full list.
+
+### Added
+- **The `gosqlx.dialect` setting drives every feature**: diagnostics,
+  formatting, document symbols, completion and hover use the selected dialect,
+  and changing the setting restarts the language server automatically.
+- **`gosqlx.dialect` offers all 11 dialects**: `generic`, `postgresql`, `mysql`,
+  `mariadb`, `sqlserver`, `oracle`, `sqlite`, `snowflake`, `bigquery`,
+  `redshift` and `clickhouse` (it offered 6).
+
+### Changed
+- **Semantic highlighting uses standard token types**: the non-standard
+  `identifier` type is replaced by `variable` (table, column and alias names
+  and quoted identifiers); comments and placeholders are now highlighted.
+  Custom `editor.semanticTokenColorCustomizations` rules keyed on `identifier`
+  must switch to `variable`.
+- **Positions match the editor**: a tab counts as one column, and diagnostics
+  for a token after a comment point at the token, not the comment.
+- Under the `mysql` and `mariadb` dialects, `||` is parsed as logical OR.
+
+### Fixed
+- **Version reporting**: the bundled `gosqlx --version` and the language
+  server's `serverInfo.version` now report the release version (1.16.0)
+  instead of 1.14.0 and a hard-coded 1.0.0. (#846)
+
+### Security
+- markdown-it 14.3.3 in the extension's lockfile (build tooling).
+
+## [1.15.0] - 2026-07-30
+
+Bundles the GoSQLX v1.15.0 language server. The extension's own settings and
+commands are unchanged. See the
+[main CHANGELOG](https://github.com/ajitpratap0/GoSQLX/blob/main/CHANGELOG.md)
+for the full list.
+
+### Added
+- **ClickHouse at 83/83 of the QA corpus**: `ARRAY JOIN`, scalar CTEs,
+  `CREATE MATERIALIZED VIEW` with `ENGINE`/`TO`, numeric `SAMPLE` with
+  `OFFSET`, and `LIMIT offset, count` no longer produce diagnostics.
+- **Oracle**: `ROWNUM`/`ROWID`/`LEVEL`/`SYSDATE` pseudo-columns and
+  `PIVOT`/`UNPIVOT` `IN` lists with `AS` aliases parse.
+- Named `WINDOW` clauses and `EXTRACT(field FROM expr)` parse.
+
+### Fixed
+- **Document symbols** report each statement's real range instead of line 0
+  to the end of the file.
+- 37 more parser errors carry an error code and a source position, so their
+  diagnostics show a code and point at the offending token.
+
+### Security
+- `brace-expansion` pinned to `^5.0.8` in the extension's lockfile (build
+  tooling).
+
 ## [1.14.0] - 2026-04-12
 
 ### Added

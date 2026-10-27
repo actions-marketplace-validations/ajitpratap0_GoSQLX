@@ -253,6 +253,24 @@ type Capabilities struct {
 	// SupportsILike indicates case-insensitive LIKE via the ILIKE operator
 	// (PostgreSQL, Snowflake, DuckDB, Redshift).
 	SupportsILike bool
+
+	// --- Operators ---
+
+	// PipesAsLogicalOr indicates that || is the logical OR operator (with OR
+	// precedence) rather than string concatenation. This is the default in
+	// MySQL and MariaDB unless the PIPES_AS_CONCAT SQL mode is enabled; the
+	// parser exposes that mode through parser.WithPipesAsConcat. Every other
+	// dialect treats || as concatenation.
+	PipesAsLogicalOr bool
+
+	// --- Expressions ---
+
+	// SupportsCompositeFieldAccess indicates field selection on a
+	// parenthesized value: (expr).field, (expr).* and (SELECT ...).field.
+	// This is the SQL:1999 <field reference> on a row / composite value
+	// (PostgreSQL composite types, BigQuery STRUCT values). Dialects without
+	// composite row values (MySQL, MariaDB, SQL Server, SQLite, ...) reject it.
+	SupportsCompositeFieldAccess bool
 }
 
 // Capabilities returns the capability matrix for d.
@@ -277,6 +295,7 @@ func (d Dialect) Capabilities() Capabilities {
 			SupportsMaterializedView:      true,
 			SupportsDoubleQuoteIdentifier: true,
 			SupportsILike:                 true,
+			SupportsCompositeFieldAccess:  true, // (row).field
 		}
 
 	case MySQL:
@@ -286,6 +305,7 @@ func (d Dialect) Capabilities() Capabilities {
 			SupportsIndexHints:            true,
 			SupportsBacktickQuoting:       true,
 			SupportsDoubleQuoteIdentifier: true, // when ANSI_QUOTES is set
+			PipesAsLogicalOr:              true, // unless PIPES_AS_CONCAT is set
 		}
 
 	case MariaDB:
@@ -297,6 +317,7 @@ func (d Dialect) Capabilities() Capabilities {
 			SupportsConnectBy:             true, // MariaDB 10.2+
 			SupportsBacktickQuoting:       true,
 			SupportsDoubleQuoteIdentifier: true,
+			PipesAsLogicalOr:              true, // unless PIPES_AS_CONCAT is set
 		}
 
 	case SQLServer:
@@ -376,6 +397,7 @@ func (d Dialect) Capabilities() Capabilities {
 			SupportsMaterializedView:      true,
 			SupportsBacktickQuoting:       true,
 			SupportsDoubleQuoteIdentifier: true,
+			SupportsCompositeFieldAccess:  true, // (struct_expr).field
 		}
 
 	case Redshift:
@@ -397,6 +419,7 @@ func (d Dialect) Capabilities() Capabilities {
 			SupportsMerge:                 true,
 			SupportsReturning:             false, // RETURNING is PG/Oracle, not ANSI
 			SupportsDoubleQuoteIdentifier: true,
+			SupportsCompositeFieldAccess:  true, // SQL:1999 <field reference>
 		}
 
 	case Unknown:
@@ -413,6 +436,7 @@ func (d Dialect) Capabilities() Capabilities {
 			SupportsReturning:             true,
 			SupportsDoubleQuoteIdentifier: true,
 			SupportsILike:                 true,
+			SupportsCompositeFieldAccess:  true, // PostgreSQL-ish default
 		}
 	}
 }

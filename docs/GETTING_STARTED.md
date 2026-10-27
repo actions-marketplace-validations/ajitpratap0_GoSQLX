@@ -1,17 +1,6 @@
-# Getting Started with GoSQLX in 5 Minutes
+# Getting Started
 
 Welcome! This guide will get you parsing SQL in under 5 minutes. No prior experience with GoSQLX required.
-
-**What's New in v1.14.0:**
-- **Dialect-Aware Formatting**: `transform.FormatSQLWithDialect(stmt, dialect)` renders TOP / FETCH FIRST / LIMIT per dialect (closes #479)
-- **Snowflake Dialect at 100%** (87/87 QA corpus): MATCH_RECOGNIZE, @stage references, SAMPLE/TABLESAMPLE, QUALIFY, VARIANT colon-paths, time-travel (AT/BEFORE), MINUS, LATERAL FLATTEN, TRY_CAST, IGNORE/RESPECT NULLS, LIKE ANY/ALL, CREATE STAGE/STREAM/TASK/PIPE stubs
-- **ClickHouse Dialect 83%** (69/83 QA corpus, up from 53%): nested column types (Nullable, Array, Map, LowCardinality), parametric aggregates, bare-bracket arrays, ORDER BY WITH FILL, CODEC, WITH TOTALS, LIMIT BY, ANY/ALL JOIN, SETTINGS/TTL, INSERT FORMAT, `table`/`partition` as identifiers (closes #480)
-- **MariaDB Dialect**: SEQUENCE DDL, temporal tables, CONNECT BY hierarchical queries
-- **SQL Transpilation**: MySQL↔PostgreSQL and PostgreSQL→SQLite dialect conversion + `gosqlx transpile` CLI subcommand
-- **Live Schema Introspection**: `pkg/schema/db` with PostgreSQL, MySQL, and SQLite loaders
-- **30 Linter Rules**: expanded from 10 to 30 (safety, performance, naming categories)
-- **Integrations**: `integrations/opentelemetry` (OTel spans) and `integrations/gorm` (query metadata plugin)
-- **New CLI Subcommands**: `transpile`, `optimize`, `stats`, `watch`, `action`
 
 ---
 
@@ -63,12 +52,12 @@ echo "select * from users where age>18" | gosqlx format
 echo "SELECT COUNT(*) FROM orders GROUP BY status" | gosqlx analyze
 ```
 
-**Available CLI Commands (v1.14.0):**
+**Available CLI Commands:**
 - `validate` - Ultra-fast SQL validation with security scanning
 - `format` - High-performance SQL formatting with style options
 - `analyze` - Advanced SQL analysis with complexity metrics
 - `parse` - AST structure inspection (JSON/text output)
-- `lint` - Check SQL code for style issues (30 built-in rules)
+- `lint` - Check SQL code for style issues (rules L001-L010; all 30 rules run through the Go library with `gosqlx.Lint`)
 - `transpile` - Convert SQL between dialects (MySQL ↔ PostgreSQL, PostgreSQL → SQLite)
 - `optimize` - Run optimization advisor (OPT-001 through OPT-020)
 - `action` - GitHub Actions integration with annotations
@@ -78,13 +67,13 @@ echo "SELECT COUNT(*) FROM orders GROUP BY status" | gosqlx analyze
 - `config` - Manage configuration files (.gosqlx.yml)
 - `completion` - Shell autocompletion for bash/zsh/fish
 
-**New in v1.14.0:**
+**More CLI examples:**
 ```bash
 # Security scanning for SQL injection
 gosqlx validate --security query.sql
 
 # Lint SQL files with auto-fix
-gosqlx lint --fix queries/*.sql
+gosqlx lint --auto-fix queries/*.sql
 
 # Start LSP server for VSCode/Neovim
 gosqlx lsp --log /tmp/lsp.log
@@ -93,7 +82,7 @@ gosqlx lsp --log /tmp/lsp.log
 gosqlx format --config .gosqlx.yml query.sql
 ```
 
-See [CLI Guide](/docs/cli-guide) for complete documentation.
+See [CLI Guide](CLI_GUIDE.md) for complete documentation.
 
 ---
 
@@ -143,200 +132,13 @@ go run main.go
 
 **That's it!** Just 3 lines of code. No pool management, no manual cleanup - everything is handled automatically.
 
----
-
-## Step 4: v1.14.0 Feature Examples (2 minutes)
-
-### PostgreSQL Extensions
-
-```go
-package main
-
-import (
-    "fmt"
-    "log"
-
-    "github.com/ajitpratap0/GoSQLX/pkg/gosqlx"
-)
-
-func main() {
-    // Parse PostgreSQL JSON operators
-    jsonQuery := `
-        SELECT data->>'name' AS name,
-               data->'address'->>'city' AS city
-        FROM users
-        WHERE profile @> '{"role": "admin"}'
-    `
-    ast, err := gosqlx.Parse(jsonQuery)
-    if err != nil {
-        log.Fatal(err)
-    }
-    fmt.Println("Parsed JSON operator query successfully!")
-
-    // Parse LATERAL JOIN (correlated subquery in FROM clause)
-    lateralQuery := `
-        SELECT u.name, r.order_date
-        FROM users u,
-        LATERAL (
-            SELECT * FROM orders
-            WHERE user_id = u.id
-            ORDER BY order_date DESC
-            LIMIT 3
-        ) r
-    `
-    ast, err = gosqlx.Parse(lateralQuery)
-    if err != nil {
-        log.Fatal(err)
-    }
-    fmt.Println("Parsed LATERAL JOIN successfully!")
-
-    // Parse DISTINCT ON (PostgreSQL-specific)
-    distinctOnQuery := `
-        SELECT DISTINCT ON (dept_id) dept_id, name, salary
-        FROM employees
-        ORDER BY dept_id, salary DESC
-    `
-    ast, err = gosqlx.Parse(distinctOnQuery)
-    if err != nil {
-        log.Fatal(err)
-    }
-    fmt.Println("Parsed DISTINCT ON successfully!")
-
-    // Parse FILTER clause (SQL:2003 conditional aggregation)
-    filterQuery := `
-        SELECT
-            COUNT(*) FILTER (WHERE status = 'active') AS active_count,
-            SUM(amount) FILTER (WHERE type = 'credit') AS total_credits
-        FROM transactions
-    `
-    ast, err = gosqlx.Parse(filterQuery)
-    if err != nil {
-        log.Fatal(err)
-    }
-    fmt.Println("Parsed FILTER clause successfully!")
-}
-```
-
-### Security Scanning
-
-```go
-package main
-
-import (
-    "fmt"
-    "log"
-
-    "github.com/ajitpratap0/GoSQLX/pkg/sql/security"
-)
-
-func main() {
-    // Scan SQL for injection vulnerabilities
-    suspiciousSQL := "SELECT * FROM users WHERE id = '" + userInput + "'"
-
-    scanner := security.NewScanner()
-    result := scanner.Scan(suspiciousSQL)
-
-    if len(result.Threats) > 0 {
-        fmt.Printf("Found %d security threats:\n", len(result.Threats))
-        for _, threat := range result.Threats {
-            fmt.Printf("  [%s] %s at line %d\n",
-                threat.Severity, threat.Description, threat.Location.Line)
-        }
-    } else {
-        fmt.Println("No security threats detected!")
-    }
-}
-```
-
-### Linting SQL
-
-```go
-package main
-
-import (
-    "fmt"
-    "log"
-
-    "github.com/ajitpratap0/GoSQLX/pkg/linter"
-)
-
-func main() {
-    // Create linter with default rules (L001-L010)
-    l := linter.New()
-
-    sql := "select * from users where name='john'"
-
-    // Run linting
-    violations, err := l.Lint(sql)
-    if err != nil {
-        log.Fatal(err)
-    }
-
-    if len(violations) > 0 {
-        fmt.Printf("Found %d style violations:\n", len(violations))
-        for _, v := range violations {
-            fmt.Printf("  [%s] %s at line %d\n", v.Rule, v.Message, v.Line)
-        }
-    } else {
-        fmt.Println("No style violations found!")
-    }
-}
-```
-
-### More Quick Examples
-
-```go
-package main
-
-import (
-    "context"
-    "fmt"
-    "log"
-    "time"
-
-    "github.com/ajitpratap0/GoSQLX/pkg/gosqlx"
-)
-
-func main() {
-    // Validate SQL without parsing
-    if err := gosqlx.Validate("SELECT * FROM users"); err != nil {
-        fmt.Println("Invalid SQL:", err)
-    } else {
-        fmt.Println("Valid SQL!")
-    }
-
-    // Parse multiple queries efficiently (reuses internal resources)
-    queries := []string{
-        "SELECT * FROM users",
-        "SELECT * FROM orders",
-        "SELECT * FROM products",
-    }
-    asts, err := gosqlx.ParseMultiple(queries)
-    if err != nil {
-        log.Fatal(err)
-    }
-    fmt.Printf("Parsed %d queries\n", len(asts))
-
-    // Parse with timeout for long queries
-    sql := "SELECT * FROM large_table"
-    ast, err := gosqlx.ParseWithTimeout(sql, 5*time.Second)
-    if err == context.DeadlineExceeded {
-        fmt.Println("Query took too long to parse")
-    }
-
-    // Parse from byte slice (zero-copy optimization)
-    sqlBytes := []byte("SELECT * FROM users")
-    ast, err = gosqlx.ParseBytes(sqlBytes)
-}
-```
-
-> **Performance Note:** The simple API has < 1% overhead compared to the low-level API. Use it everywhere unless you need fine-grained control over resource management.
+For a tour of the features (PostgreSQL extensions, security scanning, linting), see the [Feature Tour](FEATURE_TOUR.md).
 
 ---
 
-## Step 5: Common Use Cases (1 minute)
+## Step 4: Common Use Cases (1 minute)
 
-### Validate SQL in Your Application:
+### Validate SQL in Your Application
 ```go
 func ValidateUserQuery(sql string) error {
     // Simple validation
@@ -355,7 +157,7 @@ func ValidateUserQuery(sql string) error {
 }
 ```
 
-### Process Multiple Queries:
+### Process Multiple Queries
 ```go
 func ProcessBatch(queries []string) error {
     asts, err := gosqlx.ParseMultiple(queries)
@@ -370,24 +172,23 @@ func ProcessBatch(queries []string) error {
 }
 ```
 
-### Lint SQL Before Deployment:
+### Lint SQL Before Deployment
 ```go
 func ValidateCodeStyle(sql string) error {
-    l := linter.New()
-    violations, err := l.Lint(sql)
+    result, err := gosqlx.Lint(sql)
     if err != nil {
         return err
     }
 
-    if len(violations) > 0 {
-        return fmt.Errorf("found %d style violations", len(violations))
+    if len(result.Violations) > 0 {
+        return fmt.Errorf("found %d style violations", len(result.Violations))
     }
 
     return nil
 }
 ```
 
-### Use in CI/CD:
+### Use in CI/CD
 ```bash
 # In your .github/workflows/test.yml
 - name: Validate SQL
@@ -399,18 +200,18 @@ func ValidateCodeStyle(sql string) error {
     gosqlx validate --security queries/*.sql
 
     # Enforce style
-    gosqlx lint --check migrations/*.sql queries/*.sql
+    gosqlx lint --fail-on-warn migrations/*.sql queries/*.sql
 
     # Format check
     gosqlx format --check --diff queries/*.sql
 ```
 
-### IDE Integration with LSP:
+### IDE Integration with LSP
 ```bash
 # Start LSP server for VSCode/Neovim
 gosqlx lsp --log /tmp/lsp.log
 
-# Or in VSCode settings.json:
+# Or in VSCode settings.json
 {
   "sql.lsp.command": "gosqlx",
   "sql.lsp.args": ["lsp"]
@@ -422,16 +223,17 @@ gosqlx lsp --log /tmp/lsp.log
 ## What's Next?
 
 ### Essential Guides:
-- **[Usage Guide](/docs/usage-guide)** - Comprehensive patterns and examples
-- **[CLI Guide](/docs/cli-guide)** - Full CLI documentation and all commands
-- **[LSP Guide](/docs/lsp-guide)** - Complete LSP server documentation for IDE integration
-- **[MCP Server Guide](/docs/mcp-guide)** - Use GoSQLX as MCP tools inside Claude, Cursor, and other AI assistants
-- **[Linting Rules](/docs/linting-rules)** - All 30 linting rules reference
-- **[Configuration](/docs/configuration)** - Configuration file (.gosqlx.yml) guide
-- **[API Reference](/docs/api-reference)** - Complete API documentation
+- **[Feature Tour](FEATURE_TOUR.md)** - PostgreSQL extensions, security scanning, and linting examples
+- **[Usage Guide](USAGE_GUIDE.md)** - Comprehensive patterns and examples
+- **[CLI Guide](CLI_GUIDE.md)** - Full CLI documentation and all commands
+- **[LSP Guide](LSP_GUIDE.md)** - Complete LSP server documentation for IDE integration
+- **[MCP Server Guide](MCP_GUIDE.md)** - Use GoSQLX as MCP tools inside Claude, Cursor, and other AI assistants
+- **[Linting Rules](LINTING_RULES.md)** - All 30 linting rules reference
+- **[Configuration](CONFIGURATION.md)** - Configuration file (.gosqlx.yml) guide
+- **[API Reference](API_REFERENCE.md)** - Complete API documentation
 - **[Examples](https://github.com/ajitpratap0/GoSQLX/tree/main/examples)** - Real-world code examples
 
-### v1.14.0 Feature Guides:
+### Feature Guides:
 - **Dialect-Aware Transforms:**
   - `transform.FormatSQLWithDialect(stmt, dialect)` for dialect-specific SQL output
   - `transform.ParseSQLWithDialect(sql, dialect)` for dialect-aware parsing
@@ -449,7 +251,7 @@ gosqlx lsp --log /tmp/lsp.log
 
 - **Expanded Dialects:**
   - Snowflake at 100% QA pass (87/87: MATCH_RECOGNIZE, @stage, SAMPLE, QUALIFY, VARIANT, time-travel)
-  - ClickHouse 83% QA pass (69/83, up from 53%: nested types, parametric aggregates, WITH FILL, CODEC)
+  - ClickHouse 83% QA pass at v1.14.0, up from 53% (nested types, parametric aggregates, WITH FILL, CODEC); now 83/83 as of v1.15.0
   - MariaDB with SEQUENCE, temporal tables, CONNECT BY
 
 - **IDE Integration:**
@@ -457,29 +259,29 @@ gosqlx lsp --log /tmp/lsp.log
   - Semantic tokens + diagnostic debouncing
   - Code completion for SQL keywords
   - Auto-formatting on save
-  - See [LSP Guide](/docs/lsp-guide) for setup instructions
+  - See [LSP Guide](LSP_GUIDE.md) for setup instructions
 
 - **Security Features:**
   - SQL injection pattern detection
   - Severity classification (HIGH/MEDIUM/LOW)
   - OpenSSF Scorecard workflow
-  - See [Usage Guide](/docs/usage-guide) for security scanning patterns
+  - See [Usage Guide](USAGE_GUIDE.md) for security scanning patterns
 
 - **Code Quality:**
   - 30 built-in linter rules (safety, performance, naming, style)
   - Auto-fix capabilities for common issues
   - OPT-001 through OPT-020 optimization advisor
   - Query fingerprinting + normalization
-  - See [Linting Rules](/docs/linting-rules) for complete reference
+  - See [Linting Rules](LINTING_RULES.md) for complete reference
 
 ### Advanced Topics:
 - **Low-Level API** - For performance-critical applications (>100K queries/sec)
 - **Object Pooling** - Manual resource management for fine-grained control
 - **Multi-Dialect Support** - PostgreSQL, MySQL, MariaDB, SQL Server, Oracle, SQLite, Snowflake, ClickHouse
 - **Unicode Support** - Full international character support
-- **SQL Compatibility** - See [SQL Compatibility](/docs/sql-compatibility) for dialect matrix
+- **SQL Compatibility** - See [SQL Compatibility](SQL_COMPATIBILITY.md) for dialect matrix
 
-See [Usage Guide](/docs/usage-guide) for advanced patterns.
+See [Usage Guide](USAGE_GUIDE.md) for advanced patterns.
 
 ---
 
@@ -506,23 +308,21 @@ gosqlx validate "your SQL here"
 ```
 
 ### Need Help?
-- **[Troubleshooting Guide](/docs/troubleshooting)** - Common issues and solutions
+- **[Troubleshooting Guide](TROUBLESHOOTING.md)** - Common issues and solutions
 - **[GitHub Issues](https://github.com/ajitpratap0/GoSQLX/issues)** - Report bugs or ask questions
 - **[Discussions](https://github.com/ajitpratap0/GoSQLX/discussions)** - Community Q&A
 
 ---
 
-## v1.14.0 Feature Highlights
+## Feature Highlights
 
 ### Production-Ready Performance
-- **1.38M+ operations/second** sustained throughput
-- **1.5M peak** operations with memory-efficient pooling
-- **<1μs latency** for complex queries with window functions
+- **~0.6 µs** to parse a window-function query (parse stage only, Apple M4, Go 1.27; see `performance_baselines.json`)
 - **Zero race conditions** - validated with comprehensive concurrent testing
 
 ### SQL Compliance
 - **~80-85% SQL-99 compliance** including window functions, CTEs, set operations
-- **Snowflake at 100%** of the QA corpus (87/87); **ClickHouse at 83%** (69/83, up from 53%)
+- **Snowflake at 100%** of the QA corpus (87/87); **ClickHouse at 100%** (83/83 as of v1.15.0)
 - **Multi-dialect support** - PostgreSQL, MySQL, MariaDB, SQL Server, Oracle, SQLite, Snowflake, ClickHouse
 - **Full Unicode support** for international SQL processing
 
@@ -543,7 +343,7 @@ gosqlx validate "your SQL here"
 - ✓ Installing GoSQLX (library and CLI)
 - ✓ Validating and formatting SQL with CLI
 - ✓ Parsing SQL in Go applications with simple API
-- ✓ Using v1.14.0 features (dialect-aware transforms, transpilation, schema introspection, 30 linter rules)
+- ✓ Using advanced features (dialect-aware transforms, transpilation, schema introspection, 30 linter rules)
 - ✓ Common use cases and patterns
 - ✓ Where to find more help
 
@@ -555,4 +355,4 @@ gosqlx validate "your SQL here"
 
 ---
 
-*Built by the GoSQLX community - Production-ready since v1.12.0, ClickHouse dialect since v1.13.0, dialect-aware transforms since v1.14.0*
+*Built by the GoSQLX community*

@@ -1,12 +1,13 @@
 'use client';
-import React, { useState, useEffect, useCallback, useRef, Suspense } from "react";
-import { motion } from 'motion/react';
+import React, { useState, useEffect, useCallback, useMemo, useRef, Suspense } from "react";
 import { useWasm } from "./WasmLoader";
 import SqlEditor from "./SqlEditor";
 import AstTab from "./AstTab";
 import FormatTab from "./FormatTab";
-import LintTab, { type LintViolation } from "./LintTab";
-import type { AnalysisData } from "./AnalyzeTab";
+import LintTab from "./LintTab";
+import type { AnalysisData, LintData } from "./bridgeTypes";
+import type { EditorErrorMarker } from "./editorDiagnostics";
+import type { HighlightSource } from "./editorHighlight";
 const AnalyzeTab = React.lazy(() => import("./AnalyzeTab"));
 
 const DEFAULT_SQL = `SELECT u.id, u.name, COUNT(o.id) AS order_count
@@ -40,9 +41,11 @@ const TABS: { id: TabId; label: string }[] = [
 ];
 
 interface Results {
+  /** The SQL these results were computed for. */
+  source: string | null;
   ast: (Record<string, unknown> & { error?: string }) | null;
   format: string | { result?: string; formatted?: string; error?: string } | null;
-  lint: { error?: string; violations?: LintViolation[]; results?: LintViolation[] } | LintViolation[] | null;
+  lint: LintData | null;
   analyze: AnalysisData | null;
 }
 
@@ -52,6 +55,7 @@ export default function Playground() {
   const [dialect, setDialect] = useState("generic");
   const [activeTab, setActiveTab] = useState<TabId>("ast");
   const [results, setResults] = useState<Results>({
+    source: null,
     ast: null,
     format: null,
     lint: null,
@@ -62,7 +66,7 @@ export default function Playground() {
   const runAll = useCallback(
     (query: string, dial: string) => {
       if (!api || !query.trim()) {
-        setResults({ ast: null, format: null, lint: null, analyze: null });
+        setResults({ source: null, ast: null, format: null, lint: null, analyze: null });
         return;
       }
 
@@ -87,6 +91,7 @@ export default function Playground() {
 
         if (runId === runIdRef.current) {
           setResults({
+            source: query,
             ast: astResult,
             format: formatResult,
             lint: lintResult,
@@ -111,6 +116,19 @@ export default function Playground() {
     []
   );
 
+  // Lint and Analyze both parse the SQL and locate a parse error the same way.
+  const errorSpan = results.lint?.parse_error_span ?? results.analyze?.parse_error_span;
+  const errorMarker = useMemo<EditorErrorMarker | null>(
+    () => (results.source !== null && errorSpan ? { source: results.source, span: errorSpan } : null),
+    [results.source, errorSpan],
+  );
+
+  // GoSQLX highlighting in the selected dialect once the parser is loaded.
+  const highlighter = useMemo<HighlightSource | null>(
+    () => (api ? (text: string) => api.highlight(text, dialect).spans : null),
+    [api, dialect],
+  );
+
   const [copied, setCopied] = useState(false);
 
   const handleCopy = useCallback(() => {
@@ -122,51 +140,51 @@ export default function Playground() {
 
   if (loading) {
     return (
-      <div className="flex flex-col h-full bg-[#09090b]" aria-busy="true" aria-label="Loading SQL parser">
+      <div className="flex flex-col h-full bg-bg" aria-busy="true" aria-label="Loading SQL parser">
         {/* Skeleton toolbar */}
-        <div className="flex items-center justify-between px-4 py-2 border-b border-slate-800 bg-slate-900/50">
+        <div className="flex items-center justify-between px-4 py-2 border-b border-border bg-fg/[0.03]">
           <div className="flex items-center gap-3">
-            <div className="animate-pulse bg-zinc-800 rounded h-4 w-28" />
-            <div className="h-4 w-px bg-slate-700" />
-            <div className="animate-pulse bg-zinc-800 rounded h-6 w-36" />
+            <div className="animate-pulse bg-bg-overlay rounded h-4 w-28" />
+            <div className="h-4 w-px bg-bg-overlay" />
+            <div className="animate-pulse bg-bg-overlay rounded h-6 w-36" />
           </div>
-          <div className="animate-pulse bg-zinc-800 rounded h-4 w-20" />
+          <div className="animate-pulse bg-bg-overlay rounded h-4 w-20" />
         </div>
         {/* Skeleton panels */}
-        <div className="flex flex-col lg:flex-row flex-1 min-h-0">
+        <div className="flex flex-col lg:flex-row flex-1 min-h-0 border-x border-b border-pane-border">
           {/* Left: editor skeleton */}
-          <div className="w-full lg:w-1/2 border-r border-slate-800 flex flex-col min-h-[240px] lg:min-h-0 p-4 gap-3">
-            <div className="animate-pulse bg-zinc-800 rounded h-3 w-3/4" />
-            <div className="animate-pulse bg-zinc-800 rounded h-3 w-full" />
-            <div className="animate-pulse bg-zinc-800 rounded h-3 w-5/6" />
-            <div className="animate-pulse bg-zinc-800 rounded h-3 w-2/3" />
-            <div className="animate-pulse bg-zinc-800 rounded h-3 w-4/5" />
+          <div className="w-full lg:w-1/2 border-r border-border bg-pane-bg flex flex-col min-h-[240px] lg:min-h-0 p-4 gap-3">
+            <div className="animate-pulse bg-bg-overlay rounded h-3 w-3/4" />
+            <div className="animate-pulse bg-bg-overlay rounded h-3 w-full" />
+            <div className="animate-pulse bg-bg-overlay rounded h-3 w-5/6" />
+            <div className="animate-pulse bg-bg-overlay rounded h-3 w-2/3" />
+            <div className="animate-pulse bg-bg-overlay rounded h-3 w-4/5" />
           </div>
           {/* Right: tab + content skeleton */}
-          <div className="w-full lg:w-1/2 flex flex-col min-h-0">
-            <div className="flex border-b border-slate-800 bg-slate-900/30 gap-2 px-2 py-1">
+          <div className="w-full lg:w-1/2 bg-pane-bg flex flex-col min-h-0">
+            <div className="flex border-b border-border bg-fg/[0.03] gap-2 px-2 py-1">
               {[80, 72, 60, 88].map((w, i) => (
-                <div key={i} className={`animate-pulse bg-zinc-800 rounded h-6`} style={{ width: w }} />
+                <div key={i} className={`animate-pulse bg-bg-overlay rounded h-6`} style={{ width: w }} />
               ))}
             </div>
             <div className="flex-1 p-4 flex flex-col gap-3">
-              <div className="animate-pulse bg-zinc-800 rounded h-3 w-1/2" />
-              <div className="animate-pulse bg-zinc-800 rounded h-3 w-3/4" />
-              <div className="animate-pulse bg-zinc-800 rounded h-3 w-2/3" />
+              <div className="animate-pulse bg-bg-overlay rounded h-3 w-1/2" />
+              <div className="animate-pulse bg-bg-overlay rounded h-3 w-3/4" />
+              <div className="animate-pulse bg-bg-overlay rounded h-3 w-2/3" />
             </div>
           </div>
         </div>
         {/* Progress overlay at bottom */}
-        <div className="px-4 py-2 border-t border-slate-800 bg-slate-900/50 flex items-center gap-3">
-          <div className="inline-block w-4 h-4 border-2 border-blue-500 border-t-transparent rounded-full animate-spin flex-shrink-0" role="status" />
-          <p className="text-slate-400 text-xs">
+        <div className="px-4 py-2 border-t border-border bg-fg/[0.03] flex items-center gap-3">
+          <div className="inline-block w-4 h-4 border-2 border-info border-t-transparent rounded-full animate-spin flex-shrink-0" role="status" />
+          <p className="text-fg-muted text-xs">
             {progress < 1
               ? `Downloading SQL parser… ${Math.round(progress * 100)}%`
               : "Initializing…"}
           </p>
           {progress > 0 && progress < 1 && (
             <div
-              className="flex-1 bg-slate-700 rounded-full h-1"
+              className="flex-1 bg-bg-overlay rounded-full h-1"
               role="progressbar"
               aria-valuenow={Math.round(progress * 100)}
               aria-valuemin={0}
@@ -174,7 +192,7 @@ export default function Playground() {
               aria-label="Download progress"
             >
               <div
-                className="bg-blue-500 h-1 rounded-full transition-all duration-300"
+                className="bg-info h-1 rounded-full transition-all duration-300"
                 style={{ width: `${progress * 100}%` }}
               />
             </div>
@@ -186,16 +204,16 @@ export default function Playground() {
 
   if (error) {
     return (
-      <div className="flex items-center justify-center h-full bg-[#09090b]">
+      <div className="flex items-center justify-center h-full bg-bg">
         <div className="max-w-md text-center space-y-4">
-          <div className="w-12 h-12 rounded-full bg-red-500/20 flex items-center justify-center mx-auto">
-            <svg className="w-6 h-6 text-red-400" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+          <div className="w-12 h-12 rounded-full bg-danger/20 flex items-center justify-center mx-auto">
+            <svg className="w-6 h-6 text-danger" fill="none" stroke="currentColor" viewBox="0 0 24 24">
               <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M12 8v4m0 4h.01M21 12a9 9 0 11-18 0 9 9 0 0118 0z" />
             </svg>
           </div>
-          <p className="text-red-400 font-medium">Failed to load SQL parser</p>
-          <p className="text-slate-400 text-sm">{error.message}</p>
-          <p className="text-slate-400 text-xs">Try refreshing the page to retry.</p>
+          <p className="text-danger font-medium">Failed to load SQL parser</p>
+          <p className="text-fg-muted text-sm">{error.message}</p>
+          <p className="text-fg-muted text-xs">Try refreshing the page to retry.</p>
         </div>
       </div>
     );
@@ -204,20 +222,19 @@ export default function Playground() {
   const hasResults = results.ast !== null;
 
   return (
-    <div className="flex flex-col h-full bg-[#09090b]">
+    <div className="flex flex-col h-full bg-bg">
       {/* Top toolbar */}
-      <div className="flex items-center justify-between px-4 py-2 border-b border-slate-800 bg-slate-900/50 min-h-[44px]">
+      <div className="flex items-center justify-between px-4 py-2 border-b border-border bg-fg/[0.03] min-h-[44px]">
         <div className="flex items-center gap-3">
-          <h1 className="sr-only">SQL Playground</h1>
-          <span className="hidden sm:block text-sm font-semibold text-slate-200" aria-hidden="true">SQL Playground</span>
-          <div className="hidden sm:block h-4 w-px bg-slate-700" />
-          <label htmlFor="dialect-select" className="flex items-center gap-2 text-sm text-slate-400">
+          <span className="hidden sm:block text-sm font-semibold text-fg" aria-hidden="true">SQL Playground</span>
+          <div className="hidden sm:block h-4 w-px bg-bg-overlay" />
+          <label htmlFor="dialect-select" className="flex items-center gap-2 text-sm text-fg-muted">
             Dialect:
             <select
               id="dialect-select"
               value={dialect}
               onChange={(e) => setDialect(e.target.value)}
-              className="bg-slate-800 text-slate-200 text-sm rounded px-2 py-1 border border-slate-700 focus:outline-none focus:border-blue-500 appearance-none cursor-pointer"
+              className="bg-bg-overlay text-fg text-sm rounded px-2 py-1 border border-border focus:outline-none focus:border-info appearance-none cursor-pointer"
             >
               {DIALECTS.map((d) => (
                 <option key={d.value} value={d.value}>
@@ -228,17 +245,17 @@ export default function Playground() {
           </label>
         </div>
         <div className="flex items-center gap-1.5">
-          <span className="w-2 h-2 rounded-full bg-green-500" aria-hidden="true" />
-          <span className="text-xs text-slate-400">Parser ready</span>
+          <span className="w-2 h-2 rounded-full bg-ok" aria-hidden="true" />
+          <span className="text-xs text-fg-muted">Parser ready</span>
         </div>
       </div>
 
       {/* Main content: split panels */}
-      <div className="flex flex-col lg:flex-row flex-1 min-h-0">
+      <div className="flex flex-col lg:flex-row flex-1 min-h-0 border-x border-b border-pane-border">
         {/* Left panel - SQL Editor */}
-        <div className="w-full lg:w-1/2 border-r border-slate-800 flex flex-col min-h-[240px] lg:min-h-0">
-          <div className="px-4 py-2 border-b border-slate-800 bg-slate-900/30">
-            <span className="text-xs text-slate-400 uppercase tracking-wider font-medium">Input</span>
+        <div className="w-full lg:w-1/2 border-r border-border bg-pane-bg flex flex-col min-h-[240px] lg:min-h-0">
+          <div className="px-4 py-2 border-b border-border bg-pane-band">
+            <span className="text-xs text-fg-muted uppercase tracking-wider font-medium">Input</span>
           </div>
           <div className="flex-1 overflow-hidden p-2">
             <SqlEditor
@@ -246,14 +263,16 @@ export default function Playground() {
               onChange={handleSqlChange}
               placeholder="Enter your SQL query here..."
               minHeight="200px"
+              errorMarker={errorMarker}
+              highlighter={highlighter}
             />
           </div>
         </div>
 
         {/* Right panel - Tabs + Content */}
-        <div className="w-full lg:w-1/2 flex flex-col min-h-[240px] lg:min-h-0">
+        <div className="w-full lg:w-1/2 bg-pane-bg flex flex-col min-h-[240px] lg:min-h-0">
           {/* Tab bar with animated underline */}
-          <div className="flex border-b border-slate-800 bg-slate-900/30" role="tablist" aria-label="Output format">
+          <div className="flex border-b border-border bg-pane-band" role="tablist" aria-label="Output format">
             {TABS.map((tab) => (
               <button
                 key={tab.id}
@@ -263,18 +282,19 @@ export default function Playground() {
                 onClick={() => setActiveTab(tab.id)}
                 className={`px-4 py-3 text-sm font-medium transition-colors relative ${
                   activeTab === tab.id
-                    ? "text-blue-400"
-                    : "text-slate-400 hover:text-slate-200"
+                    ? "text-info"
+                    : "text-fg-muted hover:text-fg"
                 }`}
               >
                 {tab.label}
-                {activeTab === tab.id && (
-                  <motion.div
-                    layoutId="playgroundActiveTab"
-                    className="absolute bottom-0 left-0 right-0 h-0.5 bg-blue-500"
-                    transition={{ type: 'spring', stiffness: 300, damping: 30 }}
-                  />
-                )}
+                <span
+                  aria-hidden="true"
+                  className={`absolute bottom-0 left-0 right-0 h-0.5 bg-info origin-left ${
+                    activeTab === tab.id
+                      ? "scale-x-100 transition-transform duration-300 ease-out motion-reduce:transition-none"
+                      : "hidden"
+                  }`}
+                />
               </button>
             ))}
           </div>
@@ -285,7 +305,7 @@ export default function Playground() {
             {activeTab === "format" && <FormatTab data={results.format} />}
             {activeTab === "lint" && <LintTab data={results.lint} />}
             {activeTab === "analyze" && (
-              <Suspense fallback={<div className="flex items-center justify-center h-full text-slate-400 text-sm">Loading analyzer...</div>}>
+              <Suspense fallback={<div className="flex items-center justify-center h-full text-fg-muted text-sm">Loading analyzer...</div>}>
                 <AnalyzeTab data={results.analyze} />
               </Suspense>
             )}
@@ -294,15 +314,15 @@ export default function Playground() {
       </div>
       {/* Post-use CTA — appears after first successful parse */}
       {hasResults && (
-        <div className="flex items-center justify-between gap-4 px-4 py-2.5 border-t border-slate-800 bg-slate-900/50">
-          <span className="text-xs text-slate-400 hidden sm:block">Ready to use this in your project?</span>
+        <div className="flex items-center justify-between gap-4 px-4 py-2.5 border-t border-border bg-fg/[0.03]">
+          <span className="text-xs text-fg-muted hidden sm:block">Ready to use this in your project?</span>
           <div className="flex items-center gap-2 flex-1 sm:flex-none">
-            <code className="text-xs font-mono text-emerald-400 bg-slate-800 px-2.5 py-1 rounded">
+            <code className="text-xs font-mono text-brand bg-bg-overlay px-2.5 py-1 rounded">
               go get github.com/ajitpratap0/GoSQLX
             </code>
             <button
               onClick={handleCopy}
-              className="text-xs text-slate-400 hover:text-white border border-slate-700 hover:border-slate-500 rounded px-3 py-2 transition-colors flex-shrink-0 min-h-[36px]"
+              className="text-xs text-fg-muted hover:text-fg border border-border hover:border-fg-subtle rounded px-3 py-2 transition-colors flex-shrink-0 min-h-[36px]"
               aria-label="Copy install command"
             >
               {copied ? '✓ Copied' : 'Copy'}
@@ -312,7 +332,7 @@ export default function Playground() {
             href="https://github.com/ajitpratap0/GoSQLX"
             target="_blank"
             rel="noopener noreferrer"
-            className="text-xs text-slate-400 hover:text-white transition-colors flex-shrink-0"
+            className="text-xs text-fg-muted hover:text-fg transition-colors flex-shrink-0"
           >
             GitHub →
           </a>

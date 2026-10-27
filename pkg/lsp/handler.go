@@ -21,15 +21,18 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
+	"unicode/utf16"
+	"unicode/utf8"
 
 	"github.com/ajitpratap0/GoSQLX/pkg/errors"
 	"github.com/ajitpratap0/GoSQLX/pkg/gosqlx"
+	"github.com/ajitpratap0/GoSQLX/pkg/highlight"
 	"github.com/ajitpratap0/GoSQLX/pkg/models"
 	"github.com/ajitpratap0/GoSQLX/pkg/sql/ast"
 	"github.com/ajitpratap0/GoSQLX/pkg/sql/keywords"
 	"github.com/ajitpratap0/GoSQLX/pkg/sql/parser"
-	"github.com/ajitpratap0/GoSQLX/pkg/sql/tokenizer"
 )
 
 // Handler processes LSP requests and notifications.
@@ -116,6 +119,21 @@ type Handler struct {
 	keywords       *keywords.Keywords
 	debounceMu     sync.Mutex
 	debounceTimers map[string]*time.Timer
+
+	// dialectMu guards dialect, which is set from the client's
+	// initializationOptions or workspace/didChangeConfiguration and read by
+	// every feature that tokenizes, parses or offers keywords (see dialect.go).
+	dialectMu sync.RWMutex
+	dialect   keywords.SQLDialect
+
+	// publishMu serialises the dialect staleness check and the publish in
+	// validateDocument, so diagnostics computed under a superseded dialect
+	// can never be published after the ones that replace them.
+	publishMu sync.Mutex
+
+	// semanticRefresh records whether the client advertised
+	// workspace.semanticTokens.refreshSupport in initialize.
+	semanticRefresh atomic.Bool
 }
 
 // NewHandler creates a new LSP request handler.
@@ -123,8 +141,10 @@ type Handler struct {
 // This constructor initializes the handler with a reference to the server
 // and sets up the SQL keywords database for hover documentation and completion.
 //
-// The handler uses DialectGeneric for maximum SQL compatibility across
-// PostgreSQL, MySQL, SQL Server, Oracle, and SQLite dialects.
+// The handler starts with DialectGeneric for maximum SQL compatibility across
+// PostgreSQL, MySQL, SQL Server, Oracle, and SQLite dialects. A client selects
+// another dialect via initializationOptions.dialect or, at runtime, via
+// workspace/didChangeConfiguration (see dialect.go).
 //
 // Parameters:
 //   - server: The LSP server instance that owns this handler
@@ -135,6 +155,7 @@ func NewHandler(server *Server) *Handler {
 		server:         server,
 		keywords:       keywords.New(keywords.DialectGeneric, true),
 		debounceTimers: make(map[string]*time.Timer),
+		dialect:        keywords.DialectGeneric,
 	}
 }
 
@@ -183,6 +204,8 @@ func (h *Handler) HandleNotification(method string, params json.RawMessage) {
 		h.handleDidClose(params)
 	case "textDocument/didSave":
 		h.handleDidSave(params)
+	case "workspace/didChangeConfiguration":
+		h.handleDidChangeConfiguration(params)
 	}
 }
 
@@ -194,6 +217,10 @@ func (h *Handler) handleInitialize(params json.RawMessage) (*InitializeResult, e
 	}
 
 	h.server.Logger().Printf("Initialize request from client, rootURI: %s", initParams.RootURI)
+	h.setDialect(dialectFromInitOptions(initParams.InitializationOptions))
+	if ws := initParams.Capabilities.Workspace; ws != nil && ws.SemanticTokens != nil {
+		h.semanticRefresh.Store(ws.SemanticTokens.RefreshSupport)
+	}
 
 	return &InitializeResult{
 		Capabilities: ServerCapabilities{
@@ -219,19 +246,14 @@ func (h *Handler) handleInitialize(params json.RawMessage) (*InitializeResult, e
 				CodeActionKinds: []CodeActionKind{CodeActionQuickFix},
 			},
 			SemanticTokensProvider: &SemanticTokensOptions{
-				Legend: SemanticTokensLegend{
-					TokenTypes: []string{
-						"keyword", "identifier", "number", "string", "operator", "comment",
-					},
-					TokenModifiers: []string{},
-				},
-				Full:  true,
-				Range: false,
+				Legend: semanticTokensLegend(),
+				Full:   true,
+				Range:  false,
 			},
 		},
 		ServerInfo: &ServerInfo{
 			Name:    "gosqlx-lsp",
-			Version: "1.0.0",
+			Version: gosqlx.Version,
 		},
 	}, nil
 }
@@ -397,17 +419,25 @@ func (h *Handler) handleDidSave(params json.RawMessage) {
 
 // validateDocument parses the SQL and publishes diagnostics
 func (h *Handler) validateDocument(uri, content string, version int) {
-	var diagnostics []Diagnostic
-
 	// Use ParseWithRecovery for multi-error diagnostics so the user sees
 	// every problem at once instead of fixing them one-by-one.
-	_, errs := gosqlx.ParseWithRecovery(content)
-	for i, err := range errs {
-		diag := h.createDiagnosticFromError(content, err, i)
-		diagnostics = append(diagnostics, diag)
+	dialect := h.currentDialect()
+	_, errs := parseWithRecoveryForDialect(content, dialect)
+	diagnostics := buildDiagnostics(content, errs)
+	if diagnostics == nil {
+		// Publish an empty (non-nil) slice so the JSON stays "diagnostics":[].
+		diagnostics = []Diagnostic{}
 	}
 
-	// Publish diagnostics
+	// Publish diagnostics, unless the dialect changed while parsing: the
+	// dialect change re-validates every open document (see
+	// revalidateOpenDocuments), and that result must not be overwritten.
+	h.publishMu.Lock()
+	defer h.publishMu.Unlock()
+	if h.currentDialect() != dialect {
+		h.server.Logger().Printf("Dropped diagnostics for %s: dialect changed during validation", uri)
+		return
+	}
 	h.server.SendNotification("textDocument/publishDiagnostics", PublishDiagnosticsParams{
 		URI:         uri,
 		Version:     version,
@@ -435,8 +465,25 @@ var (
 	bracketPattern = regexp.MustCompile(`\[(\d+):(\d+)\]`)
 )
 
-// createDiagnosticFromError creates a diagnostic from an error
-func (h *Handler) createDiagnosticFromError(content string, err error, defaultLine int) Diagnostic {
+// buildDiagnostics converts recovery errors into diagnostics. The document is
+// split into lines exactly once, regardless of how many errors there are, so
+// the cost is O(len(content) + len(errs)) rather than O(len(content) * len(errs)).
+// It returns nil when errs is empty.
+func buildDiagnostics(content string, errs []error) []Diagnostic {
+	if len(errs) == 0 {
+		return nil
+	}
+	lines := strings.Split(content, "\n")
+	diagnostics := make([]Diagnostic, 0, len(errs))
+	for i, err := range errs {
+		diagnostics = append(diagnostics, createDiagnosticFromError(content, lines, err, i))
+	}
+	return diagnostics
+}
+
+// createDiagnosticFromError creates a diagnostic from an error. lines must be
+// strings.Split(content, "\n"); callers converting many errors share one split.
+func createDiagnosticFromError(content string, lines []string, err error, defaultLine int) Diagnostic {
 	var line, char int
 	var code interface{}
 	errMsg := err.Error()
@@ -472,7 +519,6 @@ func (h *Handler) createDiagnosticFromError(content string, err error, defaultLi
 	}
 
 	// Calculate end position (end of line or reasonable span)
-	lines := strings.Split(content, "\n")
 	endChar := char + 1
 	if line < len(lines) {
 		// Extend to end of word or reasonable span
@@ -623,8 +669,13 @@ func (h *Handler) handleHover(params json.RawMessage) (*Hover, error) {
 		return &Hover{}, nil
 	}
 
-	// Look up keyword documentation
-	doc_text := getKeywordDocumentation(strings.ToUpper(word))
+	// Look up keyword documentation, then the configured dialect's own
+	// keywords (none for the generic dialect).
+	upper := strings.ToUpper(word)
+	doc_text := getKeywordDocumentation(upper)
+	if doc_text == "" {
+		doc_text = dialectKeywordHover(upper, h.currentDialect())
+	}
 	if doc_text == "" {
 		return &Hover{}, nil
 	}
@@ -679,6 +730,13 @@ func (h *Handler) handleCompletion(params json.RawMessage) (*CompletionList, err
 	items := []CompletionItem{}
 	for _, kw := range sqlKeywords {
 		if prefix == "" || strings.HasPrefix(strings.ToUpper(kw.Label), prefix) {
+			items = append(items, kw)
+		}
+	}
+
+	// Then the configured dialect's own keywords (none for generic).
+	for _, kw := range dialectKeywordCompletions[h.currentDialect()] {
+		if prefix == "" || strings.HasPrefix(kw.Label, prefix) {
 			items = append(items, kw)
 		}
 	}
@@ -743,7 +801,7 @@ func (h *Handler) handleFormatting(params json.RawMessage) ([]TextEdit, error) {
 	if p.Options.InsertSpaces {
 		opts.IndentSize = p.Options.TabSize
 	}
-	formatted, err := gosqlx.Format(content, opts)
+	formatted, err := formatForDialect(content, opts, h.currentDialect())
 	if err != nil {
 		// If parsing fails, fall back to basic formatting
 		formatted = formatSQL(content, p.Options)
@@ -753,12 +811,8 @@ func (h *Handler) handleFormatting(params json.RawMessage) ([]TextEdit, error) {
 	}
 
 	// Calculate the full document range
-	lines := strings.Split(content, "\n")
-	endLine := len(lines) - 1
-	endChar := 0
-	if endLine >= 0 && endLine < len(lines) {
-		endChar = len(lines[endLine])
-	}
+	endLine := strings.Count(content, "\n")
+	endChar := len(content) - (strings.LastIndexByte(content, '\n') + 1)
 
 	return []TextEdit{
 		{
@@ -837,70 +891,72 @@ func formatSQL(sql string, opts FormattingOptions) string {
 	return formatted
 }
 
+// keywordDocs maps SQL keywords to their hover documentation. It is built once
+// at package init and is read-only afterwards; never mutate it.
+var keywordDocs = map[string]string{
+	"SELECT":     "**SELECT** - Retrieves data from one or more tables.\n\n```sql\nSELECT column1, column2 FROM table_name;\n```",
+	"FROM":       "**FROM** - Specifies the table(s) to retrieve data from.\n\n```sql\nSELECT * FROM users;\n```",
+	"WHERE":      "**WHERE** - Filters rows based on a condition.\n\n```sql\nSELECT * FROM users WHERE active = true;\n```",
+	"JOIN":       "**JOIN** - Combines rows from two or more tables based on a related column.\n\n```sql\nSELECT * FROM orders JOIN customers ON orders.customer_id = customers.id;\n```",
+	"LEFT":       "**LEFT JOIN** - Returns all rows from the left table and matched rows from the right table.\n\n```sql\nSELECT * FROM orders LEFT JOIN customers ON orders.customer_id = customers.id;\n```",
+	"RIGHT":      "**RIGHT JOIN** - Returns all rows from the right table and matched rows from the left table.\n\n```sql\nSELECT * FROM orders RIGHT JOIN customers ON orders.customer_id = customers.id;\n```",
+	"INNER":      "**INNER JOIN** - Returns rows that have matching values in both tables.\n\n```sql\nSELECT * FROM orders INNER JOIN customers ON orders.customer_id = customers.id;\n```",
+	"OUTER":      "**OUTER JOIN** - Returns all rows when there is a match in either table.\n\n```sql\nSELECT * FROM orders FULL OUTER JOIN customers ON orders.customer_id = customers.id;\n```",
+	"GROUP":      "**GROUP BY** - Groups rows that have the same values in specified columns.\n\n```sql\nSELECT department, COUNT(*) FROM employees GROUP BY department;\n```",
+	"ORDER":      "**ORDER BY** - Sorts the result set by specified columns.\n\n```sql\nSELECT * FROM users ORDER BY name ASC;\n```",
+	"HAVING":     "**HAVING** - Filters groups based on a condition (used with GROUP BY).\n\n```sql\nSELECT department, COUNT(*) FROM employees GROUP BY department HAVING COUNT(*) > 5;\n```",
+	"LIMIT":      "**LIMIT** - Restricts the number of rows returned.\n\n```sql\nSELECT * FROM users LIMIT 10;\n```",
+	"OFFSET":     "**OFFSET** - Skips a specified number of rows before returning results.\n\n```sql\nSELECT * FROM users LIMIT 10 OFFSET 20;\n```",
+	"INSERT":     "**INSERT** - Adds new rows to a table.\n\n```sql\nINSERT INTO users (name, email) VALUES ('John', 'john@example.com');\n```",
+	"UPDATE":     "**UPDATE** - Modifies existing rows in a table.\n\n```sql\nUPDATE users SET name = 'Jane' WHERE id = 1;\n```",
+	"DELETE":     "**DELETE** - Removes rows from a table.\n\n```sql\nDELETE FROM users WHERE id = 1;\n```",
+	"CREATE":     "**CREATE** - Creates database objects (tables, indexes, views, etc.).\n\n```sql\nCREATE TABLE users (id INT PRIMARY KEY, name VARCHAR(100));\n```",
+	"DROP":       "**DROP** - Removes database objects.\n\n```sql\nDROP TABLE users;\n```",
+	"ALTER":      "**ALTER** - Modifies database objects.\n\n```sql\nALTER TABLE users ADD COLUMN age INT;\n```",
+	"TRUNCATE":   "**TRUNCATE** - Removes all rows from a table quickly.\n\n```sql\nTRUNCATE TABLE logs;\n```",
+	"WITH":       "**WITH** - Defines a Common Table Expression (CTE).\n\n```sql\nWITH active_users AS (SELECT * FROM users WHERE active = true)\nSELECT * FROM active_users;\n```",
+	"UNION":      "**UNION** - Combines result sets of two queries (removes duplicates).\n\n```sql\nSELECT name FROM employees UNION SELECT name FROM contractors;\n```",
+	"EXCEPT":     "**EXCEPT** - Returns rows from the first query that are not in the second.\n\n```sql\nSELECT name FROM employees EXCEPT SELECT name FROM managers;\n```",
+	"INTERSECT":  "**INTERSECT** - Returns rows that appear in both queries.\n\n```sql\nSELECT name FROM employees INTERSECT SELECT name FROM managers;\n```",
+	"CASE":       "**CASE** - Provides conditional logic in SQL.\n\n```sql\nSELECT name, CASE WHEN age >= 18 THEN 'Adult' ELSE 'Minor' END FROM users;\n```",
+	"WHEN":       "**WHEN** - Specifies a condition in a CASE expression.\n\n```sql\nCASE WHEN status = 'active' THEN 'Yes' ELSE 'No' END\n```",
+	"THEN":       "**THEN** - Specifies the result when a CASE condition is true.\n\n```sql\nCASE WHEN status = 'active' THEN 'Yes' END\n```",
+	"ELSE":       "**ELSE** - Specifies the default result in a CASE expression.\n\n```sql\nCASE WHEN x > 0 THEN 'Positive' ELSE 'Non-positive' END\n```",
+	"END":        "**END** - Ends a CASE expression or block.\n\n```sql\nCASE WHEN x > 0 THEN 'Positive' ELSE 'Non-positive' END\n```",
+	"AND":        "**AND** - Combines conditions (all must be true).\n\n```sql\nSELECT * FROM users WHERE active = true AND age >= 18;\n```",
+	"OR":         "**OR** - Combines conditions (at least one must be true).\n\n```sql\nSELECT * FROM users WHERE status = 'active' OR status = 'pending';\n```",
+	"NOT":        "**NOT** - Negates a condition.\n\n```sql\nSELECT * FROM users WHERE NOT deleted;\n```",
+	"IN":         "**IN** - Checks if a value matches any value in a list.\n\n```sql\nSELECT * FROM users WHERE status IN ('active', 'pending');\n```",
+	"BETWEEN":    "**BETWEEN** - Checks if a value is within a range.\n\n```sql\nSELECT * FROM orders WHERE amount BETWEEN 100 AND 500;\n```",
+	"LIKE":       "**LIKE** - Pattern matching with wildcards (% and _).\n\n```sql\nSELECT * FROM users WHERE name LIKE 'John%';\n```",
+	"IS":         "**IS** - Tests for NULL values.\n\n```sql\nSELECT * FROM users WHERE deleted_at IS NULL;\n```",
+	"NULL":       "**NULL** - Represents a missing or unknown value.\n\n```sql\nSELECT * FROM users WHERE email IS NOT NULL;\n```",
+	"AS":         "**AS** - Creates an alias for a column or table.\n\n```sql\nSELECT name AS user_name FROM users u;\n```",
+	"DISTINCT":   "**DISTINCT** - Returns only unique values.\n\n```sql\nSELECT DISTINCT status FROM orders;\n```",
+	"COUNT":      "**COUNT** - Counts the number of rows.\n\n```sql\nSELECT COUNT(*) FROM users;\n```",
+	"SUM":        "**SUM** - Calculates the sum of values.\n\n```sql\nSELECT SUM(amount) FROM orders;\n```",
+	"AVG":        "**AVG** - Calculates the average of values.\n\n```sql\nSELECT AVG(salary) FROM employees;\n```",
+	"MIN":        "**MIN** - Returns the minimum value.\n\n```sql\nSELECT MIN(price) FROM products;\n```",
+	"MAX":        "**MAX** - Returns the maximum value.\n\n```sql\nSELECT MAX(price) FROM products;\n```",
+	"OVER":       "**OVER** - Defines a window for window functions.\n\n```sql\nSELECT name, salary, ROW_NUMBER() OVER (ORDER BY salary DESC) FROM employees;\n```",
+	"PARTITION":  "**PARTITION BY** - Divides rows into partitions for window functions.\n\n```sql\nSELECT dept, name, RANK() OVER (PARTITION BY dept ORDER BY salary) FROM employees;\n```",
+	"ROW_NUMBER": "**ROW_NUMBER()** - Assigns unique sequential numbers to rows.\n\n```sql\nSELECT name, ROW_NUMBER() OVER (ORDER BY name) FROM users;\n```",
+	"RANK":       "**RANK()** - Assigns ranks with gaps for ties.\n\n```sql\nSELECT name, RANK() OVER (ORDER BY score DESC) FROM players;\n```",
+	"DENSE_RANK": "**DENSE_RANK()** - Assigns ranks without gaps for ties.\n\n```sql\nSELECT name, DENSE_RANK() OVER (ORDER BY score DESC) FROM players;\n```",
+	"LAG":        "**LAG()** - Accesses data from a previous row.\n\n```sql\nSELECT date, value, LAG(value) OVER (ORDER BY date) AS prev_value FROM metrics;\n```",
+	"LEAD":       "**LEAD()** - Accesses data from a following row.\n\n```sql\nSELECT date, value, LEAD(value) OVER (ORDER BY date) AS next_value FROM metrics;\n```",
+	"MERGE":      "**MERGE** - Performs INSERT, UPDATE, or DELETE based on conditions.\n\n```sql\nMERGE INTO target USING source ON target.id = source.id\nWHEN MATCHED THEN UPDATE SET target.value = source.value\nWHEN NOT MATCHED THEN INSERT (id, value) VALUES (source.id, source.value);\n```",
+	"ROLLUP":     "**ROLLUP** - Creates subtotals and grand totals in GROUP BY.\n\n```sql\nSELECT region, product, SUM(sales) FROM orders GROUP BY ROLLUP(region, product);\n```",
+	"CUBE":       "**CUBE** - Creates all possible subtotal combinations in GROUP BY.\n\n```sql\nSELECT region, product, SUM(sales) FROM orders GROUP BY CUBE(region, product);\n```",
+	"GROUPING":   "**GROUPING SETS** - Specifies multiple grouping sets in one query.\n\n```sql\nSELECT region, product, SUM(sales) FROM orders GROUP BY GROUPING SETS((region), (product), ());\n```",
+	"FETCH":      "**FETCH** - Limits rows returned (SQL standard alternative to LIMIT).\n\n```sql\nSELECT * FROM users ORDER BY id FETCH FIRST 10 ROWS ONLY;\n```",
+	"ROWS":       "**ROWS** - Defines window frame in terms of physical rows.\n\n```sql\nSUM(amount) OVER (ORDER BY date ROWS BETWEEN 2 PRECEDING AND CURRENT ROW)\n```",
+	"RANGE":      "**RANGE** - Defines window frame in terms of value range.\n\n```sql\nSUM(amount) OVER (ORDER BY date RANGE UNBOUNDED PRECEDING)\n```",
+}
+
 // SQL keyword documentation
 func getKeywordDocumentation(keyword string) string {
-	docs := map[string]string{
-		"SELECT":     "**SELECT** - Retrieves data from one or more tables.\n\n```sql\nSELECT column1, column2 FROM table_name;\n```",
-		"FROM":       "**FROM** - Specifies the table(s) to retrieve data from.\n\n```sql\nSELECT * FROM users;\n```",
-		"WHERE":      "**WHERE** - Filters rows based on a condition.\n\n```sql\nSELECT * FROM users WHERE active = true;\n```",
-		"JOIN":       "**JOIN** - Combines rows from two or more tables based on a related column.\n\n```sql\nSELECT * FROM orders JOIN customers ON orders.customer_id = customers.id;\n```",
-		"LEFT":       "**LEFT JOIN** - Returns all rows from the left table and matched rows from the right table.\n\n```sql\nSELECT * FROM orders LEFT JOIN customers ON orders.customer_id = customers.id;\n```",
-		"RIGHT":      "**RIGHT JOIN** - Returns all rows from the right table and matched rows from the left table.\n\n```sql\nSELECT * FROM orders RIGHT JOIN customers ON orders.customer_id = customers.id;\n```",
-		"INNER":      "**INNER JOIN** - Returns rows that have matching values in both tables.\n\n```sql\nSELECT * FROM orders INNER JOIN customers ON orders.customer_id = customers.id;\n```",
-		"OUTER":      "**OUTER JOIN** - Returns all rows when there is a match in either table.\n\n```sql\nSELECT * FROM orders FULL OUTER JOIN customers ON orders.customer_id = customers.id;\n```",
-		"GROUP":      "**GROUP BY** - Groups rows that have the same values in specified columns.\n\n```sql\nSELECT department, COUNT(*) FROM employees GROUP BY department;\n```",
-		"ORDER":      "**ORDER BY** - Sorts the result set by specified columns.\n\n```sql\nSELECT * FROM users ORDER BY name ASC;\n```",
-		"HAVING":     "**HAVING** - Filters groups based on a condition (used with GROUP BY).\n\n```sql\nSELECT department, COUNT(*) FROM employees GROUP BY department HAVING COUNT(*) > 5;\n```",
-		"LIMIT":      "**LIMIT** - Restricts the number of rows returned.\n\n```sql\nSELECT * FROM users LIMIT 10;\n```",
-		"OFFSET":     "**OFFSET** - Skips a specified number of rows before returning results.\n\n```sql\nSELECT * FROM users LIMIT 10 OFFSET 20;\n```",
-		"INSERT":     "**INSERT** - Adds new rows to a table.\n\n```sql\nINSERT INTO users (name, email) VALUES ('John', 'john@example.com');\n```",
-		"UPDATE":     "**UPDATE** - Modifies existing rows in a table.\n\n```sql\nUPDATE users SET name = 'Jane' WHERE id = 1;\n```",
-		"DELETE":     "**DELETE** - Removes rows from a table.\n\n```sql\nDELETE FROM users WHERE id = 1;\n```",
-		"CREATE":     "**CREATE** - Creates database objects (tables, indexes, views, etc.).\n\n```sql\nCREATE TABLE users (id INT PRIMARY KEY, name VARCHAR(100));\n```",
-		"DROP":       "**DROP** - Removes database objects.\n\n```sql\nDROP TABLE users;\n```",
-		"ALTER":      "**ALTER** - Modifies database objects.\n\n```sql\nALTER TABLE users ADD COLUMN age INT;\n```",
-		"TRUNCATE":   "**TRUNCATE** - Removes all rows from a table quickly.\n\n```sql\nTRUNCATE TABLE logs;\n```",
-		"WITH":       "**WITH** - Defines a Common Table Expression (CTE).\n\n```sql\nWITH active_users AS (SELECT * FROM users WHERE active = true)\nSELECT * FROM active_users;\n```",
-		"UNION":      "**UNION** - Combines result sets of two queries (removes duplicates).\n\n```sql\nSELECT name FROM employees UNION SELECT name FROM contractors;\n```",
-		"EXCEPT":     "**EXCEPT** - Returns rows from the first query that are not in the second.\n\n```sql\nSELECT name FROM employees EXCEPT SELECT name FROM managers;\n```",
-		"INTERSECT":  "**INTERSECT** - Returns rows that appear in both queries.\n\n```sql\nSELECT name FROM employees INTERSECT SELECT name FROM managers;\n```",
-		"CASE":       "**CASE** - Provides conditional logic in SQL.\n\n```sql\nSELECT name, CASE WHEN age >= 18 THEN 'Adult' ELSE 'Minor' END FROM users;\n```",
-		"WHEN":       "**WHEN** - Specifies a condition in a CASE expression.\n\n```sql\nCASE WHEN status = 'active' THEN 'Yes' ELSE 'No' END\n```",
-		"THEN":       "**THEN** - Specifies the result when a CASE condition is true.\n\n```sql\nCASE WHEN status = 'active' THEN 'Yes' END\n```",
-		"ELSE":       "**ELSE** - Specifies the default result in a CASE expression.\n\n```sql\nCASE WHEN x > 0 THEN 'Positive' ELSE 'Non-positive' END\n```",
-		"END":        "**END** - Ends a CASE expression or block.\n\n```sql\nCASE WHEN x > 0 THEN 'Positive' ELSE 'Non-positive' END\n```",
-		"AND":        "**AND** - Combines conditions (all must be true).\n\n```sql\nSELECT * FROM users WHERE active = true AND age >= 18;\n```",
-		"OR":         "**OR** - Combines conditions (at least one must be true).\n\n```sql\nSELECT * FROM users WHERE status = 'active' OR status = 'pending';\n```",
-		"NOT":        "**NOT** - Negates a condition.\n\n```sql\nSELECT * FROM users WHERE NOT deleted;\n```",
-		"IN":         "**IN** - Checks if a value matches any value in a list.\n\n```sql\nSELECT * FROM users WHERE status IN ('active', 'pending');\n```",
-		"BETWEEN":    "**BETWEEN** - Checks if a value is within a range.\n\n```sql\nSELECT * FROM orders WHERE amount BETWEEN 100 AND 500;\n```",
-		"LIKE":       "**LIKE** - Pattern matching with wildcards (% and _).\n\n```sql\nSELECT * FROM users WHERE name LIKE 'John%';\n```",
-		"IS":         "**IS** - Tests for NULL values.\n\n```sql\nSELECT * FROM users WHERE deleted_at IS NULL;\n```",
-		"NULL":       "**NULL** - Represents a missing or unknown value.\n\n```sql\nSELECT * FROM users WHERE email IS NOT NULL;\n```",
-		"AS":         "**AS** - Creates an alias for a column or table.\n\n```sql\nSELECT name AS user_name FROM users u;\n```",
-		"DISTINCT":   "**DISTINCT** - Returns only unique values.\n\n```sql\nSELECT DISTINCT status FROM orders;\n```",
-		"COUNT":      "**COUNT** - Counts the number of rows.\n\n```sql\nSELECT COUNT(*) FROM users;\n```",
-		"SUM":        "**SUM** - Calculates the sum of values.\n\n```sql\nSELECT SUM(amount) FROM orders;\n```",
-		"AVG":        "**AVG** - Calculates the average of values.\n\n```sql\nSELECT AVG(salary) FROM employees;\n```",
-		"MIN":        "**MIN** - Returns the minimum value.\n\n```sql\nSELECT MIN(price) FROM products;\n```",
-		"MAX":        "**MAX** - Returns the maximum value.\n\n```sql\nSELECT MAX(price) FROM products;\n```",
-		"OVER":       "**OVER** - Defines a window for window functions.\n\n```sql\nSELECT name, salary, ROW_NUMBER() OVER (ORDER BY salary DESC) FROM employees;\n```",
-		"PARTITION":  "**PARTITION BY** - Divides rows into partitions for window functions.\n\n```sql\nSELECT dept, name, RANK() OVER (PARTITION BY dept ORDER BY salary) FROM employees;\n```",
-		"ROW_NUMBER": "**ROW_NUMBER()** - Assigns unique sequential numbers to rows.\n\n```sql\nSELECT name, ROW_NUMBER() OVER (ORDER BY name) FROM users;\n```",
-		"RANK":       "**RANK()** - Assigns ranks with gaps for ties.\n\n```sql\nSELECT name, RANK() OVER (ORDER BY score DESC) FROM players;\n```",
-		"DENSE_RANK": "**DENSE_RANK()** - Assigns ranks without gaps for ties.\n\n```sql\nSELECT name, DENSE_RANK() OVER (ORDER BY score DESC) FROM players;\n```",
-		"LAG":        "**LAG()** - Accesses data from a previous row.\n\n```sql\nSELECT date, value, LAG(value) OVER (ORDER BY date) AS prev_value FROM metrics;\n```",
-		"LEAD":       "**LEAD()** - Accesses data from a following row.\n\n```sql\nSELECT date, value, LEAD(value) OVER (ORDER BY date) AS next_value FROM metrics;\n```",
-		"MERGE":      "**MERGE** - Performs INSERT, UPDATE, or DELETE based on conditions.\n\n```sql\nMERGE INTO target USING source ON target.id = source.id\nWHEN MATCHED THEN UPDATE SET target.value = source.value\nWHEN NOT MATCHED THEN INSERT (id, value) VALUES (source.id, source.value);\n```",
-		"ROLLUP":     "**ROLLUP** - Creates subtotals and grand totals in GROUP BY.\n\n```sql\nSELECT region, product, SUM(sales) FROM orders GROUP BY ROLLUP(region, product);\n```",
-		"CUBE":       "**CUBE** - Creates all possible subtotal combinations in GROUP BY.\n\n```sql\nSELECT region, product, SUM(sales) FROM orders GROUP BY CUBE(region, product);\n```",
-		"GROUPING":   "**GROUPING SETS** - Specifies multiple grouping sets in one query.\n\n```sql\nSELECT region, product, SUM(sales) FROM orders GROUP BY GROUPING SETS((region), (product), ());\n```",
-		"FETCH":      "**FETCH** - Limits rows returned (SQL standard alternative to LIMIT).\n\n```sql\nSELECT * FROM users ORDER BY id FETCH FIRST 10 ROWS ONLY;\n```",
-		"ROWS":       "**ROWS** - Defines window frame in terms of physical rows.\n\n```sql\nSUM(amount) OVER (ORDER BY date ROWS BETWEEN 2 PRECEDING AND CURRENT ROW)\n```",
-		"RANGE":      "**RANGE** - Defines window frame in terms of value range.\n\n```sql\nSUM(amount) OVER (ORDER BY date RANGE UNBOUNDED PRECEDING)\n```",
-	}
-
-	return docs[keyword]
+	return keywordDocs[keyword]
 }
 
 // sqlKeywords provides completion items for SQL keywords
@@ -1194,26 +1250,33 @@ func (h *Handler) handleDocumentSymbol(params json.RawMessage) ([]DocumentSymbol
 		return nil, err
 	}
 
-	content, ok := h.server.Documents().GetContent(p.TextDocument.URI)
+	doc, ok := h.server.Documents().Get(p.TextDocument.URI)
 	if !ok {
 		return []DocumentSymbol{}, nil
 	}
+	content := doc.Content
+	// doc.Lines is strings.Split(content, "\n"); it is shared and read-only.
+	lines := doc.Lines
 
 	// Parse the SQL to extract symbols
-	parsed, err := gosqlx.Parse(content)
+	parsed, err := parseForDialect(content, h.currentDialect())
 	if err != nil {
 		// Return empty symbols on parse error
 		return []DocumentSymbol{}, nil
 	}
 
 	symbols := []DocumentSymbol{}
-	lines := strings.Split(content, "\n")
 
 	// Extract symbols from each statement. Compute actual source ranges from
 	// AST position info and the raw content, so outline ranges no longer point
 	// at the whole file.
 	starts := computeStatementStarts(parsed.Statements, lines)
 	for i, stmt := range parsed.Statements {
+		if _, ok := stmt.(*ast.BatchSeparator); ok {
+			// A GO line is a client directive, not an outline entry; its
+			// position still bounds the statement before it (see starts).
+			continue
+		}
 		symbol := h.extractStatementSymbol(stmt, i, lines, content, starts)
 		if symbol != nil {
 			symbols = append(symbols, *symbol)
@@ -1486,6 +1549,8 @@ func statementStartLocation(stmt ast.Statement) models.Location {
 		return s.Pos
 	case *ast.AlterSequenceStatement:
 		return s.Pos
+	case *ast.BatchSeparator:
+		return s.Pos
 	}
 	// Statement has no declared Pos; fall back to first child position.
 	if n, ok := stmt.(ast.Node); ok {
@@ -1639,6 +1704,10 @@ func nodeLocation(n ast.Node) models.Location {
 		return v.Pos
 	case *ast.SubqueryExpression:
 		return v.Pos
+	case *ast.ParenthesizedExpression:
+		return v.Pos
+	case *ast.FieldAccessExpression:
+		return v.Pos
 	case *ast.BetweenExpression:
 		return v.Pos
 	}
@@ -1758,9 +1827,8 @@ func (h *Handler) handleSignatureHelp(params json.RawMessage) (*SignatureHelp, e
 		return &SignatureHelp{}, nil
 	}
 
-	// Get the function name at position
-	content := doc.Content
-	funcName, paramIndex := h.getFunctionAtPosition(content, p.Position)
+	// Get the function name at position (doc.Lines is shared and read-only)
+	funcName, paramIndex := functionAtPosition(doc.Lines, p.Position)
 	if funcName == "" {
 		return &SignatureHelp{}, nil
 	}
@@ -1778,9 +1846,9 @@ func (h *Handler) handleSignatureHelp(params json.RawMessage) (*SignatureHelp, e
 	}, nil
 }
 
-// getFunctionAtPosition finds the function name and parameter index at a position
-func (h *Handler) getFunctionAtPosition(content string, pos Position) (string, int) {
-	lines := strings.Split(content, "\n")
+// functionAtPosition finds the function name and parameter index at a position.
+// lines is the document split on "\n" (Document.Lines) and is not modified.
+func functionAtPosition(lines []string, pos Position) (string, int) {
 	if pos.Line >= len(lines) {
 		return "", 0
 	}
@@ -1833,170 +1901,174 @@ func isAlphanumeric(c byte) bool {
 	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
 }
 
-// getSQLFunctionSignature returns the signature for a SQL function
-func getSQLFunctionSignature(funcName string) *SignatureInformation {
-	signatures := map[string]*SignatureInformation{
-		"COUNT": {
-			Label:         "COUNT(expression)",
-			Documentation: "Returns the number of rows that match a specified condition.",
-			Parameters: []ParameterInformation{
-				{Label: "expression", Documentation: "Column or expression to count. Use * for all rows."},
-			},
+// sqlFunctionSignatures maps upper-case SQL function names to their signature
+// help. It is built once at package init and is read-only afterwards; never
+// mutate it or the values it points to.
+var sqlFunctionSignatures = map[string]*SignatureInformation{
+	"COUNT": {
+		Label:         "COUNT(expression)",
+		Documentation: "Returns the number of rows that match a specified condition.",
+		Parameters: []ParameterInformation{
+			{Label: "expression", Documentation: "Column or expression to count. Use * for all rows."},
 		},
-		"SUM": {
-			Label:         "SUM(expression)",
-			Documentation: "Returns the sum of all values in the expression.",
-			Parameters: []ParameterInformation{
-				{Label: "expression", Documentation: "Numeric column or expression to sum."},
-			},
+	},
+	"SUM": {
+		Label:         "SUM(expression)",
+		Documentation: "Returns the sum of all values in the expression.",
+		Parameters: []ParameterInformation{
+			{Label: "expression", Documentation: "Numeric column or expression to sum."},
 		},
-		"AVG": {
-			Label:         "AVG(expression)",
-			Documentation: "Returns the average value of the expression.",
-			Parameters: []ParameterInformation{
-				{Label: "expression", Documentation: "Numeric column or expression to average."},
-			},
+	},
+	"AVG": {
+		Label:         "AVG(expression)",
+		Documentation: "Returns the average value of the expression.",
+		Parameters: []ParameterInformation{
+			{Label: "expression", Documentation: "Numeric column or expression to average."},
 		},
-		"MIN": {
-			Label:         "MIN(expression)",
-			Documentation: "Returns the minimum value in the expression.",
-			Parameters: []ParameterInformation{
-				{Label: "expression", Documentation: "Column or expression to find minimum value."},
-			},
+	},
+	"MIN": {
+		Label:         "MIN(expression)",
+		Documentation: "Returns the minimum value in the expression.",
+		Parameters: []ParameterInformation{
+			{Label: "expression", Documentation: "Column or expression to find minimum value."},
 		},
-		"MAX": {
-			Label:         "MAX(expression)",
-			Documentation: "Returns the maximum value in the expression.",
-			Parameters: []ParameterInformation{
-				{Label: "expression", Documentation: "Column or expression to find maximum value."},
-			},
+	},
+	"MAX": {
+		Label:         "MAX(expression)",
+		Documentation: "Returns the maximum value in the expression.",
+		Parameters: []ParameterInformation{
+			{Label: "expression", Documentation: "Column or expression to find maximum value."},
 		},
-		"COALESCE": {
-			Label:         "COALESCE(value1, value2, ...)",
-			Documentation: "Returns the first non-null value in the list.",
-			Parameters: []ParameterInformation{
-				{Label: "value1", Documentation: "First value to check."},
-				{Label: "value2, ...", Documentation: "Additional values to check."},
-			},
+	},
+	"COALESCE": {
+		Label:         "COALESCE(value1, value2, ...)",
+		Documentation: "Returns the first non-null value in the list.",
+		Parameters: []ParameterInformation{
+			{Label: "value1", Documentation: "First value to check."},
+			{Label: "value2, ...", Documentation: "Additional values to check."},
 		},
-		"NULLIF": {
-			Label:         "NULLIF(expression1, expression2)",
-			Documentation: "Returns NULL if expression1 equals expression2, otherwise returns expression1.",
-			Parameters: []ParameterInformation{
-				{Label: "expression1", Documentation: "Value to return if not equal."},
-				{Label: "expression2", Documentation: "Value to compare against."},
-			},
+	},
+	"NULLIF": {
+		Label:         "NULLIF(expression1, expression2)",
+		Documentation: "Returns NULL if expression1 equals expression2, otherwise returns expression1.",
+		Parameters: []ParameterInformation{
+			{Label: "expression1", Documentation: "Value to return if not equal."},
+			{Label: "expression2", Documentation: "Value to compare against."},
 		},
-		"CAST": {
-			Label:         "CAST(expression AS type)",
-			Documentation: "Converts an expression to a specified data type.",
-			Parameters: []ParameterInformation{
-				{Label: "expression", Documentation: "Value to convert."},
-				{Label: "type", Documentation: "Target data type."},
-			},
+	},
+	"CAST": {
+		Label:         "CAST(expression AS type)",
+		Documentation: "Converts an expression to a specified data type.",
+		Parameters: []ParameterInformation{
+			{Label: "expression", Documentation: "Value to convert."},
+			{Label: "type", Documentation: "Target data type."},
 		},
-		"SUBSTRING": {
-			Label:         "SUBSTRING(string, start, length)",
-			Documentation: "Extracts a substring from a string.",
-			Parameters: []ParameterInformation{
-				{Label: "string", Documentation: "Source string."},
-				{Label: "start", Documentation: "Starting position (1-based)."},
-				{Label: "length", Documentation: "Number of characters to extract."},
-			},
+	},
+	"SUBSTRING": {
+		Label:         "SUBSTRING(string, start, length)",
+		Documentation: "Extracts a substring from a string.",
+		Parameters: []ParameterInformation{
+			{Label: "string", Documentation: "Source string."},
+			{Label: "start", Documentation: "Starting position (1-based)."},
+			{Label: "length", Documentation: "Number of characters to extract."},
 		},
-		"TRIM": {
-			Label:         "TRIM([LEADING|TRAILING|BOTH] [characters] FROM string)",
-			Documentation: "Removes leading/trailing characters from a string.",
-			Parameters: []ParameterInformation{
-				{Label: "string", Documentation: "String to trim."},
-			},
+	},
+	"TRIM": {
+		Label:         "TRIM([LEADING|TRAILING|BOTH] [characters] FROM string)",
+		Documentation: "Removes leading/trailing characters from a string.",
+		Parameters: []ParameterInformation{
+			{Label: "string", Documentation: "String to trim."},
 		},
-		"UPPER": {
-			Label:         "UPPER(string)",
-			Documentation: "Converts a string to uppercase.",
-			Parameters: []ParameterInformation{
-				{Label: "string", Documentation: "String to convert."},
-			},
+	},
+	"UPPER": {
+		Label:         "UPPER(string)",
+		Documentation: "Converts a string to uppercase.",
+		Parameters: []ParameterInformation{
+			{Label: "string", Documentation: "String to convert."},
 		},
-		"LOWER": {
-			Label:         "LOWER(string)",
-			Documentation: "Converts a string to lowercase.",
-			Parameters: []ParameterInformation{
-				{Label: "string", Documentation: "String to convert."},
-			},
+	},
+	"LOWER": {
+		Label:         "LOWER(string)",
+		Documentation: "Converts a string to lowercase.",
+		Parameters: []ParameterInformation{
+			{Label: "string", Documentation: "String to convert."},
 		},
-		"LENGTH": {
-			Label:         "LENGTH(string)",
-			Documentation: "Returns the length of a string.",
-			Parameters: []ParameterInformation{
-				{Label: "string", Documentation: "String to measure."},
-			},
+	},
+	"LENGTH": {
+		Label:         "LENGTH(string)",
+		Documentation: "Returns the length of a string.",
+		Parameters: []ParameterInformation{
+			{Label: "string", Documentation: "String to measure."},
 		},
-		"CONCAT": {
-			Label:         "CONCAT(string1, string2, ...)",
-			Documentation: "Concatenates two or more strings.",
-			Parameters: []ParameterInformation{
-				{Label: "string1", Documentation: "First string."},
-				{Label: "string2, ...", Documentation: "Additional strings to concatenate."},
-			},
+	},
+	"CONCAT": {
+		Label:         "CONCAT(string1, string2, ...)",
+		Documentation: "Concatenates two or more strings.",
+		Parameters: []ParameterInformation{
+			{Label: "string1", Documentation: "First string."},
+			{Label: "string2, ...", Documentation: "Additional strings to concatenate."},
 		},
-		"ROW_NUMBER": {
-			Label:         "ROW_NUMBER() OVER (ORDER BY column)",
-			Documentation: "Assigns unique sequential integers to rows within a partition.",
-			Parameters:    []ParameterInformation{},
+	},
+	"ROW_NUMBER": {
+		Label:         "ROW_NUMBER() OVER (ORDER BY column)",
+		Documentation: "Assigns unique sequential integers to rows within a partition.",
+		Parameters:    []ParameterInformation{},
+	},
+	"RANK": {
+		Label:         "RANK() OVER (ORDER BY column)",
+		Documentation: "Assigns a rank to each row with gaps for ties.",
+		Parameters:    []ParameterInformation{},
+	},
+	"DENSE_RANK": {
+		Label:         "DENSE_RANK() OVER (ORDER BY column)",
+		Documentation: "Assigns a rank to each row without gaps for ties.",
+		Parameters:    []ParameterInformation{},
+	},
+	"LAG": {
+		Label:         "LAG(expression, offset, default) OVER (...)",
+		Documentation: "Accesses data from a previous row in the same result set.",
+		Parameters: []ParameterInformation{
+			{Label: "expression", Documentation: "Column or expression to return."},
+			{Label: "offset", Documentation: "Number of rows back (default 1)."},
+			{Label: "default", Documentation: "Value to return if offset goes beyond partition."},
 		},
-		"RANK": {
-			Label:         "RANK() OVER (ORDER BY column)",
-			Documentation: "Assigns a rank to each row with gaps for ties.",
-			Parameters:    []ParameterInformation{},
+	},
+	"LEAD": {
+		Label:         "LEAD(expression, offset, default) OVER (...)",
+		Documentation: "Accesses data from a following row in the same result set.",
+		Parameters: []ParameterInformation{
+			{Label: "expression", Documentation: "Column or expression to return."},
+			{Label: "offset", Documentation: "Number of rows forward (default 1)."},
+			{Label: "default", Documentation: "Value to return if offset goes beyond partition."},
 		},
-		"DENSE_RANK": {
-			Label:         "DENSE_RANK() OVER (ORDER BY column)",
-			Documentation: "Assigns a rank to each row without gaps for ties.",
-			Parameters:    []ParameterInformation{},
+	},
+	"FIRST_VALUE": {
+		Label:         "FIRST_VALUE(expression) OVER (...)",
+		Documentation: "Returns the first value in an ordered set of values.",
+		Parameters: []ParameterInformation{
+			{Label: "expression", Documentation: "Column or expression to return."},
 		},
-		"LAG": {
-			Label:         "LAG(expression, offset, default) OVER (...)",
-			Documentation: "Accesses data from a previous row in the same result set.",
-			Parameters: []ParameterInformation{
-				{Label: "expression", Documentation: "Column or expression to return."},
-				{Label: "offset", Documentation: "Number of rows back (default 1)."},
-				{Label: "default", Documentation: "Value to return if offset goes beyond partition."},
-			},
+	},
+	"LAST_VALUE": {
+		Label:         "LAST_VALUE(expression) OVER (...)",
+		Documentation: "Returns the last value in an ordered set of values.",
+		Parameters: []ParameterInformation{
+			{Label: "expression", Documentation: "Column or expression to return."},
 		},
-		"LEAD": {
-			Label:         "LEAD(expression, offset, default) OVER (...)",
-			Documentation: "Accesses data from a following row in the same result set.",
-			Parameters: []ParameterInformation{
-				{Label: "expression", Documentation: "Column or expression to return."},
-				{Label: "offset", Documentation: "Number of rows forward (default 1)."},
-				{Label: "default", Documentation: "Value to return if offset goes beyond partition."},
-			},
+	},
+	"NTILE": {
+		Label:         "NTILE(num_buckets) OVER (...)",
+		Documentation: "Divides rows into a specified number of groups.",
+		Parameters: []ParameterInformation{
+			{Label: "num_buckets", Documentation: "Number of groups to create."},
 		},
-		"FIRST_VALUE": {
-			Label:         "FIRST_VALUE(expression) OVER (...)",
-			Documentation: "Returns the first value in an ordered set of values.",
-			Parameters: []ParameterInformation{
-				{Label: "expression", Documentation: "Column or expression to return."},
-			},
-		},
-		"LAST_VALUE": {
-			Label:         "LAST_VALUE(expression) OVER (...)",
-			Documentation: "Returns the last value in an ordered set of values.",
-			Parameters: []ParameterInformation{
-				{Label: "expression", Documentation: "Column or expression to return."},
-			},
-		},
-		"NTILE": {
-			Label:         "NTILE(num_buckets) OVER (...)",
-			Documentation: "Divides rows into a specified number of groups.",
-			Parameters: []ParameterInformation{
-				{Label: "num_buckets", Documentation: "Number of groups to create."},
-			},
-		},
-	}
+	},
+}
 
-	return signatures[funcName]
+// getSQLFunctionSignature returns the signature for a SQL function.
+// The result is shared: callers must not mutate the pointee or its Parameters slice.
+func getSQLFunctionSignature(funcName string) *SignatureInformation {
+	return sqlFunctionSignatures[funcName]
 }
 
 // handleCodeAction provides code actions (quick fixes) for diagnostics.
@@ -2073,9 +2145,9 @@ func (h *Handler) getCodeActionsForDiagnostic(uri string, diag Diagnostic) []Cod
 
 	// Suggest uppercase for keywords
 	if strings.Contains(msg, "keyword") {
-		content, ok := h.server.Documents().GetContent(uri)
+		doc, ok := h.server.Documents().Get(uri)
 		if ok {
-			lines := strings.Split(content, "\n")
+			lines := doc.Lines
 			if diag.Range.Start.Line < len(lines) {
 				line := lines[diag.Range.Start.Line]
 				start := diag.Range.Start.Character
@@ -2119,119 +2191,210 @@ func truncateForLog(data json.RawMessage) string {
 }
 
 // handleSemanticTokensFull handles textDocument/semanticTokens/full requests.
-// It tokenizes the document and returns LSP-encoded semantic token data.
+// It classifies the document with pkg/highlight and returns LSP-encoded
+// semantic token data. Invalid SQL is still highlighted up to the first
+// lexical error; unknown documents yield an empty token stream.
 func (h *Handler) handleSemanticTokensFull(params SemanticTokensParams) (*SemanticTokens, error) {
-	doc, ok := h.server.Documents().Get(params.TextDocument.URI)
+	content, ok := h.server.Documents().GetContent(params.TextDocument.URI)
 	if !ok {
 		return &SemanticTokens{Data: []uint32{}}, nil
 	}
-
-	tkz := tokenizer.GetTokenizer()
-	defer tokenizer.PutTokenizer(tkz)
-	tokens, err := tkz.Tokenize([]byte(doc.Content))
-	if err != nil {
-		return &SemanticTokens{Data: []uint32{}}, nil
-	}
-
-	return &SemanticTokens{Data: encodeSemanticTokens(tokens)}, nil
+	spans := highlight.Spans(content, highlight.WithDialect(h.currentDialect()))
+	return &SemanticTokens{Data: encodeSemanticTokens(content, spans)}, nil
 }
 
-// encodeSemanticTokens converts token positions to LSP semantic token encoding.
-// Each token is encoded as 5 uint32 values:
+// dialectFromInitOptions extracts the "dialect" entry from the client's
+// initializationOptions (as sent by the VS Code extension). A missing,
+// non-string or unrecognised value yields DialectGeneric.
+func dialectFromInitOptions(opts interface{}) keywords.SQLDialect {
+	m, ok := opts.(map[string]interface{})
+	if !ok {
+		return keywords.DialectGeneric
+	}
+	name, ok := m["dialect"].(string)
+	if !ok {
+		return keywords.DialectGeneric
+	}
+	name = strings.ToLower(strings.TrimSpace(name))
+	if name == "" || !keywords.IsValidDialect(name) {
+		return keywords.DialectGeneric
+	}
+	return keywords.SQLDialect(name)
+}
+
+// setDialect records the SQL dialect used by all language features and
+// reports whether it differs from the previous one.
+func (h *Handler) setDialect(d keywords.SQLDialect) bool {
+	h.dialectMu.Lock()
+	changed := h.dialect != d
+	h.dialect = d
+	h.dialectMu.Unlock()
+	h.server.Logger().Printf("SQL dialect: %s", d)
+	return changed
+}
+
+// currentDialect returns the SQL dialect used by all language features.
+func (h *Handler) currentDialect() keywords.SQLDialect {
+	h.dialectMu.RLock()
+	defer h.dialectMu.RUnlock()
+	return h.dialect
+}
+
+// semanticTokenSpec describes how a highlight.Category is reported to LSP
+// clients: a token type name and its modifier names.
+type semanticTokenSpec struct {
+	tokenType string
+	modifiers []string
+}
+
+// semanticTokenSpecs is the single source of truth for semantic tokens. The
+// advertised legend and the per-category encoding are both derived from it,
+// so they cannot drift apart. Only standard LSP token types and modifiers are
+// used, so editor themes color them without extension-specific configuration.
+//
+// Categories absent from this table are omitted from the token stream:
+// Punctuation has no standard token type, and Error is already reported
+// through diagnostics.
+var semanticTokenSpecs = map[highlight.Category]semanticTokenSpec{
+	highlight.Keyword:          {tokenType: "keyword"},
+	highlight.Function:         {tokenType: "function"},
+	highlight.DataType:         {tokenType: "type"},
+	highlight.Identifier:       {tokenType: "variable"},
+	highlight.QuotedIdentifier: {tokenType: "variable"},
+	highlight.String:           {tokenType: "string"},
+	highlight.Number:           {tokenType: "number"},
+	highlight.Constant:         {tokenType: "keyword", modifiers: []string{"readonly"}}, // TRUE, FALSE, NULL
+	highlight.Operator:         {tokenType: "operator"},
+	highlight.Comment:          {tokenType: "comment"},
+	highlight.Placeholder:      {tokenType: "parameter"},
+}
+
+// semanticTokenEncoding is the legend index and modifier bitset of a category.
+type semanticTokenEncoding struct {
+	tokenType uint32
+	modifiers uint32
+	ok        bool
+}
+
+// semanticLegend is the legend advertised in the initialize response, and
+// semanticEncodings maps each category to its encoding in that legend.
+var semanticLegend, semanticEncodings = buildSemanticLegend()
+
+// buildSemanticLegend derives the legend from semanticTokenSpecs. Token types
+// and modifiers are listed in order of first use when walking categories in
+// declaration order, which keeps the legend deterministic.
+func buildSemanticLegend() (SemanticTokensLegend, map[highlight.Category]semanticTokenEncoding) {
+	legend := SemanticTokensLegend{TokenTypes: []string{}, TokenModifiers: []string{}}
+	encodings := make(map[highlight.Category]semanticTokenEncoding, len(semanticTokenSpecs))
+	typeIndex := make(map[string]uint32)
+	modIndex := make(map[string]uint32)
+
+	for _, cat := range highlight.Categories() {
+		spec, ok := semanticTokenSpecs[cat]
+		if !ok {
+			continue
+		}
+		ti, seen := typeIndex[spec.tokenType]
+		if !seen {
+			ti = uint32(len(legend.TokenTypes))
+			typeIndex[spec.tokenType] = ti
+			legend.TokenTypes = append(legend.TokenTypes, spec.tokenType)
+		}
+		var mods uint32
+		for _, m := range spec.modifiers {
+			mi, seen := modIndex[m]
+			if !seen {
+				mi = uint32(len(legend.TokenModifiers))
+				modIndex[m] = mi
+				legend.TokenModifiers = append(legend.TokenModifiers, m)
+			}
+			mods |= 1 << mi
+		}
+		encodings[cat] = semanticTokenEncoding{tokenType: ti, modifiers: mods, ok: true}
+	}
+	return legend, encodings
+}
+
+// semanticTokensLegend returns a copy of the advertised legend so callers
+// cannot mutate the shared tables.
+func semanticTokensLegend() SemanticTokensLegend {
+	return SemanticTokensLegend{
+		TokenTypes:     append([]string(nil), semanticLegend.TokenTypes...),
+		TokenModifiers: append([]string(nil), semanticLegend.TokenModifiers...),
+	}
+}
+
+// encodeSemanticTokens converts highlight spans over content to the LSP
+// relative semantic token encoding. Each token is 5 uint32 values:
 //
 //	[deltaLine, deltaStartChar, length, tokenType, tokenModifiers]
-func encodeSemanticTokens(tokens []models.TokenWithSpan) []uint32 {
-	data := make([]uint32, 0, len(tokens)*5)
-	prevLine := uint32(0)
-	prevStartChar := uint32(0)
+//
+// Lines and characters are 0-based and characters are counted in UTF-16 code
+// units, the LSP default position encoding. "\n", "\r\n" and a lone "\r" all
+// end a line. Spans covering several lines (block comments, multi-line
+// strings) are split into one token per line because clients are not required
+// to support multi-line tokens. Zero-length tokens are never emitted.
+func encodeSemanticTokens(content string, spans []highlight.Span) []uint32 {
+	data := make([]uint32, 0, len(spans)*5)
 
-	for _, tok := range tokens {
-		tokenType := classifyToken(tok)
-		if tokenType < 0 {
-			continue // skip tokens we don't classify
-		}
+	// Cursor state: byte offset into content and its LSP position.
+	pos, line, char := 0, uint32(0), uint32(0)
+	prevLine, prevChar := uint32(0), uint32(0)
 
-		// Location is 1-based; convert to 0-based for LSP
-		line := uint32(tok.Start.Line - 1)
-		startChar := uint32(tok.Start.Column - 1)
-		length := uint32(tok.End.Column - tok.Start.Column)
+	emit := func(l, c, length uint32, enc semanticTokenEncoding) {
 		if length == 0 {
-			// Fallback: use text length
-			length = uint32(len(tok.Token.Value))
+			return
 		}
-
-		deltaLine := line - prevLine
-		deltaStartChar := startChar
+		deltaLine := l - prevLine
+		deltaChar := c
 		if deltaLine == 0 {
-			deltaStartChar = startChar - prevStartChar
+			deltaChar = c - prevChar
 		}
+		data = append(data, deltaLine, deltaChar, length, enc.tokenType, enc.modifiers)
+		prevLine, prevChar = l, c
+	}
 
-		data = append(data, deltaLine, deltaStartChar, length, uint32(tokenType), 0)
-		prevLine = line
-		prevStartChar = startChar
+	// step consumes one rune or line break at pos, reporting whether it was
+	// a line break.
+	step := func() bool {
+		switch content[pos] {
+		case '\n':
+			pos++
+		case '\r':
+			pos++
+			if pos < len(content) && content[pos] == '\n' {
+				pos++
+			}
+		default:
+			r, size := utf8.DecodeRuneInString(content[pos:])
+			pos += size
+			char += uint32(utf16.RuneLen(r)) // RuneError (invalid UTF-8) counts as 1
+			return false
+		}
+		line++
+		char = 0
+		return true
+	}
+
+	for _, sp := range spans {
+		enc := semanticEncodings[sp.Category]
+		if !enc.ok || sp.Start < 0 || sp.End > len(content) || sp.Start >= sp.End {
+			continue
+		}
+		for pos < sp.Start {
+			step()
+		}
+		// A preceding "\r\n" consumed as a unit can leave pos past Start;
+		// emit only the remainder of the span.
+		segLine, segChar := line, char
+		for pos < sp.End {
+			before := char
+			if step() {
+				emit(segLine, segChar, before-segChar, enc)
+				segLine, segChar = line, char
+			}
+		}
+		emit(segLine, segChar, char-segChar, enc)
 	}
 	return data
-}
-
-// Token type indices matching the legend declared in handleInitialize:
-//
-//	"keyword", "identifier", "number", "string", "operator", "comment"
-const (
-	semTokKeyword    = 0
-	semTokIdentifier = 1
-	semTokNumber     = 2
-	semTokString     = 3
-	semTokOperator   = 4
-	semTokComment    = 5
-)
-
-// classifyToken maps a TokenWithSpan to a semantic token type index.
-// Returns -1 for tokens that should not be included in the semantic token stream.
-func classifyToken(tok models.TokenWithSpan) int {
-	switch tok.Token.Type {
-	case models.TokenTypeKeyword,
-		models.TokenTypeSelect, models.TokenTypeFrom, models.TokenTypeWhere,
-		models.TokenTypeInsert, models.TokenTypeUpdate, models.TokenTypeDelete,
-		models.TokenTypeCreate, models.TokenTypeDrop, models.TokenTypeAlter,
-		models.TokenTypeTable, models.TokenTypeIndex,
-		models.TokenTypeJoin, models.TokenTypeLeft, models.TokenTypeRight,
-		models.TokenTypeInner, models.TokenTypeOuter,
-		models.TokenTypeOn, models.TokenTypeAs,
-		models.TokenTypeAnd, models.TokenTypeOr, models.TokenTypeNot,
-		models.TokenTypeIn, models.TokenTypeIs, models.TokenTypeNull,
-		models.TokenTypeLike,
-		models.TokenTypeOrder, models.TokenTypeGroup, models.TokenTypeBy,
-		models.TokenTypeHaving, models.TokenTypeLimit, models.TokenTypeOffset,
-		models.TokenTypeWith, models.TokenTypeUnion,
-		models.TokenTypeIntersect, models.TokenTypeExcept,
-		models.TokenTypeDistinct,
-		models.TokenTypeCase, models.TokenTypeWhen, models.TokenTypeThen,
-		models.TokenTypeElse, models.TokenTypeEnd:
-		return semTokKeyword
-	case models.TokenTypeWord, models.TokenTypeIdentifier:
-		return semTokIdentifier
-	case models.TokenTypeNumber:
-		return semTokNumber
-	case models.TokenTypeString,
-		models.TokenTypeSingleQuotedString, models.TokenTypeDoubleQuotedString,
-		models.TokenTypeDollarQuotedString, models.TokenTypeEscapedStringLiteral,
-		models.TokenTypeNationalStringLiteral, models.TokenTypeUnicodeStringLiteral,
-		models.TokenTypeHexStringLiteral:
-		return semTokString
-	case models.TokenTypeWhitespace:
-		// Whitespace tokens that are comments
-		if tok.Token.Word == nil {
-			return -1
-		}
-		return semTokComment
-	case models.TokenTypeEq, models.TokenTypeNeq,
-		models.TokenTypeLt, models.TokenTypeGt,
-		models.TokenTypeLtEq, models.TokenTypeGtEq,
-		models.TokenTypePlus, models.TokenTypeMinus,
-		models.TokenTypeMul, models.TokenTypeDiv,
-		models.TokenTypeMod:
-		return semTokOperator
-	default:
-		return -1 // don't classify
-	}
 }

@@ -31,6 +31,9 @@ var (
 	formatCompact    bool
 	formatCheck      bool
 	formatMaxLine    int
+	formatDialect    string
+
+	formatNoUppercase bool
 )
 
 // formatCmd represents the format command
@@ -43,7 +46,7 @@ Examples:
   gosqlx format query.sql                    # Format to stdout
   gosqlx format -i query.sql                 # Format in-place
   gosqlx format --indent 4 query.sql         # Use 4-space indentation
-  gosqlx format --no-uppercase query.sql     # Keep original keyword case
+  gosqlx format --no-uppercase query.sql     # Write keywords in lower case
   gosqlx format --compact query.sql          # Compact format (minimal whitespace)
   gosqlx format --check query.sql            # Check if formatting is needed (CI mode)
   gosqlx format "*.sql"                      # Format all SQL files
@@ -62,6 +65,21 @@ Performance: 100x faster than SQLFluff for equivalent operations`,
 }
 
 func formatRun(cmd *cobra.Command, args []string) error {
+	// Reject unknown dialect names early before any parsing.
+	if err := normalizeDialectFlag(&formatDialect); err != nil {
+		return err
+	}
+
+	if err := rejectGlobalFormat(cmd); err != nil {
+		return err
+	}
+	if err := resolveUppercaseFlags(cmd); err != nil {
+		return err
+	}
+	if outputFile != "" && len(args) > 1 {
+		return fmt.Errorf("-o/--output writes one file but %d inputs were given; format them one at a time or use -i", len(args))
+	}
+
 	// Handle stdin input
 	if ShouldReadFromStdin(args) {
 		return formatFromStdin(cmd)
@@ -99,6 +117,7 @@ func formatRun(cmd *cobra.Command, args []string) error {
 		MaxLine:    formatMaxLine,
 		Verbose:    verbose,
 		Output:     outputFile,
+		Dialect:    formatDialect,
 	})
 
 	// Create formatter with injectable output writers
@@ -160,6 +179,7 @@ func formatFromStdin(cmd *cobra.Command) error {
 		MaxLine:    formatMaxLine,
 		Verbose:    verbose,
 		Output:     outputFile,
+		Dialect:    formatDialect,
 	})
 
 	// Create formatter
@@ -215,6 +235,7 @@ func formatInlineSQL(cmd *cobra.Command, sql string) error {
 		MaxLine:    formatMaxLine,
 		Verbose:    verbose,
 		Output:     outputFile,
+		Dialect:    formatDialect,
 	})
 
 	formatter := NewFormatter(cmd.OutOrStdout(), cmd.ErrOrStderr(), opts)
@@ -240,7 +261,21 @@ func init() {
 	formatCmd.Flags().BoolVar(&formatCompact, "compact", false, "compact format (config: format.compact)")
 	formatCmd.Flags().BoolVar(&formatCheck, "check", false, "check if files need formatting (CI mode)")
 	formatCmd.Flags().IntVar(&formatMaxLine, "max-line", 80, "maximum line length (config: format.max_line_length)")
+	formatCmd.Flags().StringVar(&formatDialect, "dialect", "", dialectFlagUsage("default: postgresql"))
 
-	// Add negation flags
-	formatCmd.Flags().BoolVar(&formatUppercase, "no-uppercase", false, "keep original keyword case")
+	// Negation flag. It has its own variable: sharing formatUppercase made
+	// --no-uppercase set uppercase to true.
+	formatCmd.Flags().BoolVar(&formatNoUppercase, "no-uppercase", false, "write keywords in lower case (opposite of --uppercase)")
+}
+
+// resolveUppercaseFlags folds --no-uppercase into formatUppercase.
+func resolveUppercaseFlags(cmd *cobra.Command) error {
+	if !formatNoUppercase {
+		return nil
+	}
+	if flagSet(cmd, "uppercase") && formatUppercase {
+		return fmt.Errorf("--uppercase and --no-uppercase cannot be used together")
+	}
+	formatUppercase = false
+	return nil
 }
