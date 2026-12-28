@@ -224,14 +224,11 @@ func (r *AliasingConsistencyRule) checkASTBased(ctx *linter.Context) ([]linter.V
 	astViolations := []linter.Violation{}
 
 	// Walk the AST to find aliasing patterns at every nesting level
-	for _, stmt := range ctx.AST.Statements {
-		ast.Inspect(stmt, func(n ast.Node) bool {
-			if selectStmt, ok := n.(*ast.SelectStatement); ok {
-				stmtViolations := r.checkSelectStatement(selectStmt, ctx)
-				astViolations = append(astViolations, stmtViolations...)
-			}
-			return true
-		})
+	for _, n := range ctx.Nodes() {
+		if selectStmt, ok := n.(*ast.SelectStatement); ok {
+			stmtViolations := r.checkSelectStatement(selectStmt, ctx)
+			astViolations = append(astViolations, stmtViolations...)
+		}
 	}
 
 	return astViolations, nil
@@ -254,6 +251,11 @@ func (r *AliasingConsistencyRule) checkSelectStatement(stmt *ast.SelectStatement
 	// Check FROM clause - From is []TableReference (not []Expression)
 	for i := range stmt.From {
 		tableRef := &stmt.From[i]
+		if tableRef.TableFunc != nil && tableRef.Alias == "" {
+			// A table function (UNNEST(arr), generate_series(...)) names no
+			// table to alias; it never makes the aliasing inconsistent.
+			continue
+		}
 		if tableRef.Alias != "" {
 			tableAliases[tableRef.Alias] = tableRef.Name
 		} else if tableRef.Name != "" {
@@ -264,6 +266,9 @@ func (r *AliasingConsistencyRule) checkSelectStatement(stmt *ast.SelectStatement
 	// Check JOINs - JoinClause has Left and Right TableReference fields
 	for i := range stmt.Joins {
 		join := &stmt.Joins[i]
+		if join.Right.TableFunc != nil && join.Right.Alias == "" {
+			continue // table function, see above
+		}
 		// Check the Right side of the join (the table being joined)
 		if join.Right.Alias != "" {
 			tableAliases[join.Right.Alias] = join.Right.Name
@@ -274,11 +279,7 @@ func (r *AliasingConsistencyRule) checkSelectStatement(stmt *ast.SelectStatement
 
 	// Check if there are both aliased and non-aliased tables
 	if len(tableAliases) > 0 && len(tableNames) > 0 {
-		// Use the statement's source position if available, otherwise default to line 1
-		stmtLoc := models.Location{Line: 1, Column: 1}
-		if stmt.Pos.Line > 0 {
-			stmtLoc = stmt.Pos
-		}
+		stmtLoc := linter.FirstLocation(stmt.Pos)
 		stmtViolations = append(stmtViolations, linter.Violation{
 			Rule:       r.ID(),
 			RuleName:   r.Name(),

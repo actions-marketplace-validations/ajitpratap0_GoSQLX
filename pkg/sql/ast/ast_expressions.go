@@ -144,6 +144,7 @@ type FunctionCall struct {
 	Over          *WindowSpec  // For window functions
 	Distinct      bool
 	NameQuote     NameQuote           // Delimited parts of Name to keep, as in s."select"(1) (see NameQuote); shares Distinct's padding
+	dots          NameDots            // Dots of Name inside a delimited part, as in s."a.b"(1) (see NameDots); same padding
 	Filter        Expression          // WHERE clause for aggregate functions
 	OrderBy       []OrderByExpression // ORDER BY clause for aggregate functions (STRING_AGG, ARRAY_AGG, etc.)
 	WithinGroup   []OrderByExpression // ORDER BY clause for ordered-set aggregates (PERCENTILE_CONT, etc.)
@@ -239,6 +240,7 @@ func (w WhenClause) Children() []Node {
 // ExistsExpression represents EXISTS (subquery)
 type ExistsExpression struct {
 	Subquery Statement
+	Pos      models.Location // Source position of the EXISTS keyword (1-based line and column)
 }
 
 func (e *ExistsExpression) expressionNode()     {}
@@ -325,12 +327,20 @@ type FieldAccessExpression struct {
 	Expr   Expression
 	Field  string
 	Quoted bool
-	Pos    models.Location // Source position of the dot
+	// QuoteStyle is the delimiter of a quoted Field: 0 or '"' for "name",
+	// '[' for SQL Server's [name].
+	QuoteStyle rune
+	Pos        models.Location // Source position of the dot
 	// IsCall marks a method call on the value, (expr).name(args), as SQL
 	// Server writes on xml values: (SELECT ... FOR XML PATH(''), TYPE).value(
 	// '.', 'NVARCHAR(MAX)'). Field is the method name and Args its arguments.
 	IsCall bool
 	Args   []Expression
+	// Bare is set when Expr is the result of a call or cast written without
+	// parentheses before the dot: tuple(1, 2).1 (ClickHouse), value(p).name
+	// (Oracle), @x.value('/a', 'int') (SQL Server). SQL() then omits the
+	// parentheses it writes around other bases.
+	Bare bool
 }
 
 func (f *FieldAccessExpression) expressionNode() {}
@@ -399,7 +409,11 @@ type BetweenExpression struct {
 	Lower Expression
 	Upper Expression
 	Not   bool
-	Pos   models.Location // Source position of the BETWEEN keyword (1-based line and column)
+	// Symmetry is the optional SYMMETRIC or ASYMMETRIC keyword written after
+	// BETWEEN (a BETWEEN SYMMETRIC 2 AND 1, which sorts the bounds first);
+	// empty when neither is written (ASYMMETRIC is the default).
+	Symmetry string
+	Pos      models.Location // Source position of the BETWEEN keyword (1-based line and column)
 }
 
 func (b *BetweenExpression) expressionNode()     {}
@@ -544,7 +558,27 @@ type BinaryExpression struct {
 	// that emits SQL for another dialect can keep its meaning; the
 	// transpiler rewrites it for the target.
 	BitwiseXor bool
-	CustomOp   *CustomBinaryOperator // For PostgreSQL custom operators
+	// XorAtAdditive records SQL Server's additive precedence for bitwise ^.
+	// MySQL and MariaDB instead bind bitwise ^ tighter than multiplication.
+	XorAtAdditive bool
+	// Lambda records that an Operator "->" is a lambda (ClickHouse
+	// arrayMap(x -> x * 2, a), Snowflake TRANSFORM(a, x -> x * 2)) rather
+	// than JSON field access: Left holds the parameters and Right the body.
+	// A lambda binds looser than every other operator, so formatting for a
+	// dialect with lambdas never parenthesizes its body.
+	Lambda bool
+	// AmpAnd records that an Operator "AND" was spelled && (MySQL,
+	// MariaDB); SQL() writes && back.
+	AmpAnd bool
+	// PostfixNull records that an Operator "IS NULL" was spelled with the
+	// postfix ISNULL / NOTNULL operator (PostgreSQL, SQLite); SQL() writes
+	// it back.
+	PostfixNull bool
+	// NotInline records a negated Snowflake LIKE ANY / ILIKE ALL written
+	// x NOT LIKE ANY (...); SQL() writes it so instead of NOT (x LIKE ANY
+	// (...)).
+	NotInline bool
+	CustomOp  *CustomBinaryOperator // For PostgreSQL custom operators
 	// Extras holds the optional pattern ESCAPE clause.
 	Extras *BinaryExtras
 	Pos    models.Location // Source position of the operator (1-based line and column)
@@ -567,8 +601,8 @@ func (b BinaryExpression) Children() []Node {
 	if b.Right != nil {
 		nodes = append(nodes, b.Right)
 	}
-	if b.DialectExtras().Escape != nil {
-		nodes = append(nodes, b.DialectExtras().Escape)
+	if b.extrasRO().Escape != nil {
+		nodes = append(nodes, b.extrasRO().Escape)
 	}
 	return nodes
 }
@@ -610,6 +644,10 @@ type ArrayConstructorExpression struct {
 	// Query is the body of ARRAY(<query>) when it is not a plain SELECT,
 	// e.g. ARRAY(SELECT 1 UNION SELECT 2); Subquery is nil then.
 	Query Statement
+	// TypeArgs is the BigQuery element type written between ARRAY and the
+	// bracket, ARRAY<STRING>['a'], from "<" to the closing ">". Empty when
+	// absent; only used with the ARRAY keyword (Bracket false).
+	TypeArgs string
 }
 
 func (a *ArrayConstructorExpression) expressionNode()     {}
@@ -663,6 +701,10 @@ type VariantPath struct {
 type VariantPathSegment struct {
 	Name  string     // field name (`:field` or `.field`), empty when Index is set
 	Index Expression // bracket subscript (`[expr]`), nil when Name is set
+	// Colon reports a field after the first written with ':' rather than
+	// '.' (src[0]:qty); Bare a field name written without quotes. Both are
+	// written back as they were.
+	Colon, Bare bool
 }
 
 func (v *VariantPath) expressionNode()     {}
@@ -687,6 +729,11 @@ type NamedArgument struct {
 	Name  string
 	Value Expression
 	Pos   models.Location
+	// Bare reports a name written without delimiters; it is written back
+	// bare (Snowflake FLATTEN(input => x, OUTER => TRUE)).
+	Bare bool
+	// ColonEquals reports the PostgreSQL name := value spelling.
+	ColonEquals bool
 }
 
 func (n *NamedArgument) expressionNode()     {}
@@ -706,9 +753,20 @@ type CastExpression struct {
 	Expr Expression
 	Type string
 	Try  bool
+	// Safe is set for BigQuery SAFE_CAST(expr AS type), which returns NULL on
+	// conversion failure like TRY_CAST does elsewhere. At most one of Try and
+	// Safe is set.
+	Safe bool
 	// TypeAsString reports the ClickHouse form CAST(expr, 'Type'), where the
 	// target type is a string argument; Type holds its unquoted value.
 	TypeAsString bool
+	// Format is the BigQuery format string of CAST(expr AS type FORMAT fmt),
+	// nil when absent.
+	Format Expression
+	// DoubleColon reports the postfix form expr::type (PostgreSQL and the
+	// dialects that share it), which SQL() writes back as written. Rendering
+	// for another dialect writes CAST(expr AS type) instead.
+	DoubleColon bool
 }
 
 func (c *CastExpression) expressionNode() {}
@@ -716,11 +774,17 @@ func (c CastExpression) TokenLiteral() string {
 	if c.Try {
 		return "TRY_CAST"
 	}
+	if c.Safe {
+		return "SAFE_CAST"
+	}
 	return "CAST"
 }
 func (c CastExpression) Children() []Node {
 	if c.Expr == nil {
 		return nil
+	}
+	if c.Format != nil {
+		return []Node{c.Expr, c.Format}
 	}
 	return []Node{c.Expr}
 }
@@ -732,6 +796,17 @@ type AliasedExpression struct {
 	// AliasQuote records the delimiters the source wrote around Alias when
 	// they must be kept (see NameQuote).
 	AliasQuote NameQuote
+	// AliasBare reports an alias written without AS that keeps it that way:
+	// a string alias (SELECT id 'name'), a double-quoted one where a
+	// double-quoted token may be a string (MySQL, MariaDB, SQLite,
+	// BigQuery), or a word read as a keyword (SELECT a value). SQL() writes
+	// it back without AS. It follows AliasQuote so that both share a word.
+	AliasBare bool `astjson:"after=AliasLiteral"`
+	// AliasLiteral is the string literal the source wrote as the alias
+	// (AS 'name' in MySQL, MariaDB, SQLite and SQL Server), with its
+	// escaping; Alias holds its value. SQL() writes the literal back.
+	// Rendering for another dialect writes Alias as a delimited name.
+	AliasLiteral *LiteralValue
 }
 
 func (a *AliasedExpression) expressionNode()     {}

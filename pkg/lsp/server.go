@@ -18,10 +18,12 @@ import (
 	"bufio"
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
 	"os"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"sync"
@@ -204,6 +206,7 @@ func NewServer(reader io.Reader, writer io.Writer, logger *log.Logger) *Server {
 		verboseLog: logger.Writer() != io.Discard,
 	}
 	s.handler = NewHandler(s)
+	s.documents.logger = logger
 	return s
 }
 
@@ -283,7 +286,7 @@ func (s *Server) Run() error {
 	for {
 		msg, err := s.readMessage()
 		if err != nil {
-			if err == io.EOF {
+			if errors.Is(err, io.EOF) {
 				s.logger.Println("EOF received, shutting down")
 				return nil
 			}
@@ -317,22 +320,29 @@ func (s *Server) readMessage() (json.RawMessage, error) {
 			break
 		}
 
-		// Parse Content-Length header
-		if strings.HasPrefix(line, "Content-Length:") {
-			value := strings.TrimSpace(strings.TrimPrefix(line, "Content-Length:"))
+		// Parse Content-Length header: the name is case-insensitive and
+		// whitespace may surround the colon (RFC 7230 field syntax).
+		if name, after, found := strings.Cut(line, ":"); found && strings.EqualFold(strings.TrimSpace(name), "Content-Length") {
+			value := strings.TrimSpace(after)
 			contentLength, err = strconv.Atoi(value)
 			if err != nil {
-				return nil, fmt.Errorf("invalid Content-Length: %v", err)
+				return nil, fmt.Errorf("invalid Content-Length: %w", err)
 			}
 		}
 	}
 
-	if contentLength == 0 {
-		return nil, fmt.Errorf("missing Content-Length header")
+	if contentLength <= 0 {
+		return nil, fmt.Errorf("missing or non-positive Content-Length: %d", contentLength)
 	}
 
 	// Validate content length against maximum
 	if contentLength > MaxContentLength {
+		if _, err := io.CopyN(io.Discard, s.reader, int64(contentLength)); err != nil {
+			if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+				return nil, fmt.Errorf("incomplete oversized message: %w", io.EOF)
+			}
+			return nil, fmt.Errorf("discard oversized message: %w", err)
+		}
 		return nil, fmt.Errorf("content length %d exceeds maximum allowed %d", contentLength, MaxContentLength)
 	}
 
@@ -340,7 +350,7 @@ func (s *Server) readMessage() (json.RawMessage, error) {
 	content := make([]byte, contentLength)
 	_, err := io.ReadFull(s.reader, content)
 	if err != nil {
-		return nil, fmt.Errorf("failed to read content: %v", err)
+		return nil, fmt.Errorf("failed to read content: %w", err)
 	}
 
 	return json.RawMessage(content), nil
@@ -348,12 +358,36 @@ func (s *Server) readMessage() (json.RawMessage, error) {
 
 // handleMessage processes a single message
 func (s *Server) handleMessage(msg json.RawMessage) {
-	// Enforce rate limiting
+	s.handleMessageWithRecovery(msg, s.dispatchMessage)
+}
+
+// handleMessageWithRecovery isolates a failing handler to its current message.
+// Parse the request only on failure so normal dispatch does not decode twice.
+func (s *Server) handleMessageWithRecovery(msg json.RawMessage, handle func(json.RawMessage)) {
+	defer func() {
+		if value := recover(); value != nil {
+			s.logger.Printf("Panic handling message: %v\n%s", value, debug.Stack())
+			var req Request
+			if err := json.Unmarshal(msg, &req); err == nil && req.ID != nil && req.Method != "" {
+				s.sendError(req.ID, InternalError, "internal server error")
+			}
+		}
+	}()
+	handle(msg)
+}
+
+func (s *Server) dispatchMessage(msg json.RawMessage) {
+	// Enforce rate limiting on every message, notifications included: the
+	// limiter is the guard against a flood of didOpen/didChange traffic.
+	// A request over the limit gets an error response; a notification over
+	// the limit is dropped (the client's next full-text change resyncs it).
 	if !s.checkRateLimit() {
-		// For requests with IDs, send rate limit error response
-		var req Request
-		if err := json.Unmarshal(msg, &req); err == nil && req.ID != nil {
-			s.sendError(req.ID, RequestCancelled, "rate limit exceeded")
+		var partial struct {
+			ID     any    `json:"id"`
+			Method string `json:"method"`
+		}
+		if json.Unmarshal(msg, &partial) == nil && partial.ID != nil && partial.Method != "" {
+			s.sendError(partial.ID, RequestCancelled, "rate limit exceeded")
 		}
 		return
 	}
@@ -396,7 +430,11 @@ func (s *Server) handleMessage(msg json.RawMessage) {
 		// It's a request expecting a response
 		result, err := s.handler.HandleRequest(req.Method, req.Params)
 		if err != nil {
-			s.sendError(req.ID, InternalError, err.Error())
+			code := InternalError
+			if errors.Is(err, errMethodNotFound) {
+				code = MethodNotFound
+			}
+			s.sendError(req.ID, code, err.Error())
 		} else {
 			s.sendResult(req.ID, result)
 		}
@@ -410,7 +448,7 @@ func (s *Server) handleMessage(msg json.RawMessage) {
 func (s *Server) handleMalformedRequest(msg json.RawMessage, parseErr error) {
 	// Try to extract just the ID from the malformed request
 	var partial struct {
-		ID interface{} `json:"id"`
+		ID any `json:"id"`
 	}
 	if err := json.Unmarshal(msg, &partial); err == nil && partial.ID != nil {
 		s.sendError(partial.ID, ParseError, fmt.Sprintf("parse error: %v", parseErr))
@@ -418,7 +456,7 @@ func (s *Server) handleMalformedRequest(msg json.RawMessage, parseErr error) {
 }
 
 // sendResult sends a successful response
-func (s *Server) sendResult(id interface{}, result interface{}) {
+func (s *Server) sendResult(id any, result any) {
 	resp := Response{
 		JSONRPC: "2.0",
 		ID:      id,
@@ -428,7 +466,7 @@ func (s *Server) sendResult(id interface{}, result interface{}) {
 }
 
 // sendError sends an error response
-func (s *Server) sendError(id interface{}, code int, message string) {
+func (s *Server) sendError(id any, code int, message string) {
 	resp := Response{
 		JSONRPC: "2.0",
 		ID:      id,
@@ -469,7 +507,7 @@ func (s *Server) sendError(id interface{}, code int, message string) {
 //
 // If params is nil, an empty notification without params will be sent.
 // If marshaling params fails, the error is logged but no notification is sent.
-func (s *Server) SendNotification(method string, params interface{}) {
+func (s *Server) SendNotification(method string, params any) {
 	notif := Notification{
 		JSONRPC: "2.0",
 		Method:  method,
@@ -488,7 +526,7 @@ func (s *Server) SendNotification(method string, params interface{}) {
 // sendRequest sends a server-to-client request. Responses are not awaited:
 // handleMessage recognises and drops them, which suits fire-and-forget
 // requests such as workspace/semanticTokens/refresh.
-func (s *Server) sendRequest(method string, params interface{}) {
+func (s *Server) sendRequest(method string, params any) {
 	req := Request{
 		JSONRPC: "2.0",
 		ID:      s.nextRequestID.Add(1),
@@ -528,7 +566,7 @@ var msgBufPool = sync.Pool{New: func() any { return new(bytes.Buffer) }}
 const maxPooledMsgBuf = 1 << 20
 
 // sendMessage sends a message to the client as a single framed write.
-func (s *Server) sendMessage(msg interface{}) {
+func (s *Server) sendMessage(msg any) {
 	// Marshal outside the lock: it touches no shared state.
 	content, err := json.Marshal(msg)
 	if err != nil {

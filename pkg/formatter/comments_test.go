@@ -19,8 +19,8 @@ import (
 	"sort"
 	"strings"
 	"testing"
-	"time"
 
+	"github.com/ajitpratap0/GoSQLX/internal/scaletest"
 	"github.com/ajitpratap0/GoSQLX/pkg/models"
 	"github.com/ajitpratap0/GoSQLX/pkg/sql/ast"
 	"github.com/ajitpratap0/GoSQLX/pkg/sql/keywords"
@@ -71,10 +71,10 @@ func TestJoinWithComments(t *testing.T) {
 			"select a from t;\n-- two\nselect b from u", "SELECT a FROM t;\n-- two\nSELECT b FROM u"},
 		{"comment after the last statement on its own line",
 			"select a from t;\n-- end", "SELECT a FROM t\n-- end"},
-		{"inner comment moves above its statement",
-			"select a, /* b is new */ b from t", "/* b is new */\nSELECT a, b FROM t"},
-		{"inner line comment moves above its statement",
-			"select a, -- first\n b from t", "-- first\nSELECT a, b FROM t"},
+		{"inner comment stays before the token it precedes",
+			"select a, /* b is new */ b from t", "SELECT a, /* b is new */ b FROM t"},
+		{"inner line comment stays after the token it follows",
+			"select a, -- first\n b from t", "SELECT a, -- first\nb FROM t"},
 		{"hint after first keyword stays", "select /*+ FULL(t) */ a from t", "SELECT /*+ FULL(t) */ a FROM t"},
 		{"hint plus comment", "select /*+ FULL(t) */ a from t -- note", "SELECT /*+ FULL(t) */ a FROM t -- note"},
 		{"hint on insert", "insert /*+ APPEND */ into t (a) values (1)", "INSERT /*+ APPEND */ INTO t (a) VALUES (1)"},
@@ -87,9 +87,21 @@ func TestJoinWithComments(t *testing.T) {
 			"with c as (select /*+ a */ 1) select /*+ b */ * from c",
 			"WITH c AS (SELECT /*+ a */ 1) SELECT /*+ b */ * FROM c"},
 		{"two hints on one keyword keep their order", "select /*+ a */ /*+ b */ 1", "SELECT /*+ a */ /*+ b */ 1"},
+		{"executable comment after SELECT stays there", "select /*! SQL_NO_CACHE */ * from t", "SELECT /*! SQL_NO_CACHE */ * FROM t"},
+		{"versioned executable comment after INSERT", "insert /*!50000 ignore */ into t values (1)", "INSERT /*!50000 ignore */ INTO t VALUES (1)"},
 		{"hint on second statement", "select 1; select /*+ x */ 2", "SELECT 1;\nSELECT /*+ x */ 2"},
 		{"executable comment statement kept with its semicolon",
 			"/*!40101 SET x = 1 */;\nselect 1", "/*!40101 SET x = 1 */;\nSELECT 1"},
+		{"executable comment after the statement keyword stays",
+			"select /*!40001 SQL_NO_CACHE */ a from t", "SELECT /*!40001 SQL_NO_CACHE */ a FROM t"},
+		{"executable comment on insert stays",
+			"insert /*!40000 IGNORE */ into t (a) values (1)", "INSERT /*!40000 IGNORE */ INTO t (a) VALUES (1)"},
+		{"executable comment at the end of the statement stays there",
+			"select a from t /*!40100 where a = 1 */;", "SELECT a FROM t /*!40100 where a = 1 */"},
+		{"executable comment after the last token without a semicolon",
+			"select a from t /*!40100 where a = 1 */", "SELECT a FROM t /*!40100 where a = 1 */"},
+		{"executable comment before a statement stays before it",
+			"/*!40101 SET x = 1 */ select 1", "/*!40101 SET x = 1 */\nSELECT 1"},
 		{"comment-only statement between statements",
 			"select 1;\n/*!40101 SET x = 1 */;\nselect 2", "SELECT 1;\n/*!40101 SET x = 1 */;\nSELECT 2"},
 	}
@@ -109,10 +121,10 @@ func TestJoinWithComments(t *testing.T) {
 func TestJoinWithComments_RefusesWhatItCannotPlace(t *testing.T) {
 	layout := CommentLayout{Terminator: ";", Gap: "\n"}
 	for name, sql := range map[string]string{
-		"hint after from":        "select a from /*+ x */ t",
-		"executable in stmt":     "select 1 /*!50000 + 1 */",
-		"executable before stmt": "/*!40101 SET x = 1 */ select 1",
-		"oracle line hint":       "select --+ FULL(t)\n a from t",
+		"hint after from":       "select a from /*+ x */ t",
+		"executable in stmt":    "select a /*!50000 , b */ from t",
+		"executable after term": "select 1; /*!50000 select 2 */",
+		"oracle line hint":      "select --+ FULL(t)\n a from t",
 	} {
 		t.Run(name, func(t *testing.T) {
 			got, err := renderJoin(t, sql, layout)
@@ -312,8 +324,8 @@ func TestJoinWithComments_FollowsParserBatches(t *testing.T) {
 		batches []models.Location
 		want    string
 	}{
-		{"parser positions", []string{"SELECT 1", "GO", "SELECT 2"}, []models.Location{goPos}, "SELECT 1;\n-- one\nGO\n-- two\nSELECT 2"},
-		{"recognized from tokens", []string{"SELECT 1", "GO", "SELECT 2"}, nil, "SELECT 1;\n-- one\nGO\n-- two\nSELECT 2"},
+		{"parser positions", []string{"SELECT 1", "GO", "SELECT 2"}, []models.Location{goPos}, "SELECT 1; -- one\nGO\n-- two\nSELECT 2"},
+		{"recognized from tokens", []string{"SELECT 1", "GO", "SELECT 2"}, nil, "SELECT 1; -- one\nGO\n-- two\nSELECT 2"},
 		{"parser saw no separator", []string{"SELECT 1", "GO", "SELECT 2"}, []models.Location{}, "-- one\n-- two\nSELECT 1;\nGO\nSELECT 2"},
 		{"rendered kinds differ", []string{"SELECT 1", "SELECT 9", "SELECT 2"}, []models.Location{goPos}, "-- one\n-- two\nSELECT 1;\nSELECT 9;\nSELECT 2"},
 	}
@@ -339,6 +351,7 @@ func renderJoinDialect(t *testing.T, sql string, dialect keywords.SQLDialect, la
 	tkz := tokenizer.GetTokenizer()
 	defer tokenizer.PutTokenizer(tkz)
 	tkz.SetDialect(dialect)
+	tkz.KeepExecutableComments(true) // as the formatters tokenize
 	tokens, err := tkz.TokenizeString(sql)
 	if err != nil {
 		t.Fatalf("tokenize %q: %v", sql, err)
@@ -360,6 +373,7 @@ func renderJoinDialect(t *testing.T, sql string, dialect keywords.SQLDialect, la
 		stmts[i] = FormatStatement(s, style)
 	}
 	layout.Dialect = string(dialect)
+	layout.Source = sql
 	layout.Batches = BatchPositions(tree)
 	layout.Starts = StatementPositions(tree)
 	return JoinWithComments(stmts, tokens, tkz.Comments, layout)
@@ -383,9 +397,9 @@ func TestJoinWithComments_FollowsParserStatementStarts(t *testing.T) {
 		{"trigger body", keywords.DialectMySQL,
 			"-- Section one\nSELECT 1 FROM users;\n-- Section two: trigger\nCREATE TRIGGER t AFTER INSERT ON x FOR EACH ROW BEGIN SELECT 1; SELECT 2; END;\n-- Section three\nSELECT 3 FROM orders;\n",
 			"-- Section one\nSELECT 1 FROM users;\n-- Section two: trigger\nCREATE TRIGGER t AFTER INSERT ON x FOR EACH ROW BEGIN SELECT 1; SELECT 2; END;\n-- Section three\nSELECT 3 FROM orders"},
-		{"comment inside a body moves above its statement", keywords.DialectMySQL,
+		{"comment inside a body keeps its line", keywords.DialectMySQL,
 			"SELECT 0;\nCREATE TRIGGER t AFTER INSERT ON x FOR EACH ROW BEGIN SELECT 1; -- inner\nSELECT 2; END; -- after\nSELECT 3",
-			"SELECT 0;\n-- inner\nCREATE TRIGGER t AFTER INSERT ON x FOR EACH ROW BEGIN SELECT 1; SELECT 2; END; -- after\nSELECT 3"},
+			"SELECT 0;\nCREATE TRIGGER t AFTER INSERT ON x FOR EACH ROW BEGIN SELECT 1; -- inner\nSELECT 2; END; -- after\nSELECT 3"},
 		// As without starts: a comment after a stray ';' leads the next
 		// statement.
 		{"stray semicolons stay empty statements", keywords.DialectPostgreSQL,
@@ -446,35 +460,41 @@ func TestJoinWithComments_StartsDisagree(t *testing.T) {
 
 // TestJoinWithComments_ScalesLinearly guards against the quadratic hint
 // placement and comment lookup: thousands of hints in one statement and
-// thousands of commented statements must format quickly. The bounds are
-// generous so that the race detector and slow CI machines pass; the
-// quadratic versions took seconds.
+// thousands of commented statements must format in time linear in the input.
+// Two checks compare a 4x larger input against a smaller one (see scaletest):
+// bytes allocated (deterministic, so valid under -race and load) and a
+// repeated, interleaved timing ratio.
 func TestJoinWithComments_ScalesLinearly(t *testing.T) {
 	if testing.Short() {
-		t.Skip("timing test")
+		t.Skip("scaling test")
 	}
+	layout := CommentLayout{Terminator: ";", Gap: "\n"}
 	tests := []struct {
-		name string
-		sql  string
-		hint int // hints expected in the output
+		name    string
+		gen     func(n int) string // input with n repetitions
+		n       int                // repetitions in the small input; the large one has 4n
+		dialect keywords.SQLDialect
 	}{
-		{"hints", strings.Repeat("SELECT /*+ H */ 1 UNION ALL ", 3000) + "SELECT /*+ H */ 1", 3001},
-		{"comments", strings.Repeat("SELECT 1; -- c\n", 20000), 0},
+		{"hints", func(n int) string { return strings.Repeat("SELECT /*+ H */ 1 UNION ALL ", n) + "SELECT /*+ H */ 1" }, 750, keywords.DialectPostgreSQL},
+		{"comments", func(n int) string { return strings.Repeat("SELECT 1; -- c\n", n) }, 5000, keywords.DialectPostgreSQL},
+		// A dump where every statement holds an executable comment: each
+		// comment is checked against its own span only (#1049).
+		{"executable", func(n int) string { return strings.Repeat("SELECT /*!50000 1 */ 2;\n", n) }, 2000, keywords.DialectMySQL},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			start := time.Now()
-			got, err := renderJoinDialect(t, tc.sql, keywords.DialectPostgreSQL, CommentLayout{Terminator: ";", Gap: "\n"})
-			elapsed := time.Since(start)
+			small, large := tc.gen(tc.n), tc.gen(4*tc.n)
+			got, err := renderJoinDialect(t, large, tc.dialect, layout)
 			if err != nil {
 				t.Fatal(err)
 			}
-			if n := strings.Count(got, "SELECT /*+ H */ 1"); n != tc.hint {
-				t.Errorf("%d hints in place, want %d", n, tc.hint)
+			if want := strings.Count(large, "/*+ H */"); strings.Count(got, "SELECT /*+ H */ 1") != want {
+				t.Errorf("%d hints in place, want %d", strings.Count(got, "SELECT /*+ H */ 1"), want)
 			}
-			if limit := 3 * time.Second; elapsed > limit {
-				t.Errorf("took %v, want under %v", elapsed, limit)
-			}
+			runSmall := func() { _, _ = renderJoinDialect(t, small, tc.dialect, layout) }
+			runLarge := func() { _, _ = renderJoinDialect(t, large, tc.dialect, layout) }
+			scaletest.AssertLinearBytes(t, tc.name, 8, runSmall, runLarge)
+			scaletest.AssertLinearGrowth(t, tc.name, 10, runSmall, runLarge)
 		})
 	}
 }

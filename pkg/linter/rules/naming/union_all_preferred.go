@@ -18,7 +18,6 @@ import (
 	"strings"
 
 	"github.com/ajitpratap0/GoSQLX/pkg/linter"
-	"github.com/ajitpratap0/GoSQLX/pkg/models"
 	"github.com/ajitpratap0/GoSQLX/pkg/sql/ast"
 )
 
@@ -61,7 +60,7 @@ func (v *unionAllVisitor) Visit(node ast.Node) (ast.Visitor, error) {
 			RuleName:   v.rule.Name(),
 			Severity:   v.rule.Severity(),
 			Message:    "UNION performs duplicate elimination with a sort; use UNION ALL if duplicates are acceptable",
-			Location:   models.Location{Line: 1, Column: 1},
+			Location:   linter.FirstLocation(setOp.Pos),
 			Suggestion: "Replace UNION with UNION ALL to avoid the deduplication overhead, or add a comment explaining why dedup is needed",
 		})
 	}
@@ -75,8 +74,8 @@ func (r *UnionAllPreferredRule) Check(ctx *linter.Context) ([]linter.Violation, 
 	}
 	var violations []linter.Violation
 	v := &unionAllVisitor{rule: r, violations: &violations}
-	for _, stmt := range ctx.AST.Statements {
-		if err := ast.Walk(v, stmt); err != nil {
+	for _, node := range ctx.Nodes() {
+		if _, err := v.Visit(node); err != nil {
 			return nil, err
 		}
 	}

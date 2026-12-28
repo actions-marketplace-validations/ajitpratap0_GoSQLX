@@ -23,6 +23,8 @@ func TestDroppedWordsCanonicalSynonyms(t *testing.T) {
 		{"postfix notnull", "SELECT x NOTNULL FROM users", "SELECT x IS NOT NULL FROM users", nil},
 		{"isnull function preserved", "SELECT ISNULL(x, y) FROM users", "SELECT x FROM users", []string{"ISNULL", "Y"}},
 		{"union all retained", "SELECT x FROM a UNION ALL SELECT x FROM b", "SELECT x FROM a UNION SELECT x FROM b", []string{"ALL"}},
+		{"one repeated AND dropped", "SELECT x FROM t WHERE a AND b AND c", "SELECT x FROM t WHERE a AND b c", []string{"AND"}},
+		{"two repeated words dropped", "SELECT x, x, x FROM t", "SELECT x FROM t", []string{"X", "X"}},
 		{"dropped clause words", "SELECT x FROM users WHERE enabled = true", "SELECT x FROM users", []string{"WHERE", "ENABLED", "TRUE"}},
 		{"dollar-quoted literal contents ignored", "SELECT $body$WHERE missing$body$ FROM users", "SELECT 'rewritten' FROM users", nil},
 		{"quoted and commented words ignored", "SELECT x, 'missing string' FROM users -- missing comment", "SELECT x FROM users", nil},
@@ -33,6 +35,24 @@ func TestDroppedWordsCanonicalSynonyms(t *testing.T) {
 				t.Errorf("DroppedWords(%q, %q) = %v, want %v", tt.in, tt.out, got, tt.want)
 			}
 		})
+	}
+}
+
+func TestWordsDialectBackslash(t *testing.T) {
+	for _, dialect := range []string{"generic", "postgresql", "sqlite", "sqlserver", "oracle", "mysql", "mariadb", "clickhouse", "snowflake", "bigquery", "redshift"} {
+		t.Run(dialect, func(t *testing.T) {
+			want := []string{"SELECT", "AND", "B"}
+			switch dialect {
+			case "mysql", "mariadb", "clickhouse", "snowflake", "bigquery", "redshift":
+				want = []string{"SELECT"}
+			}
+			if got := Words(`SELECT 'a\' AND b`, dialect); !reflect.DeepEqual(got, want) {
+				t.Fatalf("Words = %v, want %v", got, want)
+			}
+		})
+	}
+	if got := Words(`SELECT E'a\'; b' AND x`, "postgresql"); !reflect.DeepEqual(got, []string{"SELECT", "AND", "X"}) {
+		t.Fatalf("E string words = %v", got)
 	}
 }
 
@@ -79,6 +99,34 @@ func TestDroppedWordsCorpusCases(t *testing.T) {
 			got := strings.Join(DroppedWords(tc.in, tc.out), " ")
 			if got != tc.lost {
 				t.Errorf("lost words = %q, want %q", got, tc.lost)
+			}
+		})
+	}
+}
+
+func TestWordsHashComments(t *testing.T) {
+	tests := []struct {
+		name    string
+		dialect string
+		in      string
+		want    []string
+	}{
+		{"mysql hash comment skipped", "mysql", "SELECT a # gone\nFROM t", []string{"SELECT", "A", "FROM", "T"}},
+		{"mariadb hash comment skipped", "mariadb", "SELECT a #gone", []string{"SELECT", "A"}},
+		{"mysql backtick hash kept", "mysql", "SELECT `a#b` FROM t", []string{"SELECT", "A", "B", "FROM", "T"}},
+		{"postgresql hash is an operator", "postgresql", "SELECT a # b", []string{"SELECT", "A", "B"}},
+		{"generic hash is not a comment", "", "SELECT a # b", []string{"SELECT", "A", "B"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var got []string
+			if tt.dialect == "" {
+				got = Words(tt.in)
+			} else {
+				got = Words(tt.in, tt.dialect)
+			}
+			if !reflect.DeepEqual(got, tt.want) {
+				t.Errorf("Words(%q, %q) = %v, want %v", tt.in, tt.dialect, got, tt.want)
 			}
 		})
 	}

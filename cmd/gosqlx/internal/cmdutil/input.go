@@ -23,6 +23,7 @@ import (
 	"strings"
 	"syscall"
 
+	"github.com/ajitpratap0/GoSQLX/cmd/gosqlx/internal/config"
 	"github.com/ajitpratap0/GoSQLX/cmd/gosqlx/internal/validate"
 	"golang.org/x/term"
 )
@@ -34,6 +35,9 @@ const (
 	// MaxStdinSize limits stdin input to prevent DoS attacks (10MB).
 	MaxStdinSize = 10 * 1024 * 1024
 )
+
+// ErrEmptyFile is returned (wrapped) when an input file has no content.
+var ErrEmptyFile = errors.New("file is empty")
 
 // InputType represents the type of input detected.
 type InputType int
@@ -55,25 +59,30 @@ type InputResult struct {
 // DetectAndReadInput robustly detects whether input is a file path or direct SQL
 // and returns the SQL content with proper validation and security limits.
 func DetectAndReadInput(input string) (*InputResult, error) {
-	if input == "" {
-		return nil, fmt.Errorf("empty input provided")
-	}
+	return DetectAndReadInputLimit(input, 0)
+}
 
+// DetectAndReadInputLimit is DetectAndReadInput with the configured maximum
+// file size (see MaxFileSizeFor). It applies to files only: inline SQL keeps
+// the MaxFileSize limit.
+func DetectAndReadInputLimit(input string, maxFileSize int64) (*InputResult, error) {
+	// Blank input is inline SQL with no statements, like an empty file or
+	// stdin; os.Stat("") fails, so it is never read as a path.
 	input = strings.TrimSpace(input)
 
 	_, statErr := os.Stat(input)
 	if statErr == nil {
-		if err := validate.ValidateInputFile(input); err != nil {
+		if err := validate.ValidateInputFileLimit(input, maxFileSize); err != nil {
 			return nil, fmt.Errorf("security validation failed: %w", err)
 		}
 
-		content, err := os.ReadFile(input) // #nosec G304
+		content, err := validate.ReadFileLimit(input, maxFileSize)
 		if err != nil {
 			return nil, fmt.Errorf("failed to read file %s: %w", input, err)
 		}
 
 		if len(content) == 0 {
-			return nil, fmt.Errorf("file is empty: %s", input)
+			return nil, fmt.Errorf("%w: %s", ErrEmptyFile, input)
 		}
 
 		return &InputResult{
@@ -83,12 +92,8 @@ func DetectAndReadInput(input string) (*InputResult, error) {
 		}, nil
 	}
 
-	if strings.Contains(input, string(filepath.Separator)) || strings.HasSuffix(strings.ToLower(input), ".sql") {
-		return nil, fmt.Errorf("invalid file path: %w", statErr)
-	}
-
-	if !LooksLikeSQL(input) {
-		return nil, fmt.Errorf("input does not appear to be valid SQL or a file path: %s", input)
+	if LooksLikePath(input) {
+		return nil, fmt.Errorf("file not found: %s: %w", input, statErr)
 	}
 
 	if len(input) > MaxFileSize {
@@ -102,6 +107,21 @@ func DetectAndReadInput(input string) (*InputResult, error) {
 	}, nil
 }
 
+// MaxFileSizeFor returns validate.security.max_file_size for input when it
+// names an existing file, for commands that use no other setting of
+// .gosqlx.yml. Inline SQL needs no file limit, so the configuration is not
+// loaded for it and 0 is returned.
+func MaxFileSizeFor(input string, warn *config.Warnings) (int64, error) {
+	if _, err := os.Stat(strings.TrimSpace(input)); err != nil {
+		return 0, nil
+	}
+	cfg, _, err := config.LoadDefaultWith(warn)
+	if err != nil {
+		return 0, err
+	}
+	return cfg.Validation.Security.MaxFileSize, nil
+}
+
 // IsValidSQLFileExtension checks if the file extension is acceptable for SQL.
 func IsValidSQLFileExtension(ext string) bool {
 	switch ext {
@@ -112,19 +132,29 @@ func IsValidSQLFileExtension(ext string) bool {
 	}
 }
 
-// LooksLikeSQL performs basic heuristic checks to see if input looks like SQL.
+// LooksLikePath reports whether input is a file path (or glob) rather than
+// inline SQL: a single token with no whitespace that contains a path
+// separator or a glob character, or ends in .sql or .txt. Input that starts
+// with a comment or "(" is always SQL. Everything else is inline SQL; the
+// parser reports a positioned error for text that is not SQL.
+func LooksLikePath(input string) bool {
+	s := strings.TrimSpace(input)
+	if s == "" || strings.ContainsAny(s, " \t\r\n\f\v") {
+		return false
+	}
+	if s[0] == '(' || strings.HasPrefix(s, "--") || strings.HasPrefix(s, "/*") {
+		return false
+	}
+	lower := strings.ToLower(s)
+	return strings.ContainsAny(s, "/\\*?[") || strings.ContainsRune(s, filepath.Separator) ||
+		strings.HasSuffix(lower, ".sql") || strings.HasSuffix(lower, ".txt")
+}
+
+// LooksLikeSQL reports whether input is inline SQL rather than a file path.
+// It is the inverse of LooksLikePath: blank input is inline SQL with no
+// statements, so `gosqlx validate ""` gets the verdict of an empty file.
 func LooksLikeSQL(input string) bool {
-	upper := strings.ToUpper(strings.TrimSpace(input))
-	keywords := []string{
-		"SELECT", "INSERT", "UPDATE", "DELETE", "CREATE", "DROP", "ALTER",
-		"TRUNCATE", "WITH", "MERGE", "EXPLAIN", "ANALYZE", "SHOW", "DESCRIBE", "DESC",
-	}
-	for _, kw := range keywords {
-		if strings.HasPrefix(upper, kw+" ") || strings.HasPrefix(upper, kw+"\n") || strings.HasPrefix(upper, kw+"\t") || upper == kw {
-			return true
-		}
-	}
-	return false
+	return !LooksLikePath(input)
 }
 
 // ExpandFileArgs expands file arguments, handling directories and wildcards.
@@ -204,10 +234,6 @@ func ReadFromStdin() ([]byte, error) {
 		return nil, fmt.Errorf("stdin input too large: exceeds %d bytes limit", MaxStdinSize)
 	}
 
-	if len(content) == 0 {
-		return nil, fmt.Errorf("stdin is empty")
-	}
-
 	return content, nil
 }
 
@@ -250,8 +276,7 @@ func WriteOutput(content []byte, outputFile string, writer io.Writer) error {
 
 // IsBrokenPipe checks if an error is a broken pipe error.
 func IsBrokenPipe(err error) bool {
-	var errno syscall.Errno
-	if errors.As(err, &errno) {
+	if errno, ok := errors.AsType[syscall.Errno](err); ok {
 		return errno == syscall.EPIPE
 	}
 	return false
@@ -259,10 +284,7 @@ func IsBrokenPipe(err error) bool {
 
 // ValidateStdinInput validates stdin content for security.
 func ValidateStdinInput(content []byte) error {
-	if len(content) == 0 {
-		return fmt.Errorf("empty input")
-	}
-
+	// Empty input is valid: it holds no statements, like an empty file.
 	if len(content) > MaxStdinSize {
 		return fmt.Errorf("input too large: %d bytes (max %d)", len(content), MaxStdinSize)
 	}

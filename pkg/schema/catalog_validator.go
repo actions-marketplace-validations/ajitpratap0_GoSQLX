@@ -16,6 +16,7 @@ package schema
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/ajitpratap0/GoSQLX/pkg/gosqlx"
@@ -135,7 +136,7 @@ func (cv *CatalogValidator) validateSelectExtended(s *ast.SelectStatement, sv *V
 	errs = append(errs, validateOrderBy(sv, s.OrderBy, tableMap, s.Columns)...)
 
 	// 2. GROUP BY aggregate validation
-	errs = append(errs, validateGroupByAggregates(sv, s, tableMap)...)
+	errs = append(errs, validateGroupByAggregates(s)...)
 
 	return errs
 }
@@ -237,10 +238,8 @@ func isAggregateExpr(expr ast.Expression) bool {
 		if aggregateFunctions[strings.ToLower(e.Name)] {
 			return true
 		}
-		for _, arg := range e.Arguments {
-			if isAggregateExpr(arg) {
-				return true
-			}
+		if slices.ContainsFunc(e.Arguments, isAggregateExpr) {
+			return true
 		}
 	case *ast.AliasedExpression:
 		return isAggregateExpr(e.Expr)
@@ -316,7 +315,7 @@ func collectColumnRefs(expr ast.Expression) []string {
 // validateGroupByAggregates checks GROUP BY aggregate rules:
 //  1. If SELECT has aggregates and non-aggregate columns but no GROUP BY → warning
 //  2. If SELECT has GROUP BY, every non-aggregate SELECT column must appear in GROUP BY
-func validateGroupByAggregates(sv *Validator, s *ast.SelectStatement, tableMap map[string]string) []ValidationError {
+func validateGroupByAggregates(s *ast.SelectStatement) []ValidationError {
 	// Skip if no explicit columns or using SELECT *
 	if len(s.Columns) == 0 {
 		return nil
@@ -382,8 +381,8 @@ func validateGroupByAggregates(sv *Validator, s *ast.SelectStatement, tableMap m
 			inGroupBy := groupByCols[colRef]
 			if !inGroupBy {
 				// Try just the column part (strip table qualifier)
-				if idx := strings.Index(colRef, "."); idx != -1 {
-					inGroupBy = groupByCols[colRef[idx+1:]]
+				if _, after, ok := strings.Cut(colRef, "."); ok {
+					inGroupBy = groupByCols[after]
 				}
 			}
 			if !inGroupBy {
@@ -447,7 +446,7 @@ func (v *Validator) ValidateSelectFull(sql string) ([]ValidationError, error) {
 				}
 			}
 			errs = append(errs, validateOrderBy(v, sel.OrderBy, tableMap, sel.Columns)...)
-			errs = append(errs, validateGroupByAggregates(v, sel, tableMap)...)
+			errs = append(errs, validateGroupByAggregates(sel)...)
 			putTableMap(tableMap)
 		}
 	}

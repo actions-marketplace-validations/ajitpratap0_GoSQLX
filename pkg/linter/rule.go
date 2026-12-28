@@ -16,6 +16,7 @@ package linter
 
 import (
 	"github.com/ajitpratap0/GoSQLX/pkg/models"
+	"github.com/ajitpratap0/GoSQLX/pkg/sql/keywords"
 )
 
 // Severity represents the severity level of a lint violation.
@@ -72,6 +73,10 @@ type Violation struct {
 // Rules check SQL content at various levels (text, tokens, AST) and report
 // violations. Rules can optionally support automatic fixing of violations.
 //
+// When invoked by LintString or its wrappers, rules borrow the context's AST,
+// nodes and tokens only for the duration of Check, for every rule set. See
+// Check for the lifetime contract and migration guidance.
+//
 // Implementing a custom rule:
 //
 //	type MyRule struct {
@@ -125,6 +130,21 @@ type Rule interface {
 	// AST (if available). Rules should handle missing tokenization/parsing
 	// gracefully by checking ctx.Tokens and ctx.AST for nil.
 	//
+	// During LintString and its wrappers, ctx.AST, all reachable nodes,
+	// ctx.Nodes() slices and elements, ctx.Tokens slices and elements, and
+	// their Word pointers are borrowed and must not survive this Check call.
+	// Do not retain ctx or a copy of it as an alias to these resources, or save
+	// visitors, closures or background work that can access them after return.
+	// Join all goroutines using borrowed resources before Check returns.
+	//
+	// To migrate rules that retain data, materialize strings (for example,
+	// tok.Token.Value or tok.Token.Word.Value after checking Word != nil),
+	// scalar values and value locations inside Check, or make independently
+	// owned deep copies. Copying a token struct or slice is insufficient when
+	// it retains Word or node pointers. Returned violations and state used by
+	// Fix must contain only independently owned values; Fix should use its SQL
+	// argument and materialized violations instead of saved context resources.
+	//
 	// Returns a slice of violations (empty if none found) and any error
 	// encountered during checking. Errors should indicate rule implementation
 	// issues, not SQL syntax problems.
@@ -147,6 +167,35 @@ type Rule interface {
 	//
 	// Returns the fixed content and any error encountered during fixing.
 	Fix(content string, violations []Violation) (string, error)
+}
+
+// FirstLocation returns the first location of locs that is set (Line > 0).
+// When none is, it returns 1:1, so a violation raised from an AST node whose
+// position the parser did not record still points into the file rather than
+// at the invalid 0:0.
+func FirstLocation(locs ...models.Location) models.Location {
+	for _, l := range locs {
+		if l.Line > 0 {
+			if l.Column < 1 {
+				l.Column = 1
+			}
+			return l
+		}
+	}
+	return models.Location{Line: 1, Column: 1}
+}
+
+// DialectAware is implemented by rules whose findings or fixes depend on the
+// SQL dialect, such as L007 (ClickHouse names are case-sensitive).
+// Linter.SetDialect replaces each such rule with the copy WithDialect returns,
+// so Check and Fix, which receive no dialect of their own, tokenize and judge
+// text the way the linter's parser does. WithDialect must not modify the
+// receiver: rule instances are shared.
+type DialectAware interface {
+	Rule
+	// WithDialect returns a copy of the rule bound to dialect. An empty or
+	// DialectUnknown value selects the default dialect.
+	WithDialect(dialect keywords.SQLDialect) Rule
 }
 
 // BaseRule provides common functionality for implementing rules.

@@ -3,7 +3,7 @@ package tokenizer
 import (
 	"bytes"
 	"context"
-	"math/rand"
+	"math/rand/v2"
 	"strings"
 	"testing"
 
@@ -61,7 +61,7 @@ func skipTriviaBytes(input []byte, i int) int {
 func positionTestInputs() map[string]string {
 	var manyComments strings.Builder
 	manyComments.WriteString("SELECT a")
-	for i := 0; i < 40; i++ {
+	for range 40 {
 		manyComments.WriteString(" /* c */ + a")
 	}
 	manyComments.WriteString(" FROM t")
@@ -92,7 +92,7 @@ func positionTestInputs() map[string]string {
 func tokenByteBounds(t *testing.T, tkz *Tokenizer, input []byte) [][2]int {
 	t.Helper()
 	tkz.load(input, string(input))
-	for i := 0; i < len(input); i++ {
+	for i := range input {
 		if input[i] == '\n' {
 			tkz.lineStarts = append(tkz.lineStarts, i+1)
 		}
@@ -104,8 +104,12 @@ func tokenByteBounds(t *testing.T, tkz *Tokenizer, input []byte) [][2]int {
 			break
 		}
 		start := skipTriviaBytes(input, tkz.pos.Index)
-		if _, err := tkz.nextToken(); err != nil {
+		var tok models.Token
+		if err := tkz.nextToken(&tok); err != nil {
 			t.Fatalf("replay nextToken: %v", err)
+		}
+		if tok.Type == models.TokenTypeEOF {
+			break // only comments were left
 		}
 		bounds = append(bounds, [2]int{start, tkz.pos.Index})
 	}
@@ -199,7 +203,7 @@ func TestToSQLPosition_BackwardAndRandomRequests(t *testing.T) {
 				}
 			}
 
-			rng := rand.New(rand.NewSource(1))
+			rng := rand.New(rand.NewPCG(1, 1))
 			order := rng.Perm(len(input) + 1)
 			for _, i := range order {
 				if got, want := tkz.toSQLPosition(Position{Index: i}), naiveLocation(input, i); got != want {

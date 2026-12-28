@@ -54,7 +54,6 @@ func TestLiteralValue_SQL_Table(t *testing.T) {
 		{"nil receiver", nil, ``},
 	}
 	for _, tt := range tests {
-		tt := tt
 		t.Run(tt.name, func(t *testing.T) {
 			if got := tt.lit.SQL(); got != tt.want {
 				t.Errorf("SQL() = %q, want %q", got, tt.want)
@@ -88,7 +87,6 @@ func TestBinaryExpression_SQL_Table(t *testing.T) {
 		{"nil receiver", nil, ``},
 	}
 	for _, tt := range tests {
-		tt := tt
 		t.Run(tt.name, func(t *testing.T) {
 			if got := tt.expr.SQL(); got != tt.want {
 				t.Errorf("SQL() = %q, want %q", got, tt.want)
@@ -119,7 +117,6 @@ func TestIdentifier_SQL_Quoting(t *testing.T) {
 		{"nil receiver", nil, ``},
 	}
 	for _, tt := range tests {
-		tt := tt
 		t.Run(tt.name, func(t *testing.T) {
 			if got := tt.id.SQL(); got != tt.want {
 				t.Errorf("SQL() = %q, want %q", got, tt.want)
@@ -166,7 +163,6 @@ func TestWriteExpr_Dispatch(t *testing.T) {
 		{"writer", &Identifier{Name: "x"}, "x"},
 	}
 	for _, tt := range tests {
-		tt := tt
 		t.Run(tt.name, func(t *testing.T) {
 			var buf bytes.Buffer
 			writeExpr(&buf, tt.expr)
@@ -219,7 +215,6 @@ func TestWriteStmt_Dispatch(t *testing.T) {
 		{"SQL() fallback", &DropStatement{ObjectType: "TABLE", Names: []string{"t"}}, "DROP TABLE t"},
 	}
 	for _, tt := range tests {
-		tt := tt
 		t.Run(tt.name, func(t *testing.T) {
 			var buf bytes.Buffer
 			writeStmt(&buf, tt.stmt)
@@ -247,7 +242,6 @@ func TestAST_SQL_Separators(t *testing.T) {
 		{"typed nil kept as empty part", AST{Statements: []Statement{one, nilSel, one}}, "VALUES (1);\n;\nVALUES (1)"},
 	}
 	for _, tt := range tests {
-		tt := tt
 		t.Run(tt.name, func(t *testing.T) {
 			if got := tt.tree.SQL(); got != tt.want {
 				t.Errorf("AST.SQL() = %q, want %q", got, tt.want)
@@ -326,7 +320,7 @@ func TestBufPool_NoContaminationAndNoAliasing(t *testing.T) {
 	t.Run("returned strings do not alias pooled buffers", func(t *testing.T) {
 		s := sel.SQL()
 		bin := (&BinaryExpression{Left: &Identifier{Name: "a"}, Operator: "=", Right: &Identifier{Name: "b"}}).SQL()
-		for i := 0; i < 8; i++ {
+		for range 8 {
 			buf := getBuf()
 			buf.WriteString(strings.Repeat("#", 512))
 			putBuf(buf)
@@ -348,11 +342,11 @@ func TestBufPool_NoContaminationAndNoAliasing(t *testing.T) {
 		const otherSQL = "INSERT INTO t (a, b) VALUES (1, 'it''s')"
 		var wg sync.WaitGroup
 		errs := make(chan string, 8)
-		for g := 0; g < 8; g++ {
+		for g := range 8 {
 			wg.Add(1)
 			go func(g int) {
 				defer wg.Done()
-				for i := 0; i < 2000; i++ {
+				for i := range 2000 {
 					if (g+i)%2 == 0 {
 						if got := sel.SQL(); got != first {
 							errs <- got
@@ -403,4 +397,88 @@ func TestSQL_LeafAllocationBudget(t *testing.T) {
 		t.Errorf("SelectStatement.SQL() allocs = %v, want <= 1", n)
 	}
 	_ = sink
+}
+
+// Embedding an AST node promotes its private writer. PRINT must still use
+// the caller's public SQL method for expressions outside its literal path.
+type customPrintMessage struct{ *LiteralValue }
+
+func (*customPrintMessage) SQL() string { return "custom" }
+
+func TestTSQLLeafSQLParity(t *testing.T) {
+	var missing *Identifier
+	for _, tc := range []struct {
+		stmt Statement
+		want string
+	}{
+		{&DeclareStatement{Vars: []*VariableDecl{nil, {}, {Name: "@x", DataType: "INT", Default: missing}, nil}}, "DECLARE , @x INT = "},
+		{&ExecStatement{ModuleVar: "@p", Args: []*ExecArg{nil, {}, {Name: "@x", Output: true}, nil}}, "EXEC @p , @x =  OUTPUT"},
+		{&ExecStatement{Dynamic: []Expression{nil, &Identifier{Name: "@s"}, nil}, DynamicArgs: []*ExecArg{nil}}, "EXEC ( + @s + , )"},
+		{&PrintStatement{}, "PRINT "},
+		{&PrintStatement{Message: &customPrintMessage{&LiteralValue{Type: "string", Value: "inner"}}}, "PRINT custom"},
+	} {
+		if got := stmtSQL(tc.stmt); got != tc.want {
+			t.Errorf("%T: got %q, want %q", tc.stmt, got, tc.want)
+		}
+	}
+}
+
+func TestTSQLLeafSQLStandalone(t *testing.T) {
+	for _, tc := range []struct {
+		sql  func() string
+		want string
+	}{
+		{(*VariableDecl)(nil).SQL, ""},
+		{(*ExecArg)(nil).SQL, ""},
+		{(&VariableDecl{Name: "@c", IsCursor: true}).SQL, "@c CURSOR"},
+		{(&VariableDecl{Name: "@t", TableDef: " id INT "}).SQL, "@t TABLE (id INT)"},
+		{(&VariableDecl{Name: "@t", TableDef: "(id INT)"}).SQL, "@t TABLE (id INT)"},
+		{(&VariableDecl{Name: "@n", DataType: "INT", Default: &Identifier{Name: "@x"}}).SQL, "@n INT = @x"},
+		{(&ExecArg{Name: "@n", Value: &Identifier{Name: "@x"}, Output: true}).SQL, "@n = @x OUTPUT"},
+		{(&ExecArg{Default: true}).SQL, "DEFAULT"},
+	} {
+		if got := tc.sql(); got != tc.want {
+			t.Errorf("standalone SQL: got %q, want %q", got, tc.want)
+		}
+	}
+}
+
+func TestTSQLLeafSQLAllocations(t *testing.T) {
+	msg := &LiteralValue{Type: "string", Value: "it's ready"}
+	msg.EnsureExtras().Prefix = "N"
+	decl := &DeclareStatement{Vars: []*VariableDecl{
+		{Name: "@n", DataType: "INT"}, nil, {Name: "@s", DataType: "NVARCHAR(30)", Default: msg},
+	}}
+	exec := &ExecStatement{
+		ReturnVar: "@rc", Module: ObjectName{Name: "dbo.run"},
+		Args: []*ExecArg{{Value: msg}, nil, {Name: "@n", Default: true}},
+	}
+	dynamic := &ExecStatement{
+		Dynamic:     []Expression{&Identifier{Name: "@sql"}},
+		DynamicArgs: []*ExecArg{nil, {Value: &Identifier{Name: "@x"}, Output: true}, {Value: msg}},
+		AtServer:    "[remote]",
+	}
+	for _, tc := range []struct {
+		sql  func() string
+		want string
+	}{
+		{decl.SQL, "DECLARE @n INT, @s NVARCHAR(30) = N'it''s ready'"},
+		{exec.SQL, "EXEC @rc = dbo.run N'it''s ready', @n = DEFAULT"},
+		{dynamic.SQL, "EXEC (@sql, @x OUTPUT, N'it''s ready') AT [remote]"},
+		{(&PrintStatement{Message: msg}).SQL, "PRINT N'it''s ready'"},
+		{(&PrintStatement{Message: &Identifier{Name: "@@ROWCOUNT"}}).SQL, "PRINT @@ROWCOUNT"},
+		{(&PrintStatement{Message: (*LiteralValue)(nil)}).SQL, "PRINT "},
+	} {
+		if got := tc.sql(); got != tc.want {
+			t.Fatalf("got %q, want %q", got, tc.want)
+		}
+		if !raceDetectorEnabled { // The race detector randomly drops pooled buffers.
+			var got string
+			n := testing.AllocsPerRun(200, func() { got = tc.sql() })
+			t.Logf("%q: %g allocs/op", got, n)
+			if n > 1 {
+				t.Errorf("%q allocated %v times, want only the result string", got, n)
+			}
+		}
+	}
 }

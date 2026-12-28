@@ -17,8 +17,11 @@ package transpiler
 import (
 	"fmt"
 	"reflect"
+	"slices"
 	"strings"
+	"sync"
 
+	"github.com/ajitpratap0/GoSQLX/pkg/internal/reflplan"
 	"github.com/ajitpratap0/GoSQLX/pkg/sql/ast"
 	"github.com/ajitpratap0/GoSQLX/pkg/sql/dialect"
 	"github.com/ajitpratap0/GoSQLX/pkg/sql/keywords"
@@ -43,11 +46,24 @@ func retargetStringLiterals(node ast.Node, to keywords.SQLDialect) error {
 	target := dialect.Parse(string(to))
 	esc := target.StringEscape()
 	var err error
-	forEachLiteral(reflect.ValueOf(node), make(map[seenPtr]bool), func(lit *ast.LiteralValue) {
+	seen := getSeen()
+	defer putSeen(seen)
+	forEachLiteral(reflect.ValueOf(node), seen, func(lit *ast.LiteralValue) {
 		if err != nil || !strings.EqualFold(lit.Type, "string") {
 			return
 		}
+		if p := lit.DialectExtras().Prefix; (p == "b" || p == "rb") && target != dialect.BigQuery {
+			// A BigQuery bytes literal (the parser writes its prefix in lower
+			// case; a MySQL bit string is B'..') is a BYTES value, not text;
+			// no other dialect's string or bit-string literal means the same.
+			err = fmt.Errorf("BigQuery bytes literal %s'...' has no equivalent in %s", lit.DialectExtras().Prefix, to)
+			return
+		}
 		retargetPrefix(lit, target)
+		if target != dialect.MySQL && target != dialect.MariaDB {
+			lit.SetRawControl(false)
+		}
+		lit.SetBackslashQuote(target == dialect.BigQuery)
 		if lit.DialectExtras().Prefix == "E" || lit.DialectExtras().Prefix == "e" {
 			// A kept E'..' is always written with escapes.
 			lit.SetRawBackslash(false)
@@ -62,6 +78,14 @@ func retargetStringLiterals(node ast.Node, to keywords.SQLDialect) error {
 			err = fmt.Errorf("string literal contains the control character %U, which %s cannot represent in a string literal", c, to)
 		}
 	})
+	// A typed literal (DATE '...') is written raw only for a target that
+	// reads backslashes as ordinary characters.
+	ast.Inspect(node, func(n ast.Node) bool {
+		if t, ok := n.(*ast.TypedLiteral); ok && t != nil {
+			t.RawBackslash = esc == dialect.StringEscapeNone
+		}
+		return true
+	})
 	return err
 }
 
@@ -71,9 +95,14 @@ func retargetStringLiterals(node ast.Node, to keywords.SQLDialect) error {
 // only MySQL reads back exactly (ClickHouse keeps \Z as two characters,
 // Snowflake reads \0 followed by digits as an octal escape and \Z as Z, and
 // a tokenizer with no dialect rejects both). An E'..' literal spells them
-// \000 and raw, which PostgreSQL reads back.
+// \000 and raw, which PostgreSQL reads back, and a BigQuery bytes literal
+// b'..' as \xhh.
 func unrepresentable(lit *ast.LiteralValue, esc dialect.StringEscape, text string) (rune, bool) {
 	if lit.DialectExtras().Prefix == "E" || lit.DialectExtras().Prefix == "e" {
+		return 0, false
+	}
+	if lit.DialectExtras().Prefix == "b" && esc == dialect.StringEscapeBigQuery {
+		// A BigQuery bytes literal spells every control byte as \xhh.
 		return 0, false
 	}
 	hasNUL := strings.IndexByte(text, 0) >= 0
@@ -83,7 +112,7 @@ func unrepresentable(lit *ast.LiteralValue, esc dialect.StringEscape, text strin
 		return 0, hasNUL
 	case esc == dialect.StringEscapeMySQL:
 		return 0, false
-	case esc == dialect.StringEscapeLenient:
+	case esc == dialect.StringEscapeLenient, esc == dialect.StringEscapeBigQuery:
 		return 0x1a, hasSUB
 	case hasNUL:
 		return 0, true
@@ -108,6 +137,16 @@ func retargetPrefix(lit *ast.LiteralValue, target dialect.Dialect) {
 		if target != dialect.Oracle {
 			lit.EnsureExtras().Prefix = ""
 		}
+	case strings.EqualFold(p, "nq"):
+		// Oracle nq'[..]' is a national string: N'..' elsewhere.
+		if target != dialect.Oracle {
+			lit.EnsureExtras().Prefix = "N"
+		}
+	case p == "r" || p == "R":
+		// BigQuery raw string: the value is the text between the quotes.
+		if target != dialect.BigQuery {
+			lit.EnsureExtras().Prefix = ""
+		}
 	case p[0] == '_':
 		if target != dialect.MySQL && target != dialect.MariaDB {
 			lit.EnsureExtras().Prefix = ""
@@ -115,7 +154,7 @@ func retargetPrefix(lit *ast.LiteralValue, target dialect.Dialect) {
 	}
 }
 
-var literalType = reflect.TypeOf(ast.LiteralValue{})
+var literalType = reflect.TypeFor[ast.LiteralValue]()
 
 // seenPtr identifies a visited pointer. The type is part of the key because
 // a struct and its first field share an address.
@@ -124,56 +163,109 @@ type seenPtr struct {
 	p uintptr
 }
 
+// maxPooledSeen caps the visited sets kept in seenPool: a set that grew past
+// it on an unusually large tree is left to the GC rather than pinned.
+const maxPooledSeen = 8192
+
+// seenPool recycles the visited sets of the reflective walks (hazardWalk.run,
+// retargetStringLiterals, paramStage.bind): each pass used to allocate one
+// and grow it to an entry per pointer node of the tree.
+var seenPool = sync.Pool{New: func() any { return make(map[seenPtr]bool, 64) }}
+
+// getSeen returns an empty visited set. Return it with putSeen (deferred), and
+// do not keep a reference after that.
+func getSeen() map[seenPtr]bool {
+	if m, ok := seenPool.Get().(map[seenPtr]bool); ok {
+		return m
+	}
+	return make(map[seenPtr]bool, 64)
+}
+
+// putSeen empties m and returns it to the pool, unless it is nil or larger
+// than maxPooledSeen.
+func putSeen(m map[seenPtr]bool) {
+	if m == nil || len(m) > maxPooledSeen {
+		return
+	}
+	clear(m)
+	seenPool.Put(m)
+}
+
 // forEachLiteral calls f for every *ast.LiteralValue reachable from v through
 // exported fields, slices, arrays, maps, pointers and interfaces. It uses
 // reflection rather than Node.Children so a literal held by a node whose
 // Children list is incomplete is still retargeted: one missed literal would
 // keep the source escaping. seen guards against shared or cyclic pointers.
+// An explicit stack preserves pre-order without consuming the goroutine stack.
 func forEachLiteral(v reflect.Value, seen map[seenPtr]bool, f func(*ast.LiteralValue)) {
-	switch v.Kind() {
-	case reflect.Interface:
-		if !v.IsNil() {
-			forEachLiteral(v.Elem(), seen, f)
-		}
-	case reflect.Pointer:
-		if v.IsNil() {
-			return
-		}
-		key := seenPtr{v.Type(), v.Pointer()}
-		if seen[key] {
-			return
-		}
-		seen[key] = true
-		if v.Elem().Type() == literalType {
-			if lit, ok := v.Interface().(*ast.LiteralValue); ok {
-				f(lit)
+	type item struct {
+		v reflect.Value
+		p *reflplan.Plan
+	}
+	if !v.IsValid() {
+		return
+	}
+	var small [64]item
+	stack := append(small[:0], item{v, reflplan.Of(v.Type())})
+	for len(stack) > 0 {
+		it := stack[len(stack)-1]
+		v, p := it.v, it.p
+		stack = stack[:len(stack)-1]
+		switch v.Kind() {
+		case reflect.Interface:
+			if !v.IsNil() {
+				e := v.Elem()
+				stack = append(stack, item{e, reflplan.Of(e.Type())})
 			}
-			return
-		}
-		forEachLiteral(v.Elem(), seen, f)
-	case reflect.Struct:
-		if v.Type() == literalType {
-			if v.CanAddr() {
-				if lit, ok := v.Addr().Interface().(*ast.LiteralValue); ok {
+		case reflect.Pointer:
+			if v.IsNil() {
+				continue
+			}
+			key := seenPtr{p.Type, v.Pointer()}
+			if seen[key] {
+				continue
+			}
+			seen[key] = true
+			if p.Elem.Type == literalType {
+				if lit, ok := v.Interface().(*ast.LiteralValue); ok {
 					f(lit)
 				}
+				continue
 			}
-			return
-		}
-		t := v.Type()
-		for i := 0; i < v.NumField(); i++ {
-			if t.Field(i).IsExported() {
-				forEachLiteral(v.Field(i), seen, f)
+			stack = append(stack, item{v.Elem(), p.Elem})
+		case reflect.Struct:
+			if p.Type == literalType {
+				if v.CanAddr() {
+					if lit, ok := v.Addr().Interface().(*ast.LiteralValue); ok {
+						f(lit)
+					}
+				}
+				continue
 			}
-		}
-	case reflect.Slice, reflect.Array:
-		for i := 0; i < v.Len(); i++ {
-			forEachLiteral(v.Index(i), seen, f)
-		}
-	case reflect.Map:
-		iter := v.MapRange()
-		for iter.Next() {
-			forEachLiteral(iter.Value(), seen, f)
+			for _, fp := range slices.Backward(p.Fields) {
+
+				stack = append(stack, item{v.Field(fp.Index), fp.Plan})
+			}
+		case reflect.Slice, reflect.Array:
+			if !p.Elem.Reach {
+				continue
+			}
+			for i := v.Len() - 1; i >= 0; i-- {
+				stack = append(stack, item{v.Index(i), p.Elem})
+			}
+		case reflect.Map:
+			if !p.Elem.Reach {
+				continue
+			}
+			iter := v.MapRange()
+			start := len(stack)
+			for iter.Next() {
+				stack = append(stack, item{iter.Value(), p.Elem})
+			}
+			// Preserve this iterator's order with a LIFO stack.
+			for i, j := start, len(stack)-1; i < j; i, j = i+1, j-1 {
+				stack[i], stack[j] = stack[j], stack[i]
+			}
 		}
 	}
 }

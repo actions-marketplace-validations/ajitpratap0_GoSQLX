@@ -22,11 +22,17 @@ import (
 	"strings"
 	"time"
 
+	"github.com/ajitpratap0/GoSQLX/cmd/gosqlx/internal/cmdutil"
 	"github.com/ajitpratap0/GoSQLX/cmd/gosqlx/internal/config"
+	"github.com/ajitpratap0/GoSQLX/cmd/gosqlx/internal/validate"
 	"github.com/ajitpratap0/GoSQLX/internal/batch"
+	"github.com/ajitpratap0/GoSQLX/internal/emptyinput"
 	pkgformatter "github.com/ajitpratap0/GoSQLX/pkg/formatter"
+	"github.com/ajitpratap0/GoSQLX/pkg/gosqlx"
 	"github.com/ajitpratap0/GoSQLX/pkg/models"
 	"github.com/ajitpratap0/GoSQLX/pkg/sql/ast"
+	"github.com/ajitpratap0/GoSQLX/pkg/sql/keywords"
+	"github.com/ajitpratap0/GoSQLX/pkg/sql/parser"
 	"github.com/ajitpratap0/GoSQLX/pkg/sql/tokenizer"
 )
 
@@ -41,6 +47,8 @@ type CLIFormatterOptions struct {
 	Verbose    bool
 	Output     string // Output file path
 	Dialect    string
+	// MaxFileSize is the largest file to read, in bytes; 0 means 10MB.
+	MaxFileSize int64
 }
 
 // Formatter provides SQL formatting functionality with injectable output
@@ -65,7 +73,11 @@ type FileFormatterResult struct {
 	Path      string
 	Formatted string
 	Changed   bool
-	Error     error
+	// Differs is true when Formatted is not byte-identical to the file,
+	// including a file that only lacks its final newline (which --check
+	// tolerates, so Changed stays false for it).
+	Differs bool
+	Error   error
 }
 
 // NewFormatter creates a new Formatter with the given options
@@ -81,8 +93,8 @@ func NewFormatter(out, err io.Writer, opts CLIFormatterOptions) *Formatter {
 func (f *Formatter) Format(args []string) (*FormatterResult, error) {
 	startTime := time.Now()
 
-	// Expand file arguments
-	files, err := expandFileArgs(args)
+	// Expand file arguments: globs and directories (*.sql only)
+	files, err := cmdutil.ExpandSQLArgs(args)
 	if err != nil {
 		return nil, fmt.Errorf("failed to expand file arguments: %w", err)
 	}
@@ -114,7 +126,9 @@ func (f *Formatter) Format(args []string) (*FormatterResult, error) {
 		}
 
 		if f.Opts.InPlace {
-			if fileResult.Changed {
+			// A file that only lacks its final newline passes --check but is
+			// still rewritten by -i, so the result always ends in a newline.
+			if fileResult.Changed || fileResult.Differs {
 				// G306: Use 0600 for better security (owner read/write only)
 				err = os.WriteFile(file, []byte(fileResult.Formatted), 0600)
 				if err != nil {
@@ -143,7 +157,7 @@ func (f *Formatter) Format(args []string) (*FormatterResult, error) {
 			result.FormattedFiles++
 		} else {
 			output := fileResult.Formatted
-			if !strings.HasSuffix(output, "\n") {
+			if output != "" && !strings.HasSuffix(output, "\n") {
 				output += "\n"
 			}
 			fmt.Fprint(f.Out, output)
@@ -178,16 +192,9 @@ func (f *Formatter) formatFile(filename string) FileFormatterResult {
 		Path: filename,
 	}
 
-	// Use security validation first
-	if err := ValidateFileAccess(filename); err != nil {
-		result.Error = fmt.Errorf("file access validation failed: %w", err)
-		return result
-	}
-
-	// G304: Path is validated by ValidateFileAccess above
-	data, err := os.ReadFile(filename) // #nosec G304
+	data, err := validate.ReadInputFile(filename, f.Opts.MaxFileSize)
 	if err != nil {
-		result.Error = fmt.Errorf("failed to read file: %w", err)
+		result.Error = err
 		return result
 	}
 
@@ -204,8 +211,17 @@ func (f *Formatter) formatFile(filename string) FileFormatterResult {
 		return result
 	}
 
+	// Formatted text ends with a newline, so -i and -o write a complete last
+	// line like the stdout path does.
+	// A file that differs from the formatted text only in its final newline
+	// is not reported as needing formatting.
+	bare := strings.TrimSuffix(formatted, "\n")
+	if formatted != "" && !strings.HasSuffix(formatted, "\n") {
+		formatted += "\n"
+	}
 	result.Formatted = formatted
-	result.Changed = (original != formatted)
+	result.Changed = original != formatted && original != bare
+	result.Differs = original != formatted
 	return result
 }
 
@@ -216,8 +232,8 @@ const utf8BOM = "\uFEFF"
 // it is set aside and written back in front of the result, so formatting a
 // file in place does not strip it.
 func (f *Formatter) formatSQL(sql string) (string, error) {
-	if strings.HasPrefix(sql, utf8BOM) {
-		out, err := f.formatSQLText(strings.TrimPrefix(sql, utf8BOM))
+	if after, ok := strings.CutPrefix(sql, utf8BOM); ok {
+		out, err := f.formatSQLText(after)
 		if err != nil {
 			return "", err
 		}
@@ -228,35 +244,149 @@ func (f *Formatter) formatSQL(sql string) (string, error) {
 
 // formatSQLText formats SQL text without a byte order mark.
 func (f *Formatter) formatSQLText(sql string) (string, error) {
+	if isDelimiterDialect(f.Opts.Dialect) {
+		if out, ok, err := f.formatDelimiterScript(sql); ok || err != nil {
+			return out, err
+		}
+	}
+	return f.formatSQLUnit(sql)
+}
+
+// isDelimiterDialect reports whether the dialect's client tool has the
+// DELIMITER directive (MySQL, MariaDB).
+func isDelimiterDialect(d string) bool {
+	switch strings.ToLower(strings.TrimSpace(d)) {
+	case "mysql", "mariadb":
+		return true
+	}
+	return false
+}
+
+// formatDelimiterScript formats a MySQL/MariaDB script that holds DELIMITER
+// directives. The directives are client commands, not SQL, so the script is
+// split with the same splitter validate uses; each statement is formatted on
+// its own and written with the terminator in force, and the directive lines
+// are copied through unchanged. ok is false when the script holds no
+// directive, so the caller formats it as one unit.
+func (f *Formatter) formatDelimiterScript(sql string) (out string, ok bool, err error) {
+	parts := gosqlx.SplitScript(sql, f.Opts.Dialect)
+	hasDirective := false
+	for _, part := range parts {
+		if part.Directive {
+			hasDirective = true
+			break
+		}
+	}
+	if !hasDirective {
+		return "", false, nil
+	}
+	var sb strings.Builder
+	for _, part := range parts {
+		if part.Directive {
+			sb.WriteString(strings.TrimRight(part.Text, "\r\n"))
+			sb.WriteString("\n")
+			continue
+		}
+		stmt := strings.TrimSpace(part.Text)
+		formatted, hasStatementText, ferr := f.formatSQLUnitInfo(stmt)
+		if ferr != nil {
+			return "", true, ferr
+		}
+		formatted = strings.TrimRight(formatted, " \t\r\n")
+		if formatted == "" {
+			continue
+		}
+		if !hasStatementText {
+			// Comments only: nothing to terminate.
+			sb.WriteString(formatted)
+			sb.WriteString("\n")
+			continue
+		}
+		if part.Terminator != ";" {
+			formatted = strings.TrimSuffix(formatted, ";")
+		}
+		sb.WriteString(formatted)
+		if endsInLineComment(formatted, f.Opts.Dialect) {
+			// A terminator on the same line would be swallowed by the comment.
+			sb.WriteString("\n")
+		}
+		if part.Terminator != ";" || !strings.HasSuffix(formatted, ";") {
+			if strings.HasSuffix(formatted, "*/") && strings.Index("*/"+part.Terminator, part.Terminator) < 2 {
+				// The mysql client looks for the delimiter inside an
+				// executable comment, so with DELIMITER // the text
+				// "*///" ends the comment at the "//" that starts inside
+				// its "*/"; a space keeps them apart (#1049).
+				sb.WriteString(" ")
+			}
+			sb.WriteString(part.Terminator)
+		}
+		sb.WriteString("\n")
+	}
+	return sb.String(), true, nil
+}
+
+// formatSQLUnitInfo formats one self-contained piece of SQL. The bool reports
+// whether the text holds anything besides whitespace and comments.
+func (f *Formatter) formatSQLUnitInfo(sql string) (string, bool, error) {
+	return f.formatSQLUnitMasked(sql, true)
+}
+
+// formatSQLUnitMasked is formatSQLUnitInfo; masked allows the retry of a
+// MySQL/MariaDB script whose statements parse only with their executable
+// comments run (see execmask).
+func (f *Formatter) formatSQLUnitMasked(sql string, masked bool) (string, bool, error) {
 	// Acquire a tokenizer for the configured dialect (pooled for the default)
 	tkz, releaseTkz, err := tokenizerForDialect(f.Opts.Dialect)
 	if err != nil {
-		return "", fmt.Errorf("tokenizer setup failed: %w", err)
+		return "", true, fmt.Errorf("tokenizer setup failed: %w", err)
 	}
 	defer releaseTkz()
+	// Executable comments (/*! .. */) stay comments: format reproduces the source
+	// text and must not unwrap them.
+	tkz.KeepExecutableComments(true)
 
 	// Tokenize the SQL
 	tokens, err := tkz.TokenizeString(sql)
 	if err != nil {
-		return "", fmt.Errorf("tokenization failed: %w", err)
+		return "", true, fmt.Errorf("tokenization failed: %w", err)
 	}
 
 	if len(tokens) == 0 {
-		return "", nil
+		return "", false, nil
 	}
-	if !hasStatementTokens(tokens) {
+	if !hasStatementTokens(tokens, tkz.Comments) {
 		// Whitespace or comments only: there is nothing to format, and the
-		// text is returned untouched rather than reported as a syntax error.
-		return sql, nil
+		// text is returned untouched (blank input as "") rather than
+		// reported as a syntax error, as in gosqlx.Format. An executable
+		// comment is a statement to the server, though: a DELIMITER script
+		// unit holding only one (/*!40101 SET NAMES utf8 */ before its ';')
+		// keeps its terminator (#1049).
+		return emptyinput.FormatResult(sql), hasExecutableComment(tkz.Comments), nil
+	}
+	if emptyinput.OnlyTerminators(tokens) {
+		// Executable comments (/*! SET x=1 */;) with only ";" around them:
+		// there is no statement to render, so they are kept as written. The
+		// server runs them, so they count as statement text.
+		return emptyinput.FormatResult(sql), true, nil
 	}
 	comments := tkz.Comments
 
 	// Parse to AST with proper error handling for memory management
 	p := parserForDialect(f.Opts.Dialect)
-	parsedAST, err := p.ParseFromModelTokens(tokens)
+	var parsedAST *ast.AST
+	if strings.EqualFold(f.Opts.Dialect, "oracle") {
+		parsedAST, err = parser.ParseWithDialect(sql, keywords.DialectOracle)
+	} else {
+		parsedAST, err = p.ParseFromModelTokens(tokens)
+	}
 	if err != nil {
 		// Parser failed, no AST to release
-		return "", fmt.Errorf("parsing failed: %w", err)
+		if masked {
+			if out, ok := f.formatMaskedUnit(sql); ok {
+				return out, true, nil
+			}
+		}
+		return "", true, fmt.Errorf("parsing failed: %w", err)
 	}
 
 	// CRITICAL: Always release AST, even on formatting errors
@@ -265,10 +395,13 @@ func (f *Formatter) formatSQLText(sql string) (string, error) {
 	}()
 
 	if err := checkFormattable(parsedAST, tokens, f.Opts.Dialect); err != nil {
-		return "", err
+		return "", true, err
 	}
 
 	// Configure formatter options
+	if err := checkIndentSize(f.Opts.IndentSize); err != nil {
+		return "", true, err
+	}
 	indentStr := strings.Repeat(" ", f.Opts.IndentSize)
 	formatterOpts := FormatterOptions{
 		Indent:       indentStr,
@@ -276,6 +409,9 @@ func (f *Formatter) formatSQLText(sql string) (string, error) {
 		UppercaseKw:  f.Opts.Uppercase,
 		AlignColumns: !f.Opts.Compact, // Align columns unless in compact mode
 		Dialect:      f.Opts.Dialect,
+		// The SQL was parsed in the dialect it is rendered for, so it is
+		// formatted as written rather than rewritten for the dialect.
+		SourceDialect: f.Opts.Dialect,
 	}
 
 	// Create formatter and format the AST. Comments are put back around the
@@ -283,14 +419,18 @@ func (f *Formatter) formatSQLText(sql string) (string, error) {
 	// hint away from its statement's first keyword) refuses the whole file.
 	formatter := NewSQLFormatter(formatterOpts)
 	var formatted string
-	if len(comments) == 0 {
-		formatted, err = formatter.Format(parsedAST)
+	if len(parsedAST.ExecuteSlash) > 0 || len(parsedAST.UnicodeIdentifiers) > 0 {
+		formatted, err = formatMetadataAST(formatter, parsedAST, sql, tokens, comments)
 	} else {
-		formatted, err = formatter.FormatWithComments(parsedAST, tokens, comments)
+		// The tokens and source also matter without comments: readable
+		// output keeps the line layout of bodies kept as written.
+		formatted, err = formatter.FormatSource(parsedAST, sql, tokens, comments)
 	}
 	if err != nil {
-		return "", fmt.Errorf("render: %w (input left unchanged)", err)
+		return "", true, fmt.Errorf("render: %w (input left unchanged)", err)
 	}
+	// Keyword case applies to keywords; names keep their source spelling.
+	formatted = pkgformatter.RestoreSourceCase(formatted, tokens, f.Opts.Dialect)
 
 	// Refuse output that fails verifyFormattedSQL, so format, format -i and
 	// format -o do not emit or write SQL the renderer got wrong (#599). The
@@ -302,22 +442,85 @@ func (f *Formatter) formatSQLText(sql string) (string, error) {
 	if !formatterOpts.UppercaseKw {
 		upperOpts := formatterOpts
 		upperOpts.UppercaseKw = true
-		verifyText, err = NewSQLFormatter(upperOpts).Format(parsedAST)
+		if len(parsedAST.ExecuteSlash) > 0 || len(parsedAST.UnicodeIdentifiers) > 0 {
+			verifyText, err = formatMetadataAST(NewSQLFormatter(upperOpts), parsedAST, sql, tokens, comments)
+		} else {
+			verifyText, err = NewSQLFormatter(upperOpts).Format(parsedAST)
+		}
 		if err != nil {
-			return "", fmt.Errorf("render for verification: %w", err)
+			return "", true, fmt.Errorf("render for verification: %w", err)
 		}
 	}
 	// verifyFormattedSQL errors are self-describing; callers add the
 	// "formatting failed" prefix.
 	if err := verifyFormattedSQL(parsedAST, tokens, verifyText, f.Opts.Dialect); err != nil {
-		return "", err
+		return "", true, err
 	}
 	// Comments are not part of the AST, so verify them on the real output.
 	if err := verifyComments(comments, formatted, f.Opts.Dialect); err != nil {
-		return "", err
+		return "", true, err
 	}
 
-	return formatted, nil
+	return formatted, true, nil
+}
+
+// hasExecutableComment reports whether comments hold a MySQL/MariaDB
+// executable comment (/*! ... */, /*M! ... */), whose content the server runs.
+func hasExecutableComment(comments []models.Comment) bool {
+	for _, c := range comments {
+		if strings.HasPrefix(c.Text, "/*!") || strings.HasPrefix(c.Text, "/*M!") {
+			return true
+		}
+	}
+	return false
+}
+
+// formatSQLUnit formats one self-contained piece of SQL.
+func (f *Formatter) formatSQLUnit(sql string) (string, error) {
+	out, _, err := f.formatSQLUnitInfo(sql)
+	return out, err
+}
+
+// endsInLineComment reports whether the last line of s ends in a -- or #
+// comment, which would swallow anything written after it on that line.
+func endsInLineComment(s, dialect string) bool {
+	tkz, release, err := tokenizerForDialect(dialect)
+	if err != nil {
+		return false
+	}
+	defer release()
+	if _, err := tkz.TokenizeString(s); err != nil || len(tkz.Comments) == 0 {
+		return false
+	}
+	last := tkz.Comments[len(tkz.Comments)-1]
+	return last.Style == models.LineComment &&
+		strings.HasSuffix(strings.TrimRight(s, " \t\r\n"), strings.TrimRight(last.Text, " \t\r\n"))
+}
+
+// formatMetadataAST retains source spelling and client execute lines that the
+// legacy per-statement CLI renderer cannot represent on its own.
+func formatMetadataAST(f *SQLFormatter, tree *ast.AST, source string, tokens []models.TokenWithSpan, comments []models.Comment) (string, error) {
+	parts := make([]string, len(tree.Statements))
+	for i, stmt := range tree.Statements {
+		part, err := pkgformatter.FormatStatementChecked(stmt, f.style)
+		if err != nil {
+			return "", fmt.Errorf("format statement: %w", err)
+		}
+		parts[i] = pkgformatter.RestoreUnicodeIdentifiers(tree, i, part, f.style.Dialect)
+	}
+	layout := f.layout()
+	layout.Source = source
+	if len(tree.ExecuteSlash) > 0 {
+		layout.Gap = "\n"
+	}
+	return pkgformatter.JoinASTWithComments(tree, parts, tokens, comments, layout)
+}
+
+func normalizedComment(text string) string {
+	if strings.HasPrefix(text, "--") {
+		text = strings.TrimSuffix(text, "\r")
+	}
+	return strings.ReplaceAll(strings.ReplaceAll(text, "\r\n", "\n"), "\r", "\n")
 }
 
 // verifyComments requires the formatted output to contain exactly the
@@ -328,18 +531,21 @@ func verifyComments(input []models.Comment, formatted, dialect string) error {
 		return fmt.Errorf("tokenizer setup failed: %w", err)
 	}
 	defer release()
+	// Executable comments (/*! .. */) stay comments: format reproduces the source
+	// text and must not unwrap them.
+	tkz.KeepExecutableComments(true)
 	if _, err := tkz.TokenizeString(formatted); err != nil {
 		return fmt.Errorf("formatted output does not re-tokenize (formatter bug; input left unchanged): %w", err)
 	}
 	pool := make(map[string]int, len(input))
 	for _, c := range tkz.Comments {
-		pool[c.Text]++
+		pool[normalizedComment(c.Text)]++
 	}
 	for _, c := range input {
-		if pool[c.Text] == 0 {
+		if pool[normalizedComment(c.Text)] == 0 {
 			return fmt.Errorf("formatted output loses the comment %q (formatter bug; input left unchanged)", c.Text)
 		}
-		pool[c.Text]--
+		pool[normalizedComment(c.Text)]--
 	}
 	for text, n := range pool {
 		if n > 0 {
@@ -369,6 +575,9 @@ func verifyFormattedSQL(original *ast.AST, inputTokens []models.TokenWithSpan, f
 		return fmt.Errorf("tokenizer setup failed: %w", err)
 	}
 	defer release()
+	// Executable comments (/*! .. */) stay comments: format reproduces the source
+	// text and must not unwrap them.
+	tkz.KeepExecutableComments(true)
 
 	tokens, err := tkz.TokenizeString(formatted)
 	if err != nil {
@@ -392,10 +601,16 @@ func verifyFormattedSQL(original *ast.AST, inputTokens []models.TokenWithSpan, f
 	if !strings.EqualFold(original.SQL(), reparsed.SQL()) {
 		return errors.New("formatted output changes the query (formatter bug; input left unchanged)")
 	}
-	canonical := NewSQLFormatter(FormatterOptions{Compact: true, UppercaseKw: true, Dialect: dialect}).style
+	canonical := NewSQLFormatter(FormatterOptions{Compact: true, UppercaseKw: true, Dialect: dialect, SourceDialect: dialect}).style
 	for i, stmt := range original.Statements {
-		want := pkgformatter.FormatStatement(stmt, canonical)
-		got := pkgformatter.FormatStatement(reparsed.Statements[i], canonical)
+		want, err := pkgformatter.FormatStatementChecked(stmt, canonical)
+		if err != nil {
+			return fmt.Errorf("cannot format original statement %d: %w", i+1, err)
+		}
+		got, err := pkgformatter.FormatStatementChecked(reparsed.Statements[i], canonical)
+		if err != nil {
+			return fmt.Errorf("cannot format reparsed statement %d: %w", i+1, err)
+		}
 		if !strings.EqualFold(want, got) {
 			return fmt.Errorf("formatted output changes statement %d (formatter bug; input left unchanged)", i+1)
 		}
@@ -452,12 +667,13 @@ func checkQuotedTokens(input, output []models.TokenWithSpan, dialect string) err
 }
 
 // isStringAlias reports whether toks[i] is a string literal that names a
-// column, as in "SELECT a AS 'x'" (MySQL, MariaDB, SQLite). The parser reads
+// column, as in "SELECT a AS 'x'" or "SELECT a 'x'" (MySQL, MariaDB, SQLite,
+// SQL Server). The parser reads
 // it as the alias x, the same as the delimited name, so the formatter writes
 // it as a name rather than as a string.
 func isStringAlias(toks []models.TokenWithSpan, i int, dialect string) bool {
 	switch strings.ToLower(dialect) {
-	case "mysql", "mariadb", "sqlite":
+	case "mysql", "mariadb", "sqlite", "sqlserver":
 	default:
 		return false
 	}
@@ -465,7 +681,20 @@ func isStringAlias(toks []models.TokenWithSpan, i int, dialect string) bool {
 	if i == 0 || (t.Type != models.TokenTypeString && t.Type != models.TokenTypeSingleQuotedString) {
 		return false
 	}
-	return toks[i-1].Token.Type == models.TokenTypeAs
+	prev := toks[i-1].Token
+	if prev.Type == models.TokenTypeAs {
+		return true
+	}
+	// Implicit form, SELECT id 'name': the string follows a token that can
+	// end a select item (a name, a closing parenthesis or a number). A
+	// character set introducer such as _utf8 'x' is a literal prefix.
+	switch prev.Type {
+	case models.TokenTypeRParen, models.TokenTypeNumber:
+		return true
+	case models.TokenTypeIdentifier:
+		return !strings.HasPrefix(prev.Value, "_")
+	}
+	return false
 }
 
 // mergeAdjacentStrings returns toks with each run of adjacent single-quoted
@@ -541,8 +770,13 @@ func checkMySQLDoubleQuotes(input, output []models.TokenWithSpan, dialect string
 		}
 		pool[t.Token.Value]--
 	}
-	for v, n := range pool {
-		if n > 0 {
+	// Report the first offending name by its position in the output, so the
+	// message does not depend on map iteration order.
+	for _, t := range output {
+		if t.Token.Quote != '"' {
+			continue
+		}
+		if v := t.Token.Value; pool[v] > 0 {
 			return fmt.Errorf("formatted output writes %q in ANSI double quotes, which %s reads as a string unless ANSI_QUOTES is set (formatter limitation; input left unchanged)", v, dialect)
 		}
 	}
@@ -601,6 +835,9 @@ func newBareWords(dialect string) (*bareWords, func(), error) {
 	if err != nil {
 		return nil, nil, err
 	}
+	// Executable comments (/*! .. */) stay comments: format reproduces the source
+	// text and must not unwrap them.
+	tkz.KeepExecutableComments(true)
 	return &bareWords{dialect: dialect, tkz: tkz, memo: make(map[string]bool)}, release, nil
 }
 
@@ -610,6 +847,10 @@ func newBareWords(dialect string) (*bareWords, func(), error) {
 // recognized by the latter (e.g. `select`, `a b`); one that is a plain bare
 // word (`users`) is indistinguishable and harmless to unquote.
 func (b *bareWords) isQuotedIdent(tok models.Token) bool {
+	if tok.Type == models.TokenTypeSingleQuotedString || tok.Type == models.TokenTypeTripleDoubleQuotedString {
+		// BigQuery "..." is a string literal whose Quote is '"'.
+		return false
+	}
 	if tok.Type == models.TokenTypeDoubleQuotedString {
 		return true
 	}
@@ -702,11 +943,12 @@ type FormatterFlags struct {
 // FormatterOptionsFromConfig creates CLIFormatterOptions from config and CLI flags
 func FormatterOptionsFromConfig(cfg *config.Config, flagsChanged map[string]bool, flags FormatterFlags) CLIFormatterOptions {
 	opts := CLIFormatterOptions{
-		IndentSize: cfg.Format.Indent,
-		Uppercase:  cfg.Format.UppercaseKeywords,
-		Compact:    cfg.Format.Compact,
-		MaxLine:    cfg.Format.MaxLineLength,
-		Verbose:    cfg.Output.Verbose,
+		IndentSize:  cfg.Format.Indent,
+		Uppercase:   cfg.Format.UppercaseKeywords,
+		Compact:     cfg.Format.Compact,
+		MaxLine:     cfg.Format.MaxLineLength,
+		MaxFileSize: cfg.Validation.Security.MaxFileSize,
+		Verbose:     cfg.Output.Verbose,
 	}
 
 	// Override with CLI flags if explicitly set
@@ -744,18 +986,20 @@ func FormatterOptionsFromConfig(cfg *config.Config, flagsChanged map[string]bool
 // checkFormattable refuses parse results the CLI cannot rewrite faithfully, so
 // format, format -i and format -o leave such input unchanged.
 //
-// DescribeStatement keeps only a name and drops DESCRIBE object kinds
-// (EXPLAIN <stmt> is an ExplainStatement, which round-trips).
-// UnsupportedStatement is rendered as a comment. Both are refused by type. As a general guard, a parse
+// UnsupportedStatement is rendered as a comment, so it is refused by type.
+// DescribeStatement keeps its keyword and object kind (DESC TABLE, DESCRIBE
+// STAGE, ...) and renders faithfully. As a general guard, a parse
 // with more statements than the input can hold means the parser split a
 // statement, which re-parsing the output cannot detect. The input holds at
 // most one statement per semicolon-separated segment; T-SQL statements may
 // also end without ';', so for SQL Server the bound also counts GO lines and
 // the words a statement can start with (see tsqlStatementBound).
 func checkFormattable(tree *ast.AST, tokens []models.TokenWithSpan, dialect ...string) error {
+	if err := pkgformatter.CheckNameDelimiters(tree); err != nil {
+		return err
+	}
 	for _, stmt := range tree.Statements {
-		switch stmt.(type) {
-		case *ast.DescribeStatement, *ast.UnsupportedStatement:
+		if _, ok := stmt.(*ast.UnsupportedStatement); ok {
 			return fmt.Errorf("unsupported statement type: %T (input left unchanged)", stmt)
 		}
 	}
@@ -764,6 +1008,9 @@ func checkFormattable(tree *ast.AST, tokens []models.TokenWithSpan, dialect ...s
 		bound, unit = tsqlStatementBound(tokens), "possible T-SQL"
 	} else {
 		bound = statementSegments(tokens)
+		if len(dialect) > 0 && strings.EqualFold(dialect[0], "oracle") && len(tree.ExecuteSlash) > 0 {
+			bound = oracleStatementSegments(tokens)
+		}
 	}
 	if got := len(tree.Statements); got > bound {
 		return fmt.Errorf("input parses as %d statements but has %d %s statements (input left unchanged)", got, bound, unit)
@@ -795,6 +1042,24 @@ func statementSegments(tokens []models.TokenWithSpan) int {
 				segs++
 				inSeg = true
 			}
+		}
+	}
+	return segs
+}
+
+// oracleStatementSegments also counts SQL*Plus execute lines as boundaries.
+// It is used only after the source-aware parser identified execute commands.
+func oracleStatementSegments(tokens []models.TokenWithSpan) int {
+	segs, inSeg := 0, false
+	for i, tok := range tokens {
+		slash := tok.Token.Type == models.TokenTypeDiv && tok.Start.Line > 0 &&
+			(i == 0 || tokens[i-1].End.Line < tok.Start.Line) &&
+			(i+1 == len(tokens) || tokens[i+1].Token.Type == models.TokenTypeEOF || tokens[i+1].Start.Line > tok.End.Line)
+		if tok.Token.Type == models.TokenTypeSemicolon || slash {
+			inSeg = false
+		} else if tok.Token.Type != models.TokenTypeEOF && !inSeg {
+			segs++
+			inSeg = true
 		}
 	}
 	return segs

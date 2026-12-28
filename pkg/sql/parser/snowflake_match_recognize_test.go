@@ -62,7 +62,6 @@ func TestSnowflakeMatchRecognize(t *testing.T) {
 		)`,
 	}
 	for name, q := range queries {
-		q := q
 		t.Run(name, func(t *testing.T) {
 			if _, err := gosqlx.ParseWithDialect(q, keywords.DialectSnowflake); err != nil {
 				t.Fatalf("parse failed: %v", err)
@@ -132,5 +131,45 @@ func TestMatchRecognizeASTShape(t *testing.T) {
 	children := mr.Children()
 	if len(children) < 4 {
 		t.Fatalf("Children(): want >=4 (partition+order+measure+2 defs), got %d", len(children))
+	}
+}
+
+// TestMatchRecognizeSourceAlias checks that an alias of the table read by
+// MATCH_RECOGNIZE is kept as the clause's SourceAlias instead of being
+// overwritten by the MATCH_RECOGNIZE alias: t x MATCH_RECOGNIZE (...) mr.
+func TestMatchRecognizeSourceAlias(t *testing.T) {
+	const body = ` MATCH_RECOGNIZE (ORDER BY ts PATTERN (A+) DEFINE A AS v > 0)`
+	cases := []struct {
+		dialect            keywords.SQLDialect
+		sql                string
+		source, alias, out string
+	}{
+		{keywords.DialectSnowflake, "SELECT * FROM t AS x" + body + " AS mr", "x", "mr", "SELECT * FROM t x" + body + " AS mr"},
+		{keywords.DialectOracle, "SELECT * FROM t x" + body + " mr", "x", "mr", "SELECT * FROM t x" + body + " AS mr"},
+		{keywords.DialectOracle, "SELECT * FROM t x" + body, "x", "", "SELECT * FROM t x" + body},
+		{keywords.DialectOracle, "SELECT * FROM t" + body + " mr", "", "mr", "SELECT * FROM t" + body + " AS mr"},
+		{keywords.DialectOracle, "SELECT * FROM (SELECT * FROM t) s" + body + " mr", "s", "mr", "SELECT * FROM (SELECT * FROM t) s" + body + " AS mr"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.sql, func(t *testing.T) {
+			tree, err := gosqlx.ParseWithDialect(tc.sql, tc.dialect)
+			if err != nil {
+				t.Fatalf("parse: %v", err)
+			}
+			sel, ok := tree.Statements[0].(*ast.SelectStatement)
+			if !ok || len(sel.From) != 1 {
+				t.Fatalf("expected a SELECT with one table reference, got %T", tree.Statements[0])
+			}
+			ref := sel.From[0]
+			if ref.MatchRecognize == nil {
+				t.Fatal("MatchRecognize is nil")
+			}
+			if ref.MatchRecognize.SourceAlias != tc.source || ref.Alias != tc.alias {
+				t.Errorf("SourceAlias = %q, Alias = %q; want %q, %q", ref.MatchRecognize.SourceAlias, ref.Alias, tc.source, tc.alias)
+			}
+			if got := sel.SQL(); got != tc.out {
+				t.Errorf("SQL() = %q\nwant %q", got, tc.out)
+			}
+		})
 	}
 }

@@ -18,6 +18,7 @@ package optimizecmd
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"strings"
@@ -25,6 +26,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/ajitpratap0/GoSQLX/cmd/gosqlx/internal/cmdutil"
+	"github.com/ajitpratap0/GoSQLX/cmd/gosqlx/internal/config"
 	"github.com/ajitpratap0/GoSQLX/pkg/advisor"
 )
 
@@ -69,6 +71,9 @@ and detailed suggestions.`,
 }
 
 func runOptimize(cmd *cobra.Command, args []string, outputFile *string, format *string) error {
+	if err := cmdutil.CheckOutputFormat("optimize", *format, "json", "text"); err != nil {
+		return err
+	}
 	if len(args) == 0 || (len(args) == 1 && args[0] == "-") {
 		if cmdutil.ShouldReadFromStdin(args) {
 			return optimizeFromStdin(cmd, outputFile, format)
@@ -76,8 +81,15 @@ func runOptimize(cmd *cobra.Command, args []string, outputFile *string, format *
 		return fmt.Errorf("no input provided: specify file path, SQL query, or pipe via stdin")
 	}
 
-	input, err := cmdutil.DetectAndReadInput(args[0])
+	maxFileSize, err := cmdutil.MaxFileSizeFor(args[0], config.NewWarnings(cmd.ErrOrStderr()))
 	if err != nil {
+		return err
+	}
+	input, err := cmdutil.DetectAndReadInputLimit(args[0], maxFileSize)
+	if err != nil {
+		if errors.Is(err, cmdutil.ErrEmptyFile) {
+			return cmdutil.ErrNoStatements
+		}
 		return fmt.Errorf("failed to read input: %w", err)
 	}
 
@@ -98,6 +110,12 @@ func optimizeFromStdin(cmd *cobra.Command, outputFile *string, format *string) e
 }
 
 func doOptimize(cmd *cobra.Command, sql string, outputFile *string, format *string) error {
+	// Empty, whitespace, comment-only and lone-";" input has nothing to
+	// analyze: same message as analyze.
+	if !cmdutil.HasStatements(sql) {
+		return cmdutil.ErrNoStatements
+	}
+
 	opt := advisor.New()
 
 	result, err := opt.AnalyzeSQL(sql)

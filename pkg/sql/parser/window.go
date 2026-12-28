@@ -41,15 +41,26 @@ func (p *Parser) parseFunctionCall(funcName string) (*ast.FunctionCall, error) {
 	var distinctPos models.Location
 
 	// Check for DISTINCT keyword
+	var allQuantifier bool
 	if p.isType(models.TokenTypeDistinct) {
 		distinct = true
 		distinctPos = p.currentLocation()
+		p.advance()
+	} else if p.isType(models.TokenTypeAll) && p.peekToken().Token.Type != models.TokenTypeRParen &&
+		p.peekToken().Token.Type != models.TokenTypeComma && !p.IsSnowflake() && !p.IsBigQuery() &&
+		(!p.IsRedshift() || equalsUpper(funcName, "COUNT")) {
+		// COUNT(ALL x): the ALL set quantifier, the default, written out.
+		// Live PostgreSQL, MySQL, MariaDB, SQL Server, Oracle, SQLite and
+		// ClickHouse accept it. Redshift documents COUNT(ALL expression)
+		// separately from COUNT(*) (#1044).
+		allQuantifier = true
 		p.advance()
 	}
 
 	// Parse arguments if not empty
 	var separator *ast.LiteralValue
-	if form := specialFormOf(funcName); form != formNone && !p.isType(models.TokenTypeRParen) {
+	var funcCall *ast.FunctionCall
+	if form := p.specialFormFor(funcName); form != formNone && !p.isType(models.TokenTypeRParen) {
 		// Keyword-introduced arguments: SUBSTRING(s FROM 1 FOR 2), TRIM(BOTH ' ' FROM s), ...
 		args, err := p.parseSpecialFormArgs(form)
 		if err != nil {
@@ -57,6 +68,12 @@ func (p *Parser) parseFunctionCall(funcName string) (*ast.FunctionCall, error) {
 		}
 		arguments = args
 	} else if !p.isType(models.TokenTypeRParen) {
+		// Arguments are collected on the parser's scratch stack and copied once
+		// into the call's co-allocated storage (see newFunctionCall). Every
+		// error return in the loop drops the stack back to argBase first: a
+		// caller that swallows the error and carries on must find the stack as
+		// it left it.
+		argBase := p.exprMark()
 		// A few functions take arguments with their own syntax (CURSOR(SELECT
 		// ...), JSON_OBJECT(k VALUE v), XMLTABLE(... COLUMNS ...)); every other
 		// call skips those checks.
@@ -65,21 +82,30 @@ func (p *Parser) parseFunctionCall(funcName string) (*ast.FunctionCall, error) {
 			// Named argument form: `name => expr` (Snowflake FLATTEN,
 			// BigQuery, Oracle, PostgreSQL procedural calls). Detect by a
 			// bare identifier or keyword (FLATTEN's outer => / recursive =>)
-			// immediately followed by =>.
+			// immediately followed by =>. PostgreSQL also accepts the older
+			// `name := expr`, read as the same NamedArgument (and written
+			// back with =>).
 			if (p.isIdentifier() || p.isWordToken()) &&
-				p.peekToken().Token.Type == models.TokenTypeRArrow {
+				(p.peekToken().Token.Type == models.TokenTypeRArrow ||
+					p.peekToken().Token.Type == models.TokenTypeAssignment && p.alterDialect(txnPostgres) &&
+						(p.isIdentifier() || p.isNonReservedKeyword())) {
 				namePos := p.currentLocation()
 				argName := p.currentToken.Token.Value
+				bare := p.currentToken.Token.Quote == 0
 				p.advance() // name
+				colonEq := p.isType(models.TokenTypeAssignment)
 				p.advance() // =>
 				value, err := p.parseExpression()
 				if err != nil {
+					p.exprDrop(argBase)
 					return nil, err
 				}
-				arguments = append(arguments, &ast.NamedArgument{
-					Name:  argName,
-					Value: value,
-					Pos:   namePos,
+				p.exprPushOutOfLine(&ast.NamedArgument{
+					Name:        argName,
+					Value:       value,
+					Pos:         namePos,
+					Bare:        bare,
+					ColonEquals: colonEq,
 				})
 				if p.isType(models.TokenTypeComma) {
 					p.advance()
@@ -88,27 +114,65 @@ func (p *Parser) parseFunctionCall(funcName string) (*ast.FunctionCall, error) {
 				if p.isType(models.TokenTypeRParen) {
 					break
 				}
+				p.exprDrop(argBase)
 				return nil, p.expectedError(", or )")
 			}
 
 			var arg ast.Expression
 			var err error
+			pushed := false
+			if p.dialectTyped == dialect.BigQuery && p.isBigQueryRelationArg() {
+				// BigQuery ML.PREDICT(MODEL m, TABLE t): a model or table
+				// named as an argument.
+				ka := &ast.KeywordArgument{Keyword: strings.ToUpper(p.currentToken.Token.Value), Comma: true, Pos: p.currentLocation()}
+				p.advance() // MODEL / TABLE
+				if ka.Value, err = p.parseExpression(); err != nil {
+					p.exprDrop(argBase)
+					return nil, err
+				}
+				p.exprPushOutOfLine(ka)
+				if p.isType(models.TokenTypeComma) {
+					p.advance()
+					continue
+				}
+				if p.isType(models.TokenTypeRParen) {
+					break
+				}
+				p.exprDrop(argBase)
+				return nil, p.expectedError(", or )")
+			}
 			if quirky && p.isBareSubqueryArg(funcName) {
 				// Oracle CURSOR(SELECT ...) / MULTISET(SELECT ...): the query is
 				// the argument, with no parentheses of its own.
 				pos := p.currentLocation()
 				sub, err := p.parseSubquery()
 				if err != nil {
+					p.exprDrop(argBase)
 					return nil, err
 				}
-				arguments = append(arguments, &ast.SubqueryExpression{Subquery: sub, Pos: pos, Bare: true})
+				p.exprPushOutOfLine(&ast.SubqueryExpression{Subquery: sub, Pos: pos, Bare: true})
 				if p.isType(models.TokenTypeRParen) {
 					break
 				}
+				p.exprDrop(argBase)
 				return nil, p.expectedError(")")
 			}
-			if quirky && p.isJSONObjectFunc(funcName) {
+			if quirky && len(p.exprScratch) == argBase && p.isXMLElementNameArg(funcName) {
+				// XMLELEMENT(NAME foo, ...): the element name (see
+				// parseXMLElementName).
+				if arg, err = p.parseXMLElementName(); err != nil {
+					p.exprDrop(argBase)
+					return nil, err
+				}
+			} else if quirky && len(p.exprScratch) > argBase && equalsUpper(funcName, "JSON_TRANSFORM") && p.jsonTailAllowed(funcName) && p.isJSONTransformOp() {
+				if arg, err = p.pushJSONTransformOp(); err != nil {
+					p.exprDrop(argBase)
+					return nil, err
+				}
+				pushed = true
+			} else if quirky && p.isJSONObjectFunc(funcName) {
 				if arg, err = p.parseJSONObjectArg(); err != nil {
+					p.exprDrop(argBase)
 					return nil, err
 				}
 			} else if quirky && p.isOpenRowsetBulk(funcName) {
@@ -117,22 +181,34 @@ func (p *Parser) parseFunctionCall(funcName string) (*ast.FunctionCall, error) {
 				ka := &ast.KeywordArgument{Keyword: "BULK", Pos: p.currentLocation()}
 				p.advance() // Consume BULK
 				if ka.Value, err = p.parseExpression(); err != nil {
+					p.exprDrop(argBase)
 					return nil, err
 				}
 				arg = ka
 			} else if arg, err = p.parseExpression(); err != nil {
+				p.exprDrop(argBase)
 				return nil, err
 			}
-			if quirky && p.isType(models.TokenTypeAs) && isXMLNamedArgFunc(funcName) {
-				// XMLATTRIBUTES(col AS "name") / XMLFOREST(col AS name)
+			if quirky && p.isType(models.TokenTypeAs) && (isXMLNamedArgFunc(funcName) || p.isBigQueryStruct(funcName)) {
+				// XMLATTRIBUTES(col AS "name") / XMLFOREST(col AS name) /
+				// BigQuery STRUCT(1 AS a)
 				p.advance() // Consume AS
 				if !p.isAliasAfterAS() {
+					p.exprDrop(argBase)
 					return nil, p.expectedError("name after AS")
 				}
 				arg = &ast.AliasedExpression{Expr: arg, Alias: p.currentToken.Token.Value, AliasQuote: p.currentNameQuote()}
 				p.advance()
+			} else if quirky && p.dialectTyped == dialect.Oracle && equalsUpper(funcName, "XMLATTRIBUTES") &&
+				(p.isIdentifier() || p.isQuotedIdentifierToken() && p.isWordToken()) {
+				// Oracle XMLATTRIBUTES(col "name"): AS is optional there, and
+				// the alias keeps being written without it (AliasBare).
+				arg = &ast.AliasedExpression{Expr: arg, Alias: p.currentToken.Token.Value, AliasQuote: p.currentNameQuote(), AliasBare: true}
+				p.advance()
 			}
-			arguments = append(arguments, arg)
+			if !pushed {
+				p.exprPushOutOfLine(arg)
+			}
 
 			// Check for comma or end of arguments
 			if p.isType(models.TokenTypeComma) {
@@ -142,19 +218,67 @@ func (p *Parser) parseFunctionCall(funcName string) (*ast.FunctionCall, error) {
 			} else if p.isWord("SEPARATOR") {
 				// MySQL GROUP_CONCAT SEPARATOR clause; parsed below.
 				break
+			} else if p.jsonTailAllowed(funcName) && p.isJSONTailStart() {
+				// JSON_VALUE(doc, path RETURNING type ...); parsed below.
+				break
+			} else if p.isBigQueryAggregateClause() {
+				// BigQuery IGNORE NULLS / HAVING MAX / LIMIT; parsed below.
+				break
 			} else if quirky && p.isClauseArgument(funcName) {
 				// JSON_TABLE(doc, path COLUMNS (...)), XMLTABLE(xpath PASSING x
 				// COLUMNS ...): the argument and its clause words are one
 				// argument.
 				last, err := p.parseClauseArgument(funcName, arg)
 				if err != nil {
+					p.exprDrop(argBase)
 					return nil, err
 				}
-				arguments[len(arguments)-1] = last
+				p.exprScratch[len(p.exprScratch)-1] = last
 				break
 			} else {
+				p.exprDrop(argBase)
 				return nil, p.expectedError(", or )")
 			}
+		}
+		// The arguments move into the call's own storage now, so no later
+		// return has anything to unwind on the scratch stack.
+		funcCall = newFunctionCall(p.exprScratch[argBase:])
+		p.exprDrop(argBase)
+		if allQuantifier && p.IsRedshift() {
+			args := funcCall.Arguments
+			if len(args) != 1 || !p.isType(models.TokenTypeRParen) {
+				return nil, p.expectedError("one expression in COUNT(ALL ...)")
+			}
+			_, named := args[0].(*ast.NamedArgument)
+			if named || redshiftCountWildcard(args[0]) {
+				return nil, p.expectedError("an expression in COUNT(ALL ...)")
+			}
+		}
+	}
+
+	// BigQuery aggregate clauses before ORDER BY:
+	// ARRAY_AGG(x {IGNORE | RESPECT} NULLS HAVING {MAX | MIN} y ORDER BY ...).
+	var bq *ast.FunctionExtras
+	if p.isBigQueryAggregateClause() {
+		bq = &ast.FunctionExtras{}
+		if w := strings.ToUpper(p.currentToken.Token.Value); (w == "IGNORE" || w == "RESPECT") && p.peekTypeAt(1) == models.TokenTypeNulls {
+			bq.NullsInside = w + " NULLS"
+			p.advance() // IGNORE / RESPECT
+			p.advance() // NULLS
+		}
+		if p.isType(models.TokenTypeHaving) {
+			w := strings.ToUpper(p.peekToken().Token.Value)
+			if w != "MAX" && w != "MIN" {
+				p.advance()
+				return nil, p.expectedError("MAX or MIN after HAVING")
+			}
+			p.advance() // HAVING
+			p.advance() // MAX / MIN
+			having, err := p.parseExpression()
+			if err != nil {
+				return nil, err
+			}
+			bq.HavingKind, bq.Having = w, having
 		}
 	}
 
@@ -209,9 +333,39 @@ func (p *Parser) parseFunctionCall(funcName string) (*ast.FunctionCall, error) {
 				break
 			} else if p.isWord("SEPARATOR") {
 				break // Let SEPARATOR be handled below
+			} else if p.jsonTailAllowed(funcName) && p.isJSONTailStart() {
+				break // Let the JSON clauses be handled below
+			} else if p.isType(models.TokenTypeLimit) && p.dialectTyped == dialect.BigQuery {
+				break // BigQuery ARRAY_AGG(x ORDER BY y LIMIT n)
 			} else {
 				return nil, p.expectedError(", or )")
 			}
+		}
+	}
+
+	// BigQuery ARRAY_AGG / STRING_AGG(... LIMIT n).
+	if p.isType(models.TokenTypeLimit) && p.dialectTyped == dialect.BigQuery {
+		p.advance() // LIMIT
+		limit, err := p.parseExpression()
+		if err != nil {
+			return nil, err
+		}
+		if bq == nil {
+			bq = &ast.FunctionExtras{}
+		}
+		bq.Limit = limit
+	}
+
+	// JSON function clauses after the arguments: RETURNING type, WRAPPER,
+	// ON EMPTY / ON ERROR handlers, PRETTY. Ordinary calls end here at ')'.
+	// The clauses go straight into the call's extras, so no slice of them
+	// stays live in this frame (every nested call repeats it).
+	if !p.isType(models.TokenTypeRParen) && p.jsonTailAllowed(funcName) && p.isJSONTailStart() {
+		if funcCall == nil {
+			funcCall = &ast.FunctionCall{Arguments: arguments}
+		}
+		if err := p.parseJSONTailInto(funcCall); err != nil {
+			return nil, err
 		}
 	}
 
@@ -233,14 +387,21 @@ func (p *Parser) parseFunctionCall(funcName string) (*ast.FunctionCall, error) {
 	p.advance() // Consume )
 
 	// Create function call
-	funcCall := &ast.FunctionCall{
-		Name:      funcName,
-		Arguments: arguments,
-		Distinct:  distinct,
-		OrderBy:   orderByExprs,
+	if funcCall == nil {
+		funcCall = &ast.FunctionCall{Arguments: arguments}
 	}
+	funcCall.Name = funcName
+	funcCall.Distinct = distinct
+	funcCall.OrderBy = orderByExprs
 	if separator != nil {
 		funcCall.EnsureExtras().Separator = separator
+	}
+	if allQuantifier {
+		funcCall.EnsureExtras().All = true
+	}
+	if bq != nil {
+		x := funcCall.EnsureExtras()
+		x.NullsInside, x.HavingKind, x.Having, x.Limit = bq.NullsInside, bq.HavingKind, bq.Having, bq.Limit
 	}
 
 	// ClickHouse parametric aggregates: funcName(params)(args).
@@ -405,6 +566,33 @@ func (p *Parser) parseFunctionCall(funcName string) (*ast.FunctionCall, error) {
 	return funcCall, nil
 }
 
+// redshiftCountWildcard checks only the expression owned by COUNT(ALL ...).
+// Calls and subqueries have their own rules for *. Use an explicit stack
+// because a chain of binary operators can be much deeper than parser nesting.
+func redshiftCountWildcard(arg ast.Expression) bool {
+	stack := []ast.Node{arg}
+	for len(stack) > 0 {
+		last := len(stack) - 1
+		node := stack[last]
+		stack = stack[:last]
+		switch n := node.(type) {
+		case *ast.Identifier:
+			if n.Name == "*" && !n.Quoted {
+				return true
+			}
+		case *ast.FunctionCall, ast.Statement, nil:
+			continue
+		default:
+			stack = append(stack, node.Children()...)
+		}
+	}
+	return false
+}
+
+// windowFrameUnitTypes holds the frame units that start a window frame
+// clause: ROWS, RANGE and GROUPS.
+var windowFrameUnitTypes = newTokenTypeSet(models.TokenTypeRows, models.TokenTypeRange, models.TokenTypeGroups)
+
 // parseWindowSpec parses a window specification (PARTITION BY, ORDER BY, frame clause).
 // Supports both inline specs OVER (...) and named window references OVER w (SQL:2003 §7.11).
 func (p *Parser) parseWindowSpec() (*ast.WindowSpec, error) {
@@ -507,7 +695,7 @@ func (p *Parser) parseWindowSpec() (*ast.WindowSpec, error) {
 	}
 
 	// Parse frame clause (ROWS/RANGE/GROUPS with bounds)
-	if p.isAnyType(models.TokenTypeRows, models.TokenTypeRange, models.TokenTypeGroups) {
+	if windowFrameUnitTypes.has(p.currentToken.Token.Type) {
 		frameType := p.currentToken.Token.Value
 		p.advance() // Consume ROWS/RANGE/GROUPS
 
@@ -754,24 +942,170 @@ func isXMLNamedArgFunc(funcName string) bool {
 
 // hasQuirkyArgs reports whether funcName is one of the functions whose
 // arguments have syntax of their own: CURSOR, MULTISET, XMLTABLE, XMLFOREST,
-// OPENROWSET, JSON_TABLE, JSON_OBJECT, XMLATTRIBUTES and JSON_OBJECTAGG. It
+// XMLELEMENT, OPENROWSET, JSON_TABLE, JSON_OBJECT, XMLATTRIBUTES and
+// JSON_OBJECTAGG. It
 // looks at the name length first so ordinary calls pay almost nothing.
 func hasQuirkyArgs(funcName string) bool {
 	switch len(funcName) {
 	case 6:
-		return equalsUpper(funcName, "CURSOR")
+		return equalsUpper(funcName, "CURSOR") || equalsUpper(funcName, "STRUCT")
 	case 8:
 		return equalsUpper(funcName, "MULTISET") || equalsUpper(funcName, "XMLTABLE")
 	case 9:
 		return equalsUpper(funcName, "XMLFOREST")
 	case 10:
-		return equalsUpper(funcName, "OPENROWSET") || equalsUpper(funcName, "JSON_TABLE")
+		return equalsUpper(funcName, "OPENROWSET") || equalsUpper(funcName, "JSON_TABLE") ||
+			equalsUpper(funcName, "XMLELEMENT")
 	case 11:
 		return equalsUpper(funcName, "JSON_OBJECT")
 	case 13:
 		return equalsUpper(funcName, "XMLATTRIBUTES")
 	case 14:
-		return equalsUpper(funcName, "JSON_OBJECTAGG")
+		return equalsUpper(funcName, "JSON_OBJECTAGG") || equalsUpper(funcName, "JSON_TRANSFORM")
 	}
 	return false
+}
+
+// isBigQueryRelationArg reports whether the current token starts a BigQuery
+// MODEL name or TABLE name argument of a table-valued function such as
+// ML.PREDICT(MODEL m, TABLE t).
+func (p *Parser) isBigQueryRelationArg() bool {
+	if !p.isUnquotedWord("MODEL") && !p.isType(models.TokenTypeTable) {
+		return false
+	}
+	switch p.peekTypeAt(1) {
+	case models.TokenTypeIdentifier, models.TokenTypeDoubleQuotedString:
+		return true
+	}
+	return false
+}
+
+// isBigQueryAggregateClause reports whether the current token starts a
+// BigQuery aggregate clause that follows the arguments: {IGNORE | RESPECT}
+// NULLS or HAVING {MAX | MIN}.
+func (p *Parser) isBigQueryAggregateClause() bool {
+	if p.dialectTyped != dialect.BigQuery {
+		return false
+	}
+	if p.isType(models.TokenTypeHaving) {
+		return true
+	}
+	if p.peekTypeAt(1) != models.TokenTypeNulls {
+		return false
+	}
+	w := p.currentToken.Token.Value
+	return strings.EqualFold(w, "IGNORE") || strings.EqualFold(w, "RESPECT")
+}
+
+// isXMLElementNameArg reports whether the first argument of funcName is the
+// element name of an SQL/XML XMLELEMENT call: NAME foo (PostgreSQL, Oracle,
+// generic) or, in Oracle, [NO]ENTITYESCAPING, EVALNAME expr or a bare name.
+func (p *Parser) isXMLElementNameArg(funcName string) bool {
+	if !equalsUpper(funcName, "XMLELEMENT") || !p.dialectAllows(dialect.PostgreSQL, dialect.Oracle, dialect.Generic) {
+		return false
+	}
+	switch {
+	case p.isUnquotedWord("NAME"):
+		next := p.peekToken().Token.Type
+		return next != models.TokenTypeComma && next != models.TokenTypeRParen
+	case p.dialectTyped != dialect.Oracle:
+		return false
+	case p.isUnquotedWord("ENTITYESCAPING") || p.isUnquotedWord("NOENTITYESCAPING") || p.isUnquotedWord("EVALNAME"):
+		return true
+	}
+	// Oracle XMLELEMENT(foo, ...) / XMLELEMENT("foo", ...): a bare name.
+	next := p.peekToken().Token.Type
+	return (p.isIdentifier() || p.isQuotedIdentifierToken() && p.isWordToken()) &&
+		(next == models.TokenTypeComma || next == models.TokenTypeRParen)
+}
+
+// parseXMLElementName parses the element name that opens XMLELEMENT: NAME
+// name, Oracle's [ENTITYESCAPING | NOENTITYESCAPING] [NAME] name and
+// EVALNAME expr. The name is a KeywordArgument with Keyword NAME (an Oracle
+// bare name is written with NAME, which Oracle reads the same way) holding
+// the name as an Identifier; EVALNAME holds its expression.
+func (p *Parser) parseXMLElementName() (ast.Expression, error) {
+	ka := &ast.KeywordArgument{Pos: p.currentLocation()}
+	escaping := ""
+	if p.isUnquotedWord("ENTITYESCAPING") || p.isUnquotedWord("NOENTITYESCAPING") {
+		escaping = strings.ToUpper(p.currentToken.Token.Value) + " "
+		p.advance()
+	}
+	if p.isUnquotedWord("EVALNAME") && p.dialectTyped == dialect.Oracle {
+		p.advance() // Consume EVALNAME
+		value, err := p.parseExpression()
+		if err != nil {
+			return nil, err
+		}
+		ka.Keyword, ka.Value = escaping+"EVALNAME", value
+		return ka, nil
+	}
+	keyword := escaping + "NAME"
+	if p.isUnquotedWord("NAME") {
+		next := p.peekToken().Token.Type
+		if next != models.TokenTypeComma && next != models.TokenTypeRParen {
+			p.advance() // Consume NAME
+		} else {
+			keyword = strings.TrimSpace(escaping) // a column called name
+		}
+	} else {
+		keyword = strings.TrimSpace(escaping) // Oracle: NAME is optional
+	}
+	name := p.parseColumnName()
+	if name == nil {
+		return nil, p.expectedError("XML element name")
+	}
+	if keyword == "" {
+		return name, nil // written as it was: XMLELEMENT("emp", ...)
+	}
+	ka.Keyword, ka.Value = keyword, name
+	return ka, nil
+}
+
+// Co-allocation blocks: a FunctionCall and its argument array in one object.
+// Most calls take one or two arguments (COUNT(*), SUM(x), COALESCE(a, b)).
+// The blocks are 200, 216 and 232 bytes (size classes 208, 224 and 240);
+// TestCoallocBlockSizes pins them. As with the SELECT blocks (select.go), a
+// caller that keeps only a call's Arguments slice pins the whole block.
+type functionCall1 struct {
+	fc ast.FunctionCall
+	a  [1]ast.Expression
+}
+
+type functionCall2 struct {
+	fc ast.FunctionCall
+	a  [2]ast.Expression
+}
+
+type functionCall3 struct {
+	fc ast.FunctionCall
+	a  [3]ast.Expression
+}
+
+// newFunctionCall returns a FunctionCall whose Arguments is a copy of args
+// with len == cap. Up to three arguments live in the same allocation as the
+// call; a call with no arguments has a nil Arguments slice.
+func newFunctionCall(args []ast.Expression) *ast.FunctionCall {
+	switch len(args) {
+	case 0:
+		return &ast.FunctionCall{}
+	case 1:
+		b := &functionCall1{}
+		b.a[0] = args[0]
+		b.fc.Arguments = b.a[:1:1]
+		return &b.fc
+	case 2:
+		b := &functionCall2{}
+		b.a[0], b.a[1] = args[0], args[1]
+		b.fc.Arguments = b.a[:2:2]
+		return &b.fc
+	case 3:
+		b := &functionCall3{}
+		b.a[0], b.a[1], b.a[2] = args[0], args[1], args[2]
+		b.fc.Arguments = b.a[:3:3]
+		return &b.fc
+	}
+	fc := &ast.FunctionCall{Arguments: make([]ast.Expression, len(args))}
+	copy(fc.Arguments, args)
+	return fc
 }

@@ -2,6 +2,146 @@
 
 All notable changes to the "GoSQLX" extension will be documented in this file.
 
+## [1.20.0] - 2026-12-25
+
+Bundles the GoSQLX v1.20.0 language server. See the
+[main CHANGELOG](https://github.com/ajitpratap0/GoSQLX/blob/main/CHANGELOG.md)
+for the full list.
+
+### Changed
+- **Formatting SQL Server statements**: Format Document prints `IF`, `WHILE`,
+  `DECLARE`, `SET @v`, `PRINT`, `RETURN`, `THROW`, `RAISERROR`, `WAITFOR` and
+  `EXEC` from the parsed statement. For example, `set @Count+=1` becomes
+  `SET @Count += 1`, and each `IF` or `WHILE` body goes on its own indented
+  line.
+- **Diagnostics inside SQL Server statements**: lint rules now check the
+  conditions, bodies and queries of these statements.
+- **Faster completion and diagnostics**: completion lists take about half the
+  time and a third of the memory to build.
+
+### Fixed
+- **Quoted names that contain a dot**: Format Document keeps the quotes of a
+  name such as `s."a.b"` in every statement that supports it, instead of
+  writing a different name or refusing to format.
+- **SQLite `UPDATE` and `DELETE`**: a target alias keeps its `AS`, which SQLite
+  requires.
+
+## [1.19.0] - 2026-12-17
+
+Bundles the GoSQLX v1.19.0 language server. See the
+[main CHANGELOG](https://github.com/ajitpratap0/GoSQLX/blob/main/CHANGELOG.md)
+for the full list.
+
+### Changed
+- **Formatting SQL Server blocks**: Format Document prints SQL Server
+  `BEGIN ... END` and `BEGIN TRY ... END TRY BEGIN CATCH ... END CATCH` blocks
+  from the parsed statements, and each statement inside a block now ends with
+  `;`. For example, `BEGIN TRY UPDATE a SET x = 1 UPDATE b SET y = 2 END TRY
+  ...` becomes `BEGIN TRY UPDATE a SET x = 1; UPDATE b SET y = 2; END TRY ...`.
+  The output is valid T-SQL with the same meaning.
+- **Invalid UTF-8 in server messages**: where a string in a language server
+  response held invalid UTF-8, the server now writes the replacement character
+  as the raw character U+FFFD instead of the escape `\ufffd`. The decoded
+  strings are identical. The server still accepts messages with invalid UTF-8
+  (replaced with U+FFFD) or duplicate keys (the last one wins), as before.
+- **Outline detail for SQL Server blocks**: the document outline shows the
+  statement kind in a symbol's detail instead of a Go type name, for example
+  `BEGIN TRY` (was `*ast.TryCatchStatement`), `BEGIN` and `IF`.
+- **UTF-16 columns**: diagnostic, symbol and code-action ranges count UTF-16
+  code units, as the protocol requires, so ranges on lines with non-ASCII text
+  move to where the editor expects them.
+- **Bundled server built with Go 1.27**: the bundled `gosqlx` binaries are
+  built with Go 1.27. On macOS they need macOS 13 (Ventura) or later.
+
+### Fixed
+- **Language server protocol**: the server negotiates `positionEncoding`
+  (LSP 3.17), matches the `Content-Length` header case-insensitively, answers a
+  request over the rate limit with `RequestCancelled`, and returns an empty
+  result instead of an internal error for a negative hover, completion or
+  signature-help position.
+- **Unknown dialect setting**: an unknown `gosqlx.dialect` value shows a
+  warning that lists the valid dialects, and the server falls back to
+  `generic`, instead of the value being ignored without notice.
+
+## [1.18.2] - 2026-12-09
+
+Bundles the GoSQLX v1.18.2 language server, which parses SQL Server cursor
+statements, BREAK, CONTINUE, GOTO and labels. See the
+[main CHANGELOG](https://github.com/ajitpratap0/GoSQLX/blob/main/CHANGELOG.md)
+for the full list.
+
+## [1.18.1] - 2026-12-09
+
+Bundles the GoSQLX v1.18.1 language server. See the
+[main CHANGELOG](https://github.com/ajitpratap0/GoSQLX/blob/main/CHANGELOG.md)
+for the full list.
+
+### Changed
+- **New icon**: the extension uses the project's new mark, a green monogram on
+  a dark rounded tile, in place of the mascot.
+
+### Security
+- The bundled `minimatch` (via `vscode-languageclient`) is raised to 11.0.9 or
+  later, fixing CVE-2026-140006, CVE-2026-140007 and CVE-2026-140008 (one
+  high, two medium) in the copy that ships inside the extension.
+- Development tooling updated to drop outdated transitive `glob` copies and to
+  pick up fixed `cross-spawn` (GHSA-ghv9-86vm-4v8m) and `terser`
+  (GHSA-6jpm-p5cq-9q44). These are not shipped in the extension.
+
+## [1.18.0] - 2026-11-28
+
+Bundles the GoSQLX v1.18.0 language server. See the
+[main CHANGELOG](https://github.com/ajitpratap0/GoSQLX/blob/main/CHANGELOG.md)
+for the full list.
+
+### Changed
+- **Faster language server**: the bundled server picks up the v1.18.0
+  tokenizer and parser performance work, so diagnostics on large files are
+  cheaper (about 29% less time on a 500 KB, 3,000-statement file).
+- **Fewer false errors with the default dialect**: with the default
+  `generic` setting (which uses the dialect-free parser), table functions in FROM (`FROM generate_series(1, 3) AS t(x)`), the
+  `<->` operator, `INSERT INTO t AS u`, `FOR UPDATE ... LIMIT n` and
+  `CREATE OR REPLACE FUNCTION ... AS $$ ... $$` no longer report syntax errors.
+- **Error positions**: errors at the second word of a compound keyword (the
+  `BY` of `GROUP BY`, the `JOIN` of `LEFT JOIN`) now point at that word.
+
+### Fixed
+- **Outline**: document symbol ranges use exact statement spans.
+
+### Security
+- Development dependencies updated to clear npm audit advisories (`glob` 14,
+  `minimatch` 11, `@azure/msal-node` 7.2 via `@azure/identity` 4.14). No
+  runtime dependencies were added; the only runtime change is a transitive
+  bump of `@isaacs/nonrecursive-glob-match` (1.0.3 to 1.1.0).
+
+## [1.17.0] - 2026-10-31
+
+Bundles the GoSQLX v1.17.0 language server. See the
+[main CHANGELOG](https://github.com/ajitpratap0/GoSQLX/blob/main/CHANGELOG.md)
+for the full list.
+
+### Changed
+- **Dialect-faithful parsing and formatting**: the bundled server picks up the
+  v1.17.0 parser and formatter. Every statement of an 8-dialect real-world
+  corpus now parses and formats without losing words; formatting keeps
+  comments, optimizer hints, SQL Server `GO` lines, Oracle `/` lines and
+  PostgreSQL `U&"..."` spellings. Some SQL that parsed before is now an error,
+  for example a `GO` line inside a SQL Server statement or unquoted `top` as a
+  SQL Server name; see the main CHANGELOG's Behavior changes.
+
+### Fixed
+- **Document sync**: the server advertises the standard `textDocumentSync`
+  capability (it sent the non-standard `textDocumentSyncOptions`), so clients
+  that follow the specification send open, change and close events.
+- **Crash safety**: a malformed `Content-Length`, an out-of-range
+  `didChange` range or a panic in a request handler or background diagnostics
+  no longer stops the server.
+- **Edits with non-ASCII text**: `didChange` character offsets are read as
+  UTF-16 code units, and CRLF line endings are respected.
+- **Unknown requests** are answered with `-32601` (MethodNotFound).
+- **Outline**: the document outline no longer lists `GO` separators, and
+  statements before a `GO` line no longer extend to the end of the file.
+
 ## [1.16.0] - 2026-10-22
 
 Bundles the GoSQLX v1.16.0 language server. See the

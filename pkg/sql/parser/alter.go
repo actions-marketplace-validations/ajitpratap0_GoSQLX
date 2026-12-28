@@ -48,7 +48,14 @@ func (p *Parser) parseAlterStatement() (ast.Statement, error) {
 	case p.matchType(models.TokenTypeConnector):
 		typ, parse = ast.AlterTypeConnector, p.parseAlterConnectorStatement
 	default:
+		if p.utilityWord(p.currentPos) == "DEFAULT" && p.utilityWord(p.currentPos+1) == "PRIVILEGES" &&
+			p.alterDialect(txnPostgres) {
+			return p.parseAlterDefaultPrivileges()
+		}
 		if word, ok := p.alterObjectWord(); ok {
+			return p.parseAlterVerbatim(word)
+		}
+		if word := p.alterOptionObjectWord(); word != "" {
 			return p.parseAlterVerbatim(word)
 		}
 		return nil, p.expectedError("TABLE, ROLE, POLICY, or CONNECTOR")
@@ -57,14 +64,63 @@ func (p *Parser) parseAlterStatement() (ast.Statement, error) {
 		return nil, p.expectedError("TABLE")
 	}
 	stmt := ast.GetAlterStatement()
+	p.notePooledDraw()
 	stmt.Type = typ
 	stmt.Modifiers = modifiers
 	out, err := parse(stmt)
 	if err != nil {
 		ast.PutAlterStatement(stmt)
+		p.resetExprDraws() // the partition expressions went back with stmt
 		return nil, err
 	}
 	return out, nil
+}
+
+// alterOptionObjectWord looks past the MySQL / MariaDB options written
+// between ALTER and the object kind (ALTER DEFINER = user EVENT e ..., ALTER
+// ALGORITHM = MERGE SQL SECURITY INVOKER VIEW v ...) and returns VIEW or
+// EVENT, or "" when the current token starts no such options. The position
+// is unchanged.
+func (p *Parser) alterOptionObjectWord() string {
+	if !p.alterDialect(dialectMySQLFamily) {
+		return ""
+	}
+	// options: any option was written; viewOnly: ALGORITHM or SQL SECURITY
+	// was, which only ALTER VIEW takes (ALTER EVENT takes DEFINER alone).
+	options, viewOnly := false, false
+	for i := 0; i < 24; i++ {
+		switch w := p.wordAt(i); w {
+		case "DEFINER", "ALGORITHM":
+			viewOnly = viewOnly || w == "ALGORITHM"
+			// DEFINER = user / ALGORITHM = kind: skip to the next word that
+			// can follow the value.
+			j := i + 1
+			for ; j < i+8 && !isCreateOptionFollower(p.wordAt(j)); j++ {
+				if p.tokenAt(j).Token.Type == models.TokenTypeEOF {
+					return ""
+				}
+			}
+			if j == i+8 {
+				return ""
+			}
+			options = true
+			i = j - 1
+		case "SQL":
+			if p.wordAt(i+1) != "SECURITY" {
+				return ""
+			}
+			options, viewOnly = true, true
+			i += 2
+		case "VIEW", "EVENT":
+			if !options || w == "EVENT" && viewOnly {
+				return ""
+			}
+			return w
+		default:
+			return ""
+		}
+	}
+	return ""
 }
 
 // alterModifierFollows reports whether the token at index i is TABLE or
@@ -150,12 +206,16 @@ func (p *Parser) parseAlterPolicyStatement(stmt *ast.AlterStatement) (*ast.Alter
 	if !p.matchType(models.TokenTypeOn) {
 		return nil, p.expectedError("ON")
 	}
+	from, noted := p.currentPos, p.hasLostDelimiter
 	table, tableQuote, err := p.parseQualifiedNameQuoted()
 	if err != nil {
 		return nil, p.qualifiedNameError(err, "table name")
 	}
 
 	op := &ast.AlterPolicyOperation{Table: table, TableQuote: tableQuote}
+	if p.hasLostDelimiter != noted {
+		op.SetTableDots(p.recoverNameDots(from))
+	}
 
 	if p.matchType(models.TokenTypeRename) {
 		if !p.matchType(models.TokenTypeTo) {

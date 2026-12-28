@@ -18,6 +18,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/ajitpratap0/GoSQLX/pkg/models"
 	"github.com/ajitpratap0/GoSQLX/pkg/sql/dialect"
 	"github.com/ajitpratap0/GoSQLX/pkg/sql/keywords"
 )
@@ -132,8 +133,9 @@ func TestMigration_Qualify_BigQueryAccepts(t *testing.T) {
 func TestMigration_Qualify_CapabilityIsolation(t *testing.T) {
 	t.Parallel()
 	want := map[dialect.Dialect]bool{
-		dialect.Snowflake: true,
-		dialect.BigQuery:  true,
+		dialect.Snowflake:  true,
+		dialect.BigQuery:   true,
+		dialect.ClickHouse: true,
 	}
 	for _, d := range []dialect.Dialect{
 		dialect.PostgreSQL, dialect.MySQL, dialect.MariaDB,
@@ -165,16 +167,15 @@ func TestMigration_IsQualifyKeyword_Snowflake(t *testing.T) {
 		{string(keywords.DialectBigQuery), true},
 		{string(keywords.DialectPostgreSQL), false},
 		{string(keywords.DialectMySQL), false},
-		{string(keywords.DialectClickHouse), false},
+		{string(keywords.DialectClickHouse), true},
 		{"", false}, // Unknown dialect: no QUALIFY
 	}
 	for _, tc := range cases {
-		tc := tc
 		t.Run(tc.dialect, func(t *testing.T) {
 			t.Parallel()
 			// Wire up a minimal parser with the current token set to "qualify".
 			p := NewParser(WithDialect(tc.dialect))
-			p.currentToken.Token.Value = "QUALIFY"
+			p.currentToken = &models.TokenWithSpan{Token: models.Token{Value: "QUALIFY"}}
 			if got := p.isQualifyKeyword(); got != tc.want {
 				t.Errorf("isQualifyKeyword() with dialect=%q = %v, want %v",
 					tc.dialect, got, tc.want)
@@ -204,11 +205,10 @@ func TestMigration_IsMatchRecognizeKeyword(t *testing.T) {
 		{"", false},
 	}
 	for _, tc := range cases {
-		tc := tc
 		t.Run(tc.dialect, func(t *testing.T) {
 			t.Parallel()
 			p := NewParser(WithDialect(tc.dialect))
-			p.currentToken.Token.Value = "MATCH_RECOGNIZE"
+			p.currentToken = &models.TokenWithSpan{Token: models.Token{Value: "MATCH_RECOGNIZE"}}
 			if got := p.isMatchRecognizeKeyword(); got != tc.want {
 				t.Errorf("isMatchRecognizeKeyword() with dialect=%q = %v, want %v",
 					tc.dialect, got, tc.want)
@@ -285,7 +285,6 @@ func TestDialectTypedCached_Alias(t *testing.T) {
 		{"not-a-dialect", dialect.Unknown},
 	}
 	for _, tc := range cases {
-		tc := tc
 		t.Run(tc.in, func(t *testing.T) {
 			t.Parallel()
 			p := NewParser(WithDialect(tc.in))

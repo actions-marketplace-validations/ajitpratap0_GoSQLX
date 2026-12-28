@@ -106,7 +106,7 @@ func TestSelectExt_SQL(t *testing.T) {
 				{Type: "OUTER APPLY", Right: TableReference{Name: "f"}},
 				{Type: "INNER", Strictness: "ASOF", Right: TableReference{Name: "g"}, MatchCondition: id("m"), Condition: id("y")},
 			}
-		}, "SELECT a FROM t GLOBAL ALL JOIN b USING (k) LEFT MERGE JOIN c ON x , d STRAIGHT_JOIN e OUTER APPLY f ASOF JOIN g MATCH_CONDITION (m) ON y"},
+		}, "SELECT a FROM t GLOBAL ALL JOIN b USING (k) LEFT MERGE JOIN c ON x, d STRAIGHT_JOIN e OUTER APPLY f ASOF JOIN g MATCH_CONDITION (m) ON y"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -149,11 +149,11 @@ func TestSelectExt_UnknownKeywordsDropped(t *testing.T) {
 // expression fields to the visitor.
 func TestSelectExt_Children(t *testing.T) {
 	cases := []childrenCoverageCase{
-		{"StarExpression", reflect.TypeOf(StarExpression{})},
-		{"LimitByClause", reflect.TypeOf(LimitByClause{})},
-		{"SelectInto", reflect.TypeOf(SelectInto{})},
-		{"ForOutputClause", reflect.TypeOf(ForOutputClause{})},
-		{"InterpolateClause", reflect.TypeOf(InterpolateClause{})},
+		{"StarExpression", reflect.TypeFor[StarExpression]()},
+		{"LimitByClause", reflect.TypeFor[LimitByClause]()},
+		{"SelectInto", reflect.TypeFor[SelectInto]()},
+		{"ForOutputClause", reflect.TypeFor[ForOutputClause]()},
+		{"InterpolateClause", reflect.TypeFor[InterpolateClause]()},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {

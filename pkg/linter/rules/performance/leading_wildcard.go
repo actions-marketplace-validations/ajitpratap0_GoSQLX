@@ -67,7 +67,7 @@ func (v *leadingWildcardVisitor) Visit(node ast.Node) (ast.Visitor, error) {
 				RuleName:   v.rule.Name(),
 				Severity:   v.rule.Severity(),
 				Message:    "LIKE pattern '" + pattern + "' has a leading wildcard — full table scan",
-				Location:   binExpr.Pos,
+				Location:   linter.FirstLocation(binExpr.Pos),
 				Suggestion: "Consider full-text search (MATCH AGAINST) or reverse-index the column for suffix searches",
 			})
 		}
@@ -82,8 +82,8 @@ func (r *LeadingWildcardRule) Check(ctx *linter.Context) ([]linter.Violation, er
 	}
 	var violations []linter.Violation
 	v := &leadingWildcardVisitor{rule: r, violations: &violations}
-	for _, stmt := range ctx.AST.Statements {
-		if err := ast.Walk(v, stmt); err != nil {
+	for _, node := range ctx.Nodes() {
+		if _, err := v.Visit(node); err != nil {
 			return nil, err
 		}
 	}

@@ -21,7 +21,7 @@ The GoSQLX Language Server Protocol (LSP) implementation provides real-time SQL 
 
 ### Key Features
 
-- **Real-time Diagnostics**: Syntax error detection with precise error positions
+- **Real-time Diagnostics**: Syntax errors and optional SQL lint findings
 - **Code Completion**: 100+ SQL keywords, functions, and 23 snippet templates
 - **Hover Documentation**: Inline help for 70+ SQL keywords
 - **Document Formatting**: Intelligent SQL formatting with configurable options
@@ -170,11 +170,20 @@ Markdown documentation for 70+ SQL keywords including:
 }
 ```
 
+Formatting keeps comments and optimizer hints, in the configured dialect as
+well as the default one: a comment inside a statement moves to the line above
+it, and a `/*+ ... */` hint after a statement's first keyword stays in place.
+When the AST formatter cannot place a document's hints, the server falls back to
+the same basic line-by-line formatting it uses for SQL that does not parse.
+
 ### 6. Document Symbols
 
 Lists all SQL statements with categorization:
 - Method (DML: SELECT, INSERT, UPDATE, DELETE)
 - Struct (DDL: CREATE, DROP, ALTER)
+
+SQL Server `GO` batch separators do not appear in the outline, and a statement
+before a `GO` line ends at that line instead of running to the end of the file.
 
 ### 7. Signature Help
 
@@ -209,7 +218,7 @@ block comments are covered. The legend uses standard LSP token types:
 | `comment` | SQL line and block comments |
 | `parameter` | Placeholders and bind variables (`$1`, `?`, `:name`, `@var`) |
 
-Positions are UTF-16 code units, as LSP requires, and multi-line tokens (block
+Positions are UTF-16 code units by default (UTF-8 bytes when the client negotiates `positionEncoding` `utf-8`, see below), and multi-line tokens (block
 comments, multi-line strings) are split into one token per line. Editors that
 support semantic tokens (VS Code, Neovim with nvim-lspconfig) use these types to
 apply richer highlighting than TextMate grammars provide. See
@@ -230,8 +239,21 @@ The server uses one SQL dialect for every feature. The client chooses it in
 
 - `dialect` is a string and accepts `generic`, `postgresql`, `mysql`,
   `mariadb`, `sqlserver`, `oracle`, `sqlite`, `snowflake`, `bigquery`,
-  `redshift` and `clickhouse` (case and surrounding spaces are ignored).
-- A missing, non-string, empty or unrecognised value uses `generic`.
+  `redshift` and `clickhouse`, plus the aliases `postgres`, `pg`, `mssql`,
+  `tsql`, `sql-server`, `sql_server`, `sqlite3`, `plsql`, `pl/sql`, `ch`, `bq`,
+  `ansi` and `standard` (case and surrounding spaces are ignored;
+  resolved by `keywords.ResolveDialect`).
+- A missing, non-string or empty value uses `generic`. An unrecognised name
+  also uses `generic` and shows a `window/showMessage` warning that lists the
+  valid names.
+
+#### Position encoding
+
+`Position.Character` counts UTF-16 code units, the LSP default. A client that
+lists `utf-8` in `capabilities.general.positionEncodings` gets
+`capabilities.positionEncoding: "utf-8"` in the initialize result, and all
+columns (diagnostics, symbols, edits, semantic tokens) are then UTF-8 byte
+offsets.
 
 What the dialect changes:
 
@@ -276,8 +298,7 @@ section:
   re-requests highlighting. Other features read the dialect on each request.
 
 The VS Code extension sends `gosqlx.dialect` as `initializationOptions.dialect`
-and restarts the server when the setting changes; it does not send
-`workspace/didChangeConfiguration`. Other clients can push the setting with
+and restarts the server when the dialect changes. Other clients can push the setting with
 `workspace/didChangeConfiguration` or restart the server (in nvim-lspconfig,
 `:LspRestart`).
 
@@ -311,6 +332,40 @@ Any client sends the initial setting in the `initialize` request:
   }
 }
 ```
+
+### Lint profiles
+
+Set `gosqlx.lintProfile` in VS Code to choose diagnostics for all SQL documents
+in the window. Changing the profile rechecks open documents without a restart.
+
+| Profile | Diagnostics |
+| --- | --- |
+| `off` (default) | Syntax errors only |
+| `core` | Syntax errors and the ten style rules L001–L010 |
+| `full` | Syntax errors and all 30 rules L001–L030, including safety, performance and naming |
+
+Other clients can set `initializationOptions.lintProfile` alongside `dialect`
+at startup, for example `{"dialect":"mysql","lintProfile":"core"}`. To change
+the profile at runtime, send this notification.
+
+```json
+{
+  "jsonrpc": "2.0",
+  "method": "workspace/didChangeConfiguration",
+  "params": { "settings": { "gosqlx": { "lintProfile": "full" } } }
+}
+```
+
+Missing or invalid profile values keep the current profile. A single notification
+can change both settings. The server republishes diagnostics once per open
+document within the size limit and clears previous lint findings on `off`.
+Syntax errors always take priority. Lint runs only after a successful parse
+and uses the active dialect and the CLI's default rule settings.
+
+For example, `DELETE FROM users` reports error `L011` only with `full`.
+Each finding has source `gosqlx`, the rule ID as its code and the rule's
+severity. The range marks the character at the reported location in the
+negotiated position encoding. Lint findings offer no automatic edits.
 
 ### Diagnostic Debouncing
 
@@ -448,7 +503,7 @@ Using eglot:
 ```json
 {
   "capabilities": {
-    "textDocumentSyncOptions": {
+    "textDocumentSync": {
       "openClose": true,
       "change": 2,
       "save": {"includeText": true}
@@ -469,6 +524,26 @@ Using eglot:
 }
 ```
 
+### Protocol Error Handling
+
+Unknown request methods return JSON-RPC error `-32601` (`MethodNotFound`).
+The server logs malformed `Content-Length` headers and invalid JSON, then
+continues processing subsequent well-framed messages. Invalid input does not
+require restarting the server.
+
+The `Content-Length` header name is matched case-insensitively. All
+messages count toward the rate limit (100 per second): a request over it is
+answered with a JSON-RPC error, a notification over it is dropped. Diagnostic, symbol and code-action columns
+are UTF-16 code units. A negative hover, completion or signature-help position
+returns an empty result. `documentSymbol` `detail` for statements without a
+dedicated label is the statement kind (for example `BEGIN TRY`), never a Go
+type name.
+
+Incremental `textDocument/didChange` ranges use UTF-16 positions. Negative
+positions are rejected; positions beyond a line or the document are clamped
+to its end, and reversed ranges have their endpoints swapped. The server
+continues serving requests after these changes.
+
 ### Server Limits
 
 | Limit | Value |
@@ -482,17 +557,13 @@ Using eglot:
 
 ## Performance
 
-### Throughput
+The server parses the open document again after each change, so the size of the file decides how fast it responds. If a large file feels slow:
 
-- **Message Processing**: 100+ concurrent requests/sec
-- **Latency**: <100ms for most operations
-- **Token Processing**: 8M+ tokens/sec (underlying parser)
+- Split it into smaller files. Documents over the size limit above are not analyzed.
+- Set the dialect, so that dialect-specific syntax is not reported as an error.
+- Start the server with `gosqlx lsp --log /tmp/lsp.log` and look for slow or rate-limited requests.
 
-### Memory Usage
-
-- **Per Document**: ~10KB baseline + document size
-- **Per Connection**: ~1MB for internal buffers
-- **Pool Efficiency**: 95%+ hit rate
+For the speed of the parser itself, see the [benchmarks page](https://gosqlx.dev/benchmarks/).
 
 ---
 

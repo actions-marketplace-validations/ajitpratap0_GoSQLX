@@ -37,7 +37,20 @@ func (p *Parser) batchSeparatorEnd(i int) (int, bool) {
 	if !p.IsSQLServer() {
 		return 0, false
 	}
-	return batch.End(p.tokens, i)
+	end, valid, ok := p.batchLine(i)
+	return end, ok && valid
+}
+
+// batchLine is batch.Line over the parser's tokens. Inside a T-SQL body the
+// token view hides the END that closes the body behind an EOF token (see
+// limitTokenView); a GO followed on its line by that END is not alone on its
+// line, so it is not a separator.
+func (p *Parser) batchLine(i int) (end int, valid, ok bool) {
+	end, valid, ok = batch.Line(p.tokens, i)
+	if ok && p.viewEnd != 0 && end == int(p.viewEnd)-1 && int(p.viewEndLine) <= p.tokens[i].Start.Line {
+		return 0, false, false
+	}
+	return end, valid, ok
 }
 
 // parseBatchSeparator retains a GO line and marks the next statement boundary.
@@ -85,7 +98,7 @@ func (p *Parser) batchLineError(start int, parseErr error) (int, error) {
 		if t := &p.tokens[i].Token; t.Type != models.TokenTypeIdentifier || len(t.Value) != 2 {
 			continue
 		}
-		if _, valid, ok := batch.Line(p.tokens, i); ok {
+		if _, valid, ok := p.batchLine(i); ok {
 			loc := p.tokens[i].Start
 			if !valid {
 				return i, goerrors.InvalidSyntaxError("invalid GO repeat count: GO takes a positive whole number", loc, "")
@@ -120,8 +133,11 @@ func (p *Parser) implicitStartAt(i int) bool {
 		if _, ok := p.batchSeparatorEnd(i); ok {
 			return true
 		}
+		if p.isTSQLLabelAt(i) {
+			return p.startsNewStatement(i, i-1)
+		}
 		word := p.utilityWord(i)
-		if !implicitStartWords[word] || !p.startsNewStatement(i, i-1) {
+		if !p.isTSQLStartWord(word) || !p.startsNewStatement(i, i-1) {
 			return false
 		}
 		if word == "SET" {
@@ -135,7 +151,16 @@ func (p *Parser) implicitStartAt(i int) bool {
 		return true
 	}
 	// Elsewhere scripts separate statements with ';'; accept only a
-	// transaction statement written at the start of its own line.
+	// transaction statement written at the start of its own line. This is
+	// reached only where the statement could not take the word: COMMIT and
+	// ROLLBACK are non-reserved in every dialect but SQL Server, so where
+	// the grammar allows an implicit alias ("SELECT 1\nCOMMIT", "SELECT a
+	// FROM t\nrollback") the statement parser has already read the word as
+	// the alias, exactly as the database does (PostgreSQL, MySQL, MariaDB,
+	// SQLite, Oracle, Snowflake and ClickHouse all accept SELECT 1 commit).
+	// After a clause that takes no alias ("... WHERE x = 1\nCOMMIT", "SELECT
+	// a AS x\nCOMMIT") it starts the next statement here. END is reserved
+	// in PostgreSQL, so there "SELECT 1\nEND" always ends the transaction.
 	if prev, cur := &p.tokens[i-1], &p.tokens[i]; cur.Start.Line == 0 || prev.End.Line >= cur.Start.Line {
 		return false
 	}
@@ -175,6 +200,7 @@ var tsqlStatementWords = map[string]bool{
 	"GOTO": true, "BREAK": true, "CONTINUE": true, "TRUNCATE": true, "MERGE": true,
 	"INSERT": true, "UPDATE": true, "DELETE": true, "SELECT": true, "CREATE": true,
 	"ALTER": true, "DROP": true,
+	"OPEN": true, "FETCH": true, "CLOSE": true, "DEALLOCATE": true,
 }
 
 // isTSQLStatementStart reports whether the current token is a T-SQL word
@@ -186,7 +212,7 @@ func (p *Parser) isTSQLStatementStart() bool {
 
 // isTSQLStatementStartAt is isTSQLStatementStart in the SQL Server dialect.
 func (p *Parser) isTSQLStatementStartAt() bool {
-	if tsqlStatementWords[p.utilityWord(p.currentPos)] {
+	if p.isTSQLLabelAt(p.currentPos) || tsqlStatementWords[p.utilityWord(p.currentPos)] {
 		return true
 	}
 	_, ok := p.batchSeparatorEnd(p.currentPos)
@@ -208,10 +234,42 @@ func (p *Parser) isTableVariableAt(i int) bool {
 // target: a possibly qualified name, or in SQL Server a table variable
 // (FROM @t, INSERT INTO @t, UPDATE @t, MERGE @t).
 func (p *Parser) parseTableNameQuoted() (string, ast.NameQuote, error) {
+	return p.parseTableNameRules(false)
+}
+
+// parseTargetTableNameQuoted is parseTableNameQuoted for the table an
+// INSERT writes (see parseQualifiedNameRules).
+func (p *Parser) parseTargetTableNameQuoted() (string, ast.NameQuote, error) {
+	return p.parseTableNameRules(true)
+}
+
+func (p *Parser) parseTableNameRules(target bool) (string, ast.NameQuote, error) {
 	if p.isType(models.TokenTypePlaceholder) && p.isTableVariableAt(p.currentPos) {
 		name := p.currentToken.Token.Value
 		p.advance()
 		return name, 0, nil
 	}
-	return p.parseQualifiedNameQuoted()
+	// ClickHouse query parameter as a table name: FROM {t:Identifier}.
+	if p.isType(models.TokenTypePlaceholder) && p.IsClickHouse() {
+		if v := p.currentToken.Token.Value; len(v) > 4 && v[0] == '{' && ast.IsQueryParameterName(v) {
+			p.advance()
+			// {db:Identifier}.{t:Identifier} and {db:Identifier}.t.
+			for p.isType(models.TokenTypePeriod) {
+				next := p.peekToken()
+				part := next.Token.Value
+				if next.Token.Type == models.TokenTypePlaceholder {
+					if len(part) < 5 || part[0] != '{' || !ast.IsQueryParameterName(part) {
+						break
+					}
+				} else if next.Token.Type != models.TokenTypeIdentifier {
+					break
+				}
+				v += "." + part
+				p.advance()
+				p.advance()
+			}
+			return v, 0, nil
+		}
+	}
+	return p.parseQualifiedNameRules(true, target)
 }

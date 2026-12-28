@@ -24,6 +24,7 @@ import (
 	goerrors "github.com/ajitpratap0/GoSQLX/pkg/errors"
 	"github.com/ajitpratap0/GoSQLX/pkg/models"
 	"github.com/ajitpratap0/GoSQLX/pkg/sql/ast"
+	"github.com/ajitpratap0/GoSQLX/pkg/sql/dialect"
 	"github.com/ajitpratap0/GoSQLX/pkg/sql/keywords"
 )
 
@@ -40,7 +41,14 @@ func (p *Parser) parseFromTableReference() (ast.TableReference, error) {
 	}
 
 	// Check for derived table (subquery in parentheses)
-	if p.isType(models.TokenTypeLParen) {
+	if p.isRowsFromStart() {
+		ref, err := p.parseRowsFrom()
+		if err != nil {
+			return tableRef, err
+		}
+		tableRef = ref
+		tableRef.Lateral = isLateral
+	} else if p.isType(models.TokenTypeLParen) {
 		p.advance() // Consume (
 
 		// Check if this is a subquery (starts with SELECT, WITH, VALUES or
@@ -66,13 +74,11 @@ func (p *Parser) parseFromTableReference() (ast.TableReference, error) {
 		if err := p.setDerivedQuery(&tableRef, subquery); err != nil {
 			return tableRef, err
 		}
-	} else if p.dialect == string(keywords.DialectSnowflake) &&
-		p.isType(models.TokenTypePlaceholder) && strings.HasPrefix(p.currentToken.Token.Value, "@") {
-		// Snowflake stage reference: @stage_name or @db.schema.stage/path.
-		// Tokenized as PLACEHOLDER; consume as a table name.
+	} else if p.isSnowflakeStageStart() {
+		// Snowflake stage reference: @stage, @db.schema.stage, @~ (user
+		// stage) or @%table (table stage), with an optional /path.
 		// Gated to Snowflake to avoid misinterpreting @variable in other dialects.
-		stageName := p.currentToken.Token.Value
-		p.advance()
+		stageName := p.parseSnowflakeStageName()
 		// Optional /path suffix — consume tokens joined by / until a space boundary.
 		// Slash tokenizes as TokenTypeDiv.
 		for p.isType(models.TokenTypeDiv) {
@@ -83,6 +89,7 @@ func (p *Parser) parseFromTableReference() (ast.TableReference, error) {
 		tableRef = ast.TableReference{
 			Name:    stageName,
 			Lateral: isLateral,
+			Stage:   true,
 		}
 
 		// Stage may be followed by (FILE_FORMAT => ...) args — use the same
@@ -101,7 +108,7 @@ func (p *Parser) parseFromTableReference() (ast.TableReference, error) {
 		if err != nil {
 			return tableRef, err
 		}
-		tableRef = ast.TableReference{Lateral: isLateral, Modifiers: &ast.TableModifiers{Values: values}}
+		tableRef = ast.TableReference{Lateral: isLateral, Modifiers: &ast.TableModifiers{Values: values, ValuesBare: true}}
 	} else if p.isClickHouseKeywordTableFunction() {
 		// ClickHouse table function named by a keyword token: url(...),
 		// merge(...), values(...), null(...).
@@ -119,6 +126,7 @@ func (p *Parser) parseFromTableReference() (ast.TableReference, error) {
 	} else {
 		only := p.parseTableOnly()
 		// Parse regular table name (supports schema.table qualification)
+		from, noted := p.currentPos, p.hasLostDelimiter
 		qualifiedName, nameQuote, err := p.parseTableNameQuoted()
 		if err != nil {
 			return tableRef, err
@@ -129,6 +137,9 @@ func (p *Parser) parseFromTableReference() (ast.TableReference, error) {
 			NameQuote: nameQuote,
 			Lateral:   isLateral,
 			Only:      only,
+		}
+		if p.hasLostDelimiter != noted {
+			tableRef.SetNameDots(p.recoverNameDots(from))
 		}
 		p.parseOracleDBLink(&tableRef)
 
@@ -159,14 +170,16 @@ func (p *Parser) parseFromTableReference() (ast.TableReference, error) {
 	// Similarly, START followed by WITH is a hierarchical query seed, not an alias.
 	// Don't consume PIVOT/UNPIVOT as a table alias — they are contextual
 	// keywords in SQL Server/Oracle and must reach the pivot-clause parser below.
-	if (p.isIdentifier() || p.isType(models.TokenTypeAs)) && !p.isMariaDBClauseStart() && !p.isPivotKeyword() && !p.isUnpivotKeyword() && !p.isQualifyKeyword() && !p.isMinusSetOp() && !p.isSnowflakeTimeTravelStart() && !p.isSampleKeyword() && !p.isMatchRecognizeKeyword() && !p.isWindowClauseKeyword() && !p.isSettingsKeyword() && !p.isDMLReturningKeyword() && !p.isSelectExtClauseStart() && !p.isTableModifierAfterAliasStart() && !p.isTSQLStatementStart() {
-		if p.isType(models.TokenTypeAs) {
+	if (p.isTableAliasToken() || p.isType(models.TokenTypeAs)) && !p.isMariaDBClauseStart() && !p.isPivotKeyword() && !p.isUnpivotKeyword() && !p.isQualifyKeyword() && !p.isMinusSetOp() && !p.isSnowflakeTimeTravelStart() && !p.isSampleKeyword() && !p.isMatchRecognizeKeyword() && !p.isWindowClauseKeyword() && !p.isSettingsKeyword() && !p.isDMLReturningKeyword() && !p.isSelectExtClauseStart() && !p.isTableModifierAfterAliasStart() && !p.isTSQLStatementStart() {
+		as := p.isType(models.TokenTypeAs)
+		if as {
 			p.advance() // Consume AS
-			if !p.isIdentifier() {
+			if !p.isTableAliasToken() || p.isReservedTopName() {
 				return tableRef, p.expectedError("alias after AS")
 			}
 		}
-		if p.isIdentifier() {
+		if p.isTableAliasToken() && !p.isReservedTopName() {
+			tableRef.AliasAS = as && p.aliasKeepsAS()
 			tableRef.Alias = p.currentToken.Token.Value
 			tableRef.AliasQuote = p.currentNameQuote()
 			p.advance()
@@ -194,6 +207,7 @@ func (p *Parser) parseFromTableReference() (ast.TableReference, error) {
 		if err != nil {
 			return tableRef, err
 		}
+		sysTime.AfterAlias = true
 		tableRef.ForSystemTime = sysTime
 	}
 
@@ -220,6 +234,10 @@ func (p *Parser) parseFromTableReference() (ast.TableReference, error) {
 			return tableRef, err
 		}
 		tableRef.MatchRecognize = mr
+		// An alias already read for the table is the clause's source alias,
+		// as for PIVOT: t x MATCH_RECOGNIZE (...) mr.
+		mr.SourceAlias, tableRef.Alias = tableRef.Alias, ""
+		mr.SourceAliasQuote, tableRef.AliasQuote = tableRef.AliasQuote, 0
 		// Optional alias after MATCH_RECOGNIZE (...)
 		if p.isType(models.TokenTypeAs) {
 			p.advance()
@@ -285,7 +303,14 @@ func (p *Parser) parseJoinedTableRef(joinType string) (ast.TableReference, error
 		return p.parseJoinGroup()
 	}
 
-	if p.isType(models.TokenTypeLParen) {
+	if p.isRowsFromStart() {
+		rows, err := p.parseRowsFrom()
+		if err != nil {
+			return ref, err
+		}
+		ref = rows
+		ref.Lateral = isLateral
+	} else if p.isType(models.TokenTypeLParen) {
 		// Derived table (subquery)
 		p.advance() // Consume (
 
@@ -309,6 +334,7 @@ func (p *Parser) parseJoinedTableRef(joinType string) (ast.TableReference, error
 		}
 	} else {
 		only := p.parseTableOnly()
+		from, noted := p.currentPos, p.hasLostDelimiter
 		joinedName, joinedQuote, err := p.parseTableNameQuoted()
 		if isQualifiedNameTooLong(err) {
 			return ref, err
@@ -322,6 +348,9 @@ func (p *Parser) parseJoinedTableRef(joinType string) (ast.TableReference, error
 			)
 		}
 		ref = ast.TableReference{Name: joinedName, NameQuote: joinedQuote, Lateral: isLateral, Only: only}
+		if p.hasLostDelimiter != noted {
+			ref.SetNameDots(p.recoverNameDots(from))
+		}
 		p.parseOracleDBLink(&ref)
 		if err := p.parseApplyFunctionCall(joinType, &ref); err != nil {
 			return ref, err
@@ -345,14 +374,16 @@ func (p *Parser) parseJoinedTableRef(joinType string) (ast.TableReference, error
 	// Similarly, START followed by WITH is a hierarchical query seed, not an alias.
 	// Don't consume PIVOT/UNPIVOT as a table alias — they are contextual
 	// keywords in SQL Server/Oracle and must reach the pivot-clause parser below.
-	if (p.isIdentifier() || p.isType(models.TokenTypeAs)) && !p.isMariaDBClauseStart() && !p.isPivotKeyword() && !p.isUnpivotKeyword() && !p.isQualifyKeyword() && !p.isMinusSetOp() && !p.isSnowflakeTimeTravelStart() && !p.isSampleKeyword() && !p.isMatchRecognizeKeyword() && !p.isWindowClauseKeyword() && !p.isSettingsKeyword() && !p.isDMLReturningKeyword() && !p.isSelectExtClauseStart() && !p.isTableModifierAfterAliasStart() && !p.isTSQLStatementStart() {
-		if p.isType(models.TokenTypeAs) {
+	if (p.isTableAliasToken() || p.isType(models.TokenTypeAs)) && !p.isMariaDBClauseStart() && !p.isPivotKeyword() && !p.isUnpivotKeyword() && !p.isQualifyKeyword() && !p.isMinusSetOp() && !p.isSnowflakeTimeTravelStart() && !p.isSampleKeyword() && !p.isMatchRecognizeKeyword() && !p.isWindowClauseKeyword() && !p.isSettingsKeyword() && !p.isDMLReturningKeyword() && !p.isSelectExtClauseStart() && !p.isTableModifierAfterAliasStart() && !p.isTSQLStatementStart() {
+		as := p.isType(models.TokenTypeAs)
+		if as {
 			p.advance()
-			if !p.isIdentifier() {
+			if !p.isTableAliasToken() || p.isReservedTopName() {
 				return ref, p.expectedError("alias after AS")
 			}
 		}
-		if p.isIdentifier() {
+		if p.isTableAliasToken() && !p.isReservedTopName() {
+			ref.AliasAS = as && p.aliasKeepsAS()
 			ref.Alias = p.currentToken.Token.Value
 			ref.AliasQuote = p.currentNameQuote()
 			p.advance()
@@ -380,6 +411,7 @@ func (p *Parser) parseJoinedTableRef(joinType string) (ast.TableReference, error
 		if err != nil {
 			return ref, err
 		}
+		sysTime.AfterAlias = true
 		ref.ForSystemTime = sysTime
 	}
 
@@ -412,7 +444,11 @@ func (p *Parser) parseTableFunctionCall(ref *ast.TableReference) error {
 	if err != nil {
 		return err
 	}
+	if err := p.checkBigQueryUnnest(call); err != nil {
+		return err
+	}
 	call.NameQuote = ref.NameQuote
+	call.SetNameDots(ref.NameDots())
 	ref.TableFunc = call
 	// PostgreSQL: unnest(arr) WITH ORDINALITY. The other table-function
 	// dialects have no such modifier (BigQuery spells it WITH OFFSET after
@@ -517,7 +553,7 @@ func (p *Parser) parseJoinGroup() (ast.TableReference, error) {
 	if err != nil {
 		return ast.TableReference{}, err
 	}
-	tables, joins, err := p.parseTableListAndJoins(&first, joins)
+	tables, joins, err := p.parseTableListAndJoins(&first, joins, nil)
 	if err != nil {
 		return ast.TableReference{}, err
 	}
@@ -536,4 +572,65 @@ func (p *Parser) parseJoinGroup() (ast.TableReference, error) {
 	return ast.TableReference{Modifiers: &ast.TableModifiers{
 		Group: &ast.JoinGroup{Tables: tables, Joins: joins},
 	}}, nil
+}
+
+// isSnowflakeStageStart reports whether the current tokens start a Snowflake
+// stage reference in a FROM clause: @name (a PLACEHOLDER token), or @~ and
+// @%table written without spaces (AT_SIGN then TILDE or MOD). It runs for
+// every FROM item, so the dialect test stays inline and only Snowflake pays
+// for the call to isSnowflakeStageStartAt.
+func (p *Parser) isSnowflakeStageStart() bool {
+	return p.dialectTyped == dialect.Snowflake && p.isSnowflakeStageStartAt()
+}
+
+// isSnowflakeStageStartAt is isSnowflakeStageStart past its dialect test.
+func (p *Parser) isSnowflakeStageStartAt() bool {
+	cur := p.currentToken
+	switch cur.Token.Type {
+	case models.TokenTypePlaceholder:
+		return strings.HasPrefix(cur.Token.Value, "@")
+	case models.TokenTypeAtSign:
+		next := p.peekToken()
+		if !tokensAdjacent(cur, next) {
+			return false
+		}
+		switch next.Token.Type {
+		case models.TokenTypeTilde:
+			return true
+		case models.TokenTypeMod:
+			name := p.tokenAt(2)
+			return tokensAdjacent(next, &name) && name.Token.Type == models.TokenTypeIdentifier
+		}
+	}
+	return false
+}
+
+// parseSnowflakeStageName consumes the name part of a stage reference that
+// isSnowflakeStageStart accepted and returns it as written (without the
+// path): @stage, @db.schema.stage, @~ or @%table.
+func (p *Parser) parseSnowflakeStageName() string {
+	if p.isType(models.TokenTypeAtSign) {
+		p.advance() // Consume @
+		if p.isType(models.TokenTypeTilde) {
+			p.advance() // Consume ~
+			return "@~"
+		}
+		p.advance() // Consume %
+		name := "@%" + p.currentToken.Token.Value
+		p.advance()
+		return name
+	}
+	name := p.currentToken.Token.Value
+	p.advance()
+	// A qualified stage name: @db.schema.stage.
+	for p.isType(models.TokenTypePeriod) && tokensAdjacent(&p.tokens[p.currentPos-1], p.currentToken) {
+		next := p.peekToken()
+		if !tokensAdjacent(p.currentToken, next) || next.Token.Type != models.TokenTypeIdentifier {
+			break
+		}
+		p.advance() // Consume .
+		name += "." + p.currentToken.Token.Value
+		p.advance()
+	}
+	return name
 }

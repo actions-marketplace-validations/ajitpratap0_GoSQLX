@@ -19,6 +19,8 @@ coverage.html
 
 # Security scan results
 *.sarif
+# ...but SARIF goldens under testdata are fixtures, not scan output
+!**/testdata/*.sarif
 gosec-*.json
 
 # Test directories
@@ -79,6 +81,12 @@ api-reference-*.png
 
 # Accidentally built example binary (go build in examples/cmd)
 /examples/cmd/cmd
+# Tutorial binaries: `go build` names them after the directory, and the
+# tutorials' READMEs use -o sql-validator / -o sql-formatter
+/examples/tutorials/01-sql-validator/01-sql-validator
+/examples/tutorials/01-sql-validator/sql-validator
+/examples/tutorials/02-sql-formatter/02-sql-formatter
+/examples/tutorials/02-sql-formatter/sql-formatter
 
 # Built by `make -C wasm build`; not used by the website (see website/scripts/build-wasm.sh)
 /wasm/playground/gosqlx.wasm
@@ -88,3 +96,6 @@ api-reference-*.png
 docs/ARCHITECT_REVIEW_*.md
 docs/audits/
 docs/superpowers/
+
+# benchmark matrix output (task bench:matrix)
+.bench/

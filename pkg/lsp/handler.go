@@ -16,8 +16,10 @@ package lsp
 
 import (
 	"encoding/json"
+	stderrors "errors"
 	"fmt"
 	"regexp"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"sync"
@@ -120,20 +122,25 @@ type Handler struct {
 	debounceMu     sync.Mutex
 	debounceTimers map[string]*time.Timer
 
-	// dialectMu guards dialect, which is set from the client's
+	// dialectMu guards settings, which are set from the client's
 	// initializationOptions or workspace/didChangeConfiguration and read by
 	// every feature that tokenizes, parses or offers keywords (see dialect.go).
 	dialectMu sync.RWMutex
-	dialect   keywords.SQLDialect
+	settings  diagnosticSettings
 
-	// publishMu serialises the dialect staleness check and the publish in
-	// validateDocument, so diagnostics computed under a superseded dialect
+	// publishMu serialises the settings check and publication so
+	// diagnostics computed under a superseded dialect or profile
 	// can never be published after the ones that replace them.
 	publishMu sync.Mutex
 
 	// semanticRefresh records whether the client advertised
 	// workspace.semanticTokens.refreshSupport in initialize.
 	semanticRefresh atomic.Bool
+
+	// dialectSetting is the dialect value last configured by the client
+	// (initializationOptions or gosqlx.dialect), as written; see
+	// noteDialectSetting.
+	dialectSetting atomic.Pointer[string]
 }
 
 // NewHandler creates a new LSP request handler.
@@ -155,12 +162,14 @@ func NewHandler(server *Server) *Handler {
 		server:         server,
 		keywords:       keywords.New(keywords.DialectGeneric, true),
 		debounceTimers: make(map[string]*time.Timer),
-		dialect:        keywords.DialectGeneric,
+		settings:       diagnosticSettings{dialect: keywords.DialectGeneric, profile: "off"},
 	}
 }
 
+var errMethodNotFound = stderrors.New("method not found")
+
 // HandleRequest processes an LSP request and returns a result
-func (h *Handler) HandleRequest(method string, params json.RawMessage) (interface{}, error) {
+func (h *Handler) HandleRequest(method string, params json.RawMessage) (any, error) {
 	switch method {
 	case "initialize":
 		return h.handleInitialize(params)
@@ -185,7 +194,7 @@ func (h *Handler) HandleRequest(method string, params json.RawMessage) (interfac
 		}
 		return h.handleSemanticTokensFull(semParams)
 	default:
-		return nil, fmt.Errorf("method not found: %s", method)
+		return nil, fmt.Errorf("%w: %s", errMethodNotFound, method)
 	}
 }
 
@@ -217,13 +226,20 @@ func (h *Handler) handleInitialize(params json.RawMessage) (*InitializeResult, e
 	}
 
 	h.server.Logger().Printf("Initialize request from client, rootURI: %s", initParams.RootURI)
-	h.setDialect(dialectFromInitOptions(initParams.InitializationOptions))
+	initDialect, dialectErr := dialectFromInitOptions(initParams.InitializationOptions)
+	h.setDialect(initDialect)
+	h.configure("", initParams.InitializationOptions)
+	h.noteDialectSetting(initDialectName(initParams.InitializationOptions))
+	h.warnUnknownDialect(dialectErr)
 	if ws := initParams.Capabilities.Workspace; ws != nil && ws.SemanticTokens != nil {
 		h.semanticRefresh.Store(ws.SemanticTokens.RefreshSupport)
 	}
 
+	posEnc := h.negotiatePositionEncoding(initParams.Capabilities.General.PositionEncodings)
+
 	return &InitializeResult{
 		Capabilities: ServerCapabilities{
+			PositionEncoding: posEnc,
 			TextDocumentSync: &TextDocumentSyncOptions{
 				OpenClose: true,
 				Change:    SyncIncremental, // Support incremental updates for better performance
@@ -285,6 +301,7 @@ func (h *Handler) handleDidOpen(params json.RawMessage) {
 	}
 
 	h.server.Logger().Printf("Document opened: %s", p.TextDocument.URI)
+	h.cancelValidation(p.TextDocument.URI)
 
 	// Check document size limit
 	if len(p.TextDocument.Text) > h.server.MaxDocumentSizeBytes() {
@@ -325,6 +342,7 @@ func (h *Handler) handleDidChange(params json.RawMessage) {
 
 	h.server.Logger().Printf("Document changed: %s (version %d)", p.TextDocument.URI, p.TextDocument.Version)
 
+	h.cancelValidation(p.TextDocument.URI)
 	h.server.Documents().Update(
 		p.TextDocument.URI,
 		p.TextDocument.Version,
@@ -349,20 +367,41 @@ func (h *Handler) handleDidChange(params json.RawMessage) {
 		return
 	}
 
-	// Debounce diagnostics — cancel existing timer and schedule new one
+	// Keep the timer registered until publication so a save, edit, close or
+	// configuration change can supersede even an already running validation.
 	uri := p.TextDocument.URI
 	version := p.TextDocument.Version
+	cfg := h.diagnosticSettings()
 	h.debounceMu.Lock()
-	if t, ok := h.debounceTimers[uri]; ok {
-		t.Stop()
-	}
-	h.debounceTimers[uri] = time.AfterFunc(300*time.Millisecond, func() {
+	var timer *time.Timer
+	timer = time.AfterFunc(300*time.Millisecond, func() {
+		// Timer callbacks run outside the server loop's recover; a panic here
+		// would otherwise terminate the process.
+		defer func() {
+			if value := recover(); value != nil {
+				h.server.Logger().Printf("Panic validating %s: %v\n%s", uri, value, debug.Stack())
+			}
+		}()
+		diagnostics := cfg.diagnostics(uri, content, h.utf8Pos())
 		h.debounceMu.Lock()
+		defer h.debounceMu.Unlock()
+		if h.debounceTimers[uri] != timer {
+			return
+		}
 		delete(h.debounceTimers, uri)
-		h.debounceMu.Unlock()
-		h.validateDocument(uri, content, version)
+		h.publishDiagnostics(uri, version, cfg, diagnostics)
 	})
+	h.debounceTimers[uri] = timer
 	h.debounceMu.Unlock()
+}
+
+func (h *Handler) cancelValidation(uri string) {
+	h.debounceMu.Lock()
+	defer h.debounceMu.Unlock()
+	if t := h.debounceTimers[uri]; t != nil {
+		t.Stop()
+		delete(h.debounceTimers, uri)
+	}
 }
 
 // handleDidClose handles document close notifications
@@ -376,14 +415,7 @@ func (h *Handler) handleDidClose(params json.RawMessage) {
 
 	h.server.Logger().Printf("Document closed: %s", p.TextDocument.URI)
 
-	// Cancel any pending debounce timer for this document
-	h.debounceMu.Lock()
-	if t, ok := h.debounceTimers[p.TextDocument.URI]; ok {
-		t.Stop()
-		delete(h.debounceTimers, p.TextDocument.URI)
-	}
-	h.debounceMu.Unlock()
-
+	h.cancelValidation(p.TextDocument.URI)
 	h.server.Documents().Close(p.TextDocument.URI)
 
 	// Clear diagnostics for closed document
@@ -395,7 +427,11 @@ func (h *Handler) handleDidClose(params json.RawMessage) {
 
 // handleDidSave handles document save notifications
 func (h *Handler) handleDidSave(params json.RawMessage) {
-	var p DidSaveTextDocumentParams
+	// Distinguish an omitted snapshot from saving an empty document.
+	var p struct {
+		TextDocument TextDocumentIdentifier `json:"textDocument"`
+		Text         *string                `json:"text"`
+	}
 	if err := json.Unmarshal(params, &p); err != nil {
 		h.server.Logger().Printf("textDocument/didSave: failed to parse params: %v (raw: %s)", err, truncateForLog(params))
 		h.sendParseError("didSave", err)
@@ -404,38 +440,63 @@ func (h *Handler) handleDidSave(params json.RawMessage) {
 
 	h.server.Logger().Printf("Document saved: %s", p.TextDocument.URI)
 
-	// If text is included, use it; otherwise get from document manager
-	content := p.Text
-	if content == "" {
-		if c, ok := h.server.Documents().GetContent(p.TextDocument.URI); ok {
-			content = c
+	uri := p.TextDocument.URI
+	docs := h.server.Documents()
+	doc, open := docs.Get(uri)
+	if !open && p.Text == nil {
+		return
+	}
+	h.cancelValidation(uri)
+	var content string
+	if p.Text != nil {
+		content = *p.Text
+		// Later profile changes must recheck the same snapshot as this save.
+		if open && doc.Content != content {
+			docs.Update(uri, doc.Version, []TextDocumentContentChangeEvent{{Text: content}})
 		}
+	} else {
+		content = doc.Content
 	}
-
-	if content != "" {
-		h.validateDocument(p.TextDocument.URI, content, 0)
+	if len(content) > h.server.MaxDocumentSizeBytes() {
+		h.server.SendNotification("textDocument/publishDiagnostics", PublishDiagnosticsParams{
+			URI:         uri,
+			Diagnostics: []Diagnostic{},
+		})
+		return
 	}
+	h.validateDocument(uri, content, 0)
 }
 
 // validateDocument parses the SQL and publishes diagnostics
 func (h *Handler) validateDocument(uri, content string, version int) {
-	// Use ParseWithRecovery for multi-error diagnostics so the user sees
-	// every problem at once instead of fixing them one-by-one.
-	dialect := h.currentDialect()
-	_, errs := parseWithRecoveryForDialect(content, dialect)
-	diagnostics := buildDiagnostics(content, errs)
+	cfg := h.diagnosticSettings()
+	h.publishDiagnostics(uri, version, cfg, cfg.diagnostics(uri, content, h.utf8Pos()))
+}
+
+func (cfg diagnosticSettings) diagnostics(uri, content string, utf8Pos bool) []Diagnostic {
+	_, errs := parseWithRecoveryForDialect(content, cfg.dialect)
+	if len(errs) != 0 {
+		return buildDiagnostics(content, errs, utf8Pos)
+	}
+	if cfg.profile != "off" {
+		return cfg.lint(uri, content, utf8Pos)
+	}
+	return nil
+}
+
+func (h *Handler) publishDiagnostics(uri string, version int, cfg diagnosticSettings, diagnostics []Diagnostic) {
 	if diagnostics == nil {
 		// Publish an empty (non-nil) slice so the JSON stays "diagnostics":[].
 		diagnostics = []Diagnostic{}
 	}
 
-	// Publish diagnostics, unless the dialect changed while parsing: the
-	// dialect change re-validates every open document (see
+	// Publish diagnostics, unless settings changed while parsing: the
+	// settings change re-validates every open document (see
 	// revalidateOpenDocuments), and that result must not be overwritten.
 	h.publishMu.Lock()
 	defer h.publishMu.Unlock()
-	if h.currentDialect() != dialect {
-		h.server.Logger().Printf("Dropped diagnostics for %s: dialect changed during validation", uri)
+	if h.diagnosticSettings() != cfg {
+		h.server.Logger().Printf("Dropped diagnostics for %s: settings changed during validation", uri)
 		return
 	}
 	h.server.SendNotification("textDocument/publishDiagnostics", PublishDiagnosticsParams{
@@ -469,50 +530,43 @@ var (
 // split into lines exactly once, regardless of how many errors there are, so
 // the cost is O(len(content) + len(errs)) rather than O(len(content) * len(errs)).
 // It returns nil when errs is empty.
-func buildDiagnostics(content string, errs []error) []Diagnostic {
+func buildDiagnostics(content string, errs []error, utf8Pos bool) []Diagnostic {
 	if len(errs) == 0 {
 		return nil
 	}
 	lines := strings.Split(content, "\n")
 	diagnostics := make([]Diagnostic, 0, len(errs))
 	for i, err := range errs {
-		diagnostics = append(diagnostics, createDiagnosticFromError(content, lines, err, i))
+		diagnostics = append(diagnostics, createDiagnosticFromError(content, lines, err, i, utf8Pos))
 	}
 	return diagnostics
 }
 
 // createDiagnosticFromError creates a diagnostic from an error. lines must be
 // strings.Split(content, "\n"); callers converting many errors share one split.
-func createDiagnosticFromError(content string, lines []string, err error, defaultLine int) Diagnostic {
+func createDiagnosticFromError(content string, lines []string, err error, defaultLine int, utf8Pos bool) Diagnostic {
 	var line, char int
-	var code interface{}
+	var code any
 	errMsg := err.Error()
 
 	// Extract position from recovery ParseError if available
 	if pe, ok := err.(*parser.ParseError); ok {
-		line = pe.Line - 1
-		if line < 0 {
-			line = 0
-		}
-		char = pe.Column - 1
-		if char < 0 {
-			char = 0
-		}
+		line = max(pe.Line-1, 0)
+		char = max(pe.Column-1, 0)
 		errMsg = pe.Msg
 	} else if e, ok := err.(*errors.Error); ok {
 		// Use position from structured error (convert to 0-based)
-		line = e.Location.Line - 1
-		if line < 0 {
-			line = 0
-		}
-		char = e.Location.Column - 1
-		if char < 0 {
-			char = 0
-		}
+		line = max(e.Location.Line-1, 0)
+		char = max(e.Location.Column-1, 0)
 		// Extract error code
 		code = string(e.Code)
 		// Use the cleaner message without context
 		errMsg = e.Message
+	} else if l, c, ok := wrappedErrorPosition(err, errMsg); ok {
+		// A gosqlx-wrapped structured error: read the position from the
+		// struct rather than parsing it back out of the message, which is
+		// kept as is.
+		line, char = l, c
 	} else {
 		// Fallback to regex extraction for non-structured errors
 		line, char = extractPositionFromError(errMsg, content, defaultLine)
@@ -539,6 +593,13 @@ func createDiagnosticFromError(content string, lines []string, err error, defaul
 		}
 	}
 
+	// char/endChar are byte offsets; LSP positions are UTF-16 code units
+	// (or bytes when the client negotiated positionEncoding utf-8).
+	if line < len(lines) {
+		char = byteToCol(lines[line], char, utf8Pos)
+		endChar = byteToCol(lines[line], endChar, utf8Pos)
+	}
+
 	return Diagnostic{
 		Range: Range{
 			Start: Position{Line: line, Character: char},
@@ -559,17 +620,15 @@ func extractPositionFromError(errMsg, content string, defaultLine int) (line, ch
 	// Try line:column pattern first (e.g., "at line 5, column 10")
 	if matches := lineColPattern.FindStringSubmatch(errMsg); len(matches) >= 2 {
 		if l, err := strconv.Atoi(matches[1]); err == nil {
-			line = l - 1 // Convert to 0-based
-			if line < 0 {
-				line = 0
-			}
+			line = max(
+				// Convert to 0-based
+				l-1, 0)
 		}
 		if len(matches) >= 3 && matches[2] != "" {
 			if c, err := strconv.Atoi(matches[2]); err == nil {
-				char = c - 1 // Convert to 0-based
-				if char < 0 {
-					char = 0
-				}
+				char = max(
+					// Convert to 0-based
+					c-1, 0)
 			}
 		}
 		return
@@ -578,16 +637,10 @@ func extractPositionFromError(errMsg, content string, defaultLine int) (line, ch
 	// Try bracket pattern (e.g., "[1:5]")
 	if matches := bracketPattern.FindStringSubmatch(errMsg); len(matches) >= 3 {
 		if l, err := strconv.Atoi(matches[1]); err == nil {
-			line = l - 1
-			if line < 0 {
-				line = 0
-			}
+			line = max(l-1, 0)
 		}
 		if c, err := strconv.Atoi(matches[2]); err == nil {
-			char = c - 1
-			if char < 0 {
-				char = 0
-			}
+			char = max(c-1, 0)
 		}
 		return
 	}
@@ -726,37 +779,78 @@ func (h *Handler) handleCompletion(params json.RawMessage) (*CompletionList, err
 	prefix := strings.ToUpper(word)
 	lowerPrefix := strings.ToLower(word)
 
-	// Build completion items - keywords first
-	items := []CompletionItem{}
-	for _, kw := range sqlKeywords {
-		if prefix == "" || strings.HasPrefix(strings.ToUpper(kw.Label), prefix) {
-			items = append(items, kw)
+	// Keywords first, then the configured dialect's own keywords (none for
+	// generic), then snippets (matched on the lowercase prefix). Collection
+	// stops at maxCompletionItems: later matches would be cut anyway, so the
+	// list is the first maxCompletionItems matches in that order and it is
+	// incomplete exactly when that many matched.
+	// The slice is allocated on the first match, so a request that matches
+	// nothing (or few items) does not pay for maxCompletionItems entries.
+	var items []CompletionItem
+	add := func(item CompletionItem) {
+		if items == nil {
+			items = make([]CompletionItem, 0, completionInitialCap)
+		}
+		items = append(items, item)
+	}
+	for i := range sqlKeywords {
+		if len(items) == maxCompletionItems {
+			break
+		}
+		if prefix == "" || strings.HasPrefix(sqlKeywordLabelsUpper[i], prefix) {
+			add(sqlKeywords[i])
 		}
 	}
-
-	// Then the configured dialect's own keywords (none for generic).
 	for _, kw := range dialectKeywordCompletions[h.currentDialect()] {
+		if len(items) == maxCompletionItems {
+			break
+		}
 		if prefix == "" || strings.HasPrefix(kw.Label, prefix) {
-			items = append(items, kw)
+			add(kw)
+		}
+	}
+	for i := range sqlSnippets {
+		if len(items) == maxCompletionItems {
+			break
+		}
+		if lowerPrefix == "" || strings.HasPrefix(sqlSnippetLabelsLower[i], lowerPrefix) {
+			add(sqlSnippets[i])
 		}
 	}
 
-	// Add snippets (match on lowercase prefix for snippet shortcuts)
-	for _, snippet := range sqlSnippets {
-		if lowerPrefix == "" || strings.HasPrefix(strings.ToLower(snippet.Label), lowerPrefix) {
-			items = append(items, snippet)
-		}
+	if items == nil {
+		items = []CompletionItem{}
 	}
-
-	// Limit results
-	if len(items) > 100 {
-		items = items[:100]
-	}
-
 	return &CompletionList{
-		IsIncomplete: len(items) >= 100,
+		IsIncomplete: len(items) >= maxCompletionItems,
 		Items:        items,
 	}, nil
+}
+
+// maxCompletionItems caps a completion list; a list cut there is reported
+// as incomplete.
+const maxCompletionItems = 100
+
+// completionInitialCap is the first allocation for a non-empty completion
+// list; append grows it up to maxCompletionItems when more items match.
+const completionInitialCap = 32
+
+// sqlKeywordLabelsUpper and sqlSnippetLabelsLower hold, index for index, the
+// upper-case keyword labels and lower-case snippet labels completion matches
+// prefixes against, so a request does not re-case every label. Built once;
+// read-only afterwards.
+var (
+	sqlKeywordLabelsUpper = completionLabels(sqlKeywords, strings.ToUpper)
+	sqlSnippetLabelsLower = completionLabels(sqlSnippets, strings.ToLower)
+)
+
+// completionLabels returns fold(item.Label) for each item, in order.
+func completionLabels(items []CompletionItem, fold func(string) string) []string {
+	labels := make([]string, len(items))
+	for i, item := range items {
+		labels[i] = fold(item.Label)
+	}
+	return labels
 }
 
 // handleFormatting formats the SQL document with intelligent indentation.
@@ -803,8 +897,10 @@ func (h *Handler) handleFormatting(params json.RawMessage) ([]TextEdit, error) {
 	}
 	formatted, err := formatForDialect(content, opts, h.currentDialect())
 	if err != nil {
-		// If parsing fails, fall back to basic formatting
-		formatted = formatSQL(content, p.Options)
+		formatted, err = formattingFallback(content, p.Options, err)
+		if err != nil {
+			return nil, err
+		}
 	}
 	if formatted == content {
 		return []TextEdit{}, nil
@@ -812,7 +908,7 @@ func (h *Handler) handleFormatting(params json.RawMessage) ([]TextEdit, error) {
 
 	// Calculate the full document range
 	endLine := strings.Count(content, "\n")
-	endChar := len(content) - (strings.LastIndexByte(content, '\n') + 1)
+	endChar := colLen(content[strings.LastIndexByte(content, '\n')+1:], h.utf8Pos())
 
 	return []TextEdit{
 		{
@@ -823,6 +919,15 @@ func (h *Handler) handleFormatting(params json.RawMessage) ([]TextEdit, error) {
 			NewText: formatted,
 		},
 	}, nil
+}
+
+// formattingFallback tolerates incomplete SQL while preserving semantic
+// rendering errors, which must reach the client rather than yield a misleading edit.
+func formattingFallback(content string, opts FormattingOptions, err error) (string, error) {
+	if !stderrors.Is(err, gosqlx.ErrSyntax) && !stderrors.Is(err, gosqlx.ErrTokenize) {
+		return "", fmt.Errorf("formatting failed: %w", err)
+	}
+	return formatSQL(content, opts), nil
 }
 
 // formatSQL provides basic SQL formatting
@@ -1267,106 +1372,55 @@ func (h *Handler) handleDocumentSymbol(params json.RawMessage) ([]DocumentSymbol
 
 	symbols := []DocumentSymbol{}
 
-	// Extract symbols from each statement. Compute actual source ranges from
-	// AST position info and the raw content, so outline ranges no longer point
-	// at the whole file.
-	starts := computeStatementStarts(parsed.Statements, lines)
+	validSpans := len(parsed.StatementStarts) == len(parsed.Statements) && len(parsed.StatementEnds) == len(parsed.Statements)
 	for i, stmt := range parsed.Statements {
 		if _, ok := stmt.(*ast.BatchSeparator); ok {
-			// A GO line is a client directive, not an outline entry; its
-			// position still bounds the statement before it (see starts).
 			continue
 		}
-		symbol := h.extractStatementSymbol(stmt, i, lines, content, starts)
-		if symbol != nil {
-			symbols = append(symbols, *symbol)
+		var span Range
+		if validSpans {
+			span = statementRange(parsed.StatementStarts[i], parsed.StatementEnds[i], lines, h.utf8Pos())
 		}
+		symbols = append(symbols, *h.extractStatementSymbol(stmt, i, lines, span))
 	}
 
 	return symbols, nil
 }
 
-// extractStatementSymbol extracts a document symbol from a SQL statement.
-//
-// Name, Detail, and Kind are derived from the concrete Statement type using a
-// proper two-value type switch (no reflection-via-strings). The Range is
-// computed from AST position info (Pos fields on statements and children),
-// falling back to semicolon boundaries in the source content for statement
-// kinds that do not carry positions.
-func (h *Handler) extractStatementSymbol(stmt ast.Statement, index int, lines []string, content string, starts []models.Location) *DocumentSymbol {
+// locationToPosition converts a parser byte location to a clamped LSP position.
+func locationToPosition(loc models.Location, lines []string, utf8Pos bool) Position {
+	line, char := loc.Line-1, loc.Column-1
+	if line < 0 {
+		line = 0
+	}
+	if char < 0 {
+		char = 0
+	}
+	if line < len(lines) {
+		// Parser columns are byte offsets; LSP characters are UTF-16 units.
+		char = byteToCol(lines[line], char, utf8Pos)
+	}
+	return Position{Line: line, Character: char}
+}
+
+// statementRange converts one pair of parser spans without scanning source text.
+func statementRange(start, end models.Location, lines []string, utf8Pos bool) Range {
+	return Range{Start: locationToPosition(start, lines, utf8Pos), End: locationToPosition(end, lines, utf8Pos)}
+}
+
+func (h *Handler) extractStatementSymbol(stmt ast.Statement, index int, lines []string, span Range) *DocumentSymbol {
 	name, detail, kind := statementSymbolInfo(stmt, index)
-
-	// Compute the start location. Prefer an explicit Pos on the statement;
-	// otherwise walk the children to find the earliest position; finally fall
-	// back to the statement's tracked start location (set by the parser) or
-	// line 1, column 1.
-	start := statementStartLocation(stmt)
-	if start.IsZero() && index < len(starts) {
-		start = starts[index]
+	selectionEnd := span.Start
+	u8 := h.utf8Pos()
+	selectionEnd.Character += colLen(name, u8)
+	if selectionEnd.Line < len(lines) && selectionEnd.Character > colLen(lines[selectionEnd.Line], u8) {
+		selectionEnd.Character = colLen(lines[selectionEnd.Line], u8)
 	}
-	if start.IsZero() {
-		start = models.Location{Line: 1, Column: 1}
+	if span.End.Line < selectionEnd.Line || (span.End.Line == selectionEnd.Line && span.End.Character < selectionEnd.Character) {
+		selectionEnd = span.End
 	}
-
-	// Derive the end location by walking all descendants and taking the latest
-	// position. For kinds with no child Pos info (e.g., DropStatement with no
-	// positioned children), fall back to the next statement's start - 1 or the
-	// final semicolon after the start position.
-	end := statementEndLocation(stmt, start, content, lines)
-	// If this statement does not fully account for its extent, bound the end
-	// at the next statement's start (exclusive) to avoid overlap.
-	if index+1 < len(starts) {
-		next := starts[index+1]
-		if !next.IsZero() && locBefore(next, end) {
-			end = stepBack(next, lines)
-		}
-	}
-	if locBefore(end, start) {
-		end = start
-	}
-
-	startLine := start.Line - 1
-	if startLine < 0 {
-		startLine = 0
-	}
-	startChar := start.Column - 1
-	if startChar < 0 {
-		startChar = 0
-	}
-	endLine := end.Line - 1
-	if endLine < 0 {
-		endLine = 0
-	}
-	endChar := end.Column - 1
-	if endChar < 0 {
-		endChar = 0
-	}
-	// Clamp to actual line lengths so IDEs don't render past the buffer.
-	if startLine < len(lines) && startChar > len(lines[startLine]) {
-		startChar = len(lines[startLine])
-	}
-	if endLine < len(lines) && endChar > len(lines[endLine]) {
-		endChar = len(lines[endLine])
-	}
-
-	selEndChar := startChar + len(name)
-	if startLine < len(lines) && selEndChar > len(lines[startLine]) {
-		selEndChar = len(lines[startLine])
-	}
-
-	return &DocumentSymbol{
-		Name:   name,
-		Detail: detail,
-		Kind:   kind,
-		Range: Range{
-			Start: Position{Line: startLine, Character: startChar},
-			End:   Position{Line: endLine, Character: endChar},
-		},
-		SelectionRange: Range{
-			Start: Position{Line: startLine, Character: startChar},
-			End:   Position{Line: startLine, Character: selEndChar},
-		},
-	}
+	return &DocumentSymbol{Name: name, Detail: detail, Kind: kind, Range: span,
+		SelectionRange: Range{Start: span.Start, End: selectionEnd}}
 }
 
 // statementSymbolInfo maps a concrete Statement to its LSP symbol metadata
@@ -1512,7 +1566,12 @@ func statementSymbolInfo(stmt ast.Statement, index int) (name, detail string, ki
 		name = fmt.Sprintf("WITH #%d", n)
 		kind = SymbolMethod
 	default:
-		detail = fmt.Sprintf("%T", stmt)
+		// Show the statement kind (BEGIN, BEGIN TRY, IF, ...), never a Go
+		// type name.
+		detail = ast.StatementKind(stmt)
+		if detail == "" {
+			detail = "Statement"
+		}
 		name = fmt.Sprintf("Statement #%d", n)
 		kind = SymbolVariable
 	}
@@ -1527,267 +1586,6 @@ func selectPrimaryTable(s *ast.SelectStatement) string {
 		return ""
 	}
 	return s.From[0].Name
-}
-
-// statementStartLocation returns the declared start Pos for a statement if it
-// exposes one via a known field; otherwise returns a zero Location.
-func statementStartLocation(stmt ast.Statement) models.Location {
-	switch s := stmt.(type) {
-	case *ast.SelectStatement:
-		return s.Pos
-	case *ast.InsertStatement:
-		return s.Pos
-	case *ast.UpdateStatement:
-		return s.Pos
-	case *ast.DeleteStatement:
-		return s.Pos
-	case *ast.WithClause:
-		return s.Pos
-	case *ast.CreateSequenceStatement:
-		return s.Pos
-	case *ast.DropSequenceStatement:
-		return s.Pos
-	case *ast.AlterSequenceStatement:
-		return s.Pos
-	case *ast.BatchSeparator:
-		return s.Pos
-	}
-	// Statement has no declared Pos; fall back to first child position.
-	if n, ok := stmt.(ast.Node); ok {
-		return earliestChildLocation(n)
-	}
-	return models.Location{}
-}
-
-// earliestChildLocation walks descendants via Children() and returns the
-// earliest non-zero Location it can find. This is a best-effort for
-// statement kinds that don't carry a Pos field (CREATE TABLE, DROP, ALTER
-// TABLE, TRUNCATE, MERGE, CREATE VIEW/INDEX).
-func earliestChildLocation(n ast.Node) models.Location {
-	var best models.Location
-	visit := func(loc models.Location) {
-		if loc.IsZero() {
-			return
-		}
-		if best.IsZero() || locBefore(loc, best) {
-			best = loc
-		}
-	}
-	walkNode(n, func(child ast.Node) {
-		visit(nodeLocation(child))
-	})
-	return best
-}
-
-// statementEndLocation derives an end Location for the statement by walking
-// descendants for the latest Pos. If no child has Pos, falls back to the
-// next semicolon in the source after the start location, or end-of-file.
-func statementEndLocation(stmt ast.Statement, start models.Location, content string, lines []string) models.Location {
-	var latest models.Location
-	if n, ok := stmt.(ast.Node); ok {
-		walkNode(n, func(child ast.Node) {
-			loc := nodeLocation(child)
-			if loc.IsZero() {
-				return
-			}
-			if locBefore(latest, loc) {
-				latest = loc
-			}
-		})
-	}
-	// If statement has no descendants with Pos info, or the latest found is
-	// before the start (shouldn't happen but guard anyway), use the next
-	// semicolon as the end. Otherwise extend to the end of the final token's
-	// line (we only know token start positions, not lengths).
-	if latest.IsZero() || locBefore(latest, start) {
-		return semicolonOrEOF(start, content, lines)
-	}
-	// Extend the end to cover the rest of the statement on its final line —
-	// typically there's trailing punctuation (semicolon, closing paren, etc.)
-	// after the last positioned token. Use the line length as an upper bound;
-	// callers will clamp at the next statement's start.
-	if latest.Line-1 < len(lines) {
-		return models.Location{Line: latest.Line, Column: len(lines[latest.Line-1]) + 1}
-	}
-	return latest
-}
-
-// semicolonOrEOF returns the location of the next ';' after start in content,
-// or the end-of-file location if no semicolon exists. This is a fallback for
-// statements without position-bearing children.
-func semicolonOrEOF(start models.Location, content string, lines []string) models.Location {
-	// Convert 1-based (line, column) to a byte offset in content.
-	offset := lineColToOffset(content, start.Line, start.Column)
-	if offset < 0 {
-		offset = 0
-	}
-	idx := strings.IndexByte(content[offset:], ';')
-	if idx < 0 {
-		// No semicolon; end at EOF.
-		if len(lines) == 0 {
-			return models.Location{Line: 1, Column: 1}
-		}
-		return models.Location{Line: len(lines), Column: len(lines[len(lines)-1]) + 1}
-	}
-	return offsetToLineCol(content, offset+idx+1)
-}
-
-// computeStatementStarts returns a best-effort start Location for every
-// statement in the slice, used to bound end positions at the next statement's
-// start. Where a statement has no declared Pos and no positioned children,
-// returns a zero Location.
-func computeStatementStarts(stmts []ast.Statement, lines []string) []models.Location {
-	out := make([]models.Location, len(stmts))
-	for i, s := range stmts {
-		out[i] = statementStartLocation(s)
-	}
-	_ = lines
-	return out
-}
-
-// walkNode performs a depth-first traversal of the node and its descendants
-// via Children(), invoking fn on each visited node (including the root).
-// It guards against nil children and cycles via a bounded visit counter.
-func walkNode(n ast.Node, fn func(ast.Node)) {
-	if n == nil {
-		return
-	}
-	const maxVisits = 10000
-	visited := 0
-	var walk func(ast.Node)
-	walk = func(cur ast.Node) {
-		if cur == nil || visited >= maxVisits {
-			return
-		}
-		visited++
-		fn(cur)
-		for _, c := range cur.Children() {
-			if c == nil {
-				continue
-			}
-			walk(c)
-		}
-	}
-	walk(n)
-}
-
-// nodeLocation returns the Location for a node if it carries one via a known
-// Pos field. This is an explicit dispatch (no reflection) for the concrete
-// types known to carry positions.
-func nodeLocation(n ast.Node) models.Location {
-	switch v := n.(type) {
-	case *ast.SelectStatement:
-		return v.Pos
-	case *ast.InsertStatement:
-		return v.Pos
-	case *ast.UpdateStatement:
-		return v.Pos
-	case *ast.DeleteStatement:
-		return v.Pos
-	case *ast.WithClause:
-		return v.Pos
-	case *ast.CreateSequenceStatement:
-		return v.Pos
-	case *ast.DropSequenceStatement:
-		return v.Pos
-	case *ast.AlterSequenceStatement:
-		return v.Pos
-	case *ast.Identifier:
-		return v.Pos
-	case *ast.FunctionCall:
-		return v.Pos
-	case *ast.CaseExpression:
-		return v.Pos
-	case *ast.WhenClause:
-		return v.Pos
-	case *ast.InExpression:
-		return v.Pos
-	case *ast.SubqueryExpression:
-		return v.Pos
-	case *ast.ParenthesizedExpression:
-		return v.Pos
-	case *ast.FieldAccessExpression:
-		return v.Pos
-	case *ast.BetweenExpression:
-		return v.Pos
-	}
-	return models.Location{}
-}
-
-// locBefore reports whether a comes strictly before b in (line, column) order.
-// A zero Location is treated as "unset" and returns false when on either side
-// (caller handles the zero case explicitly).
-func locBefore(a, b models.Location) bool {
-	if a.IsZero() || b.IsZero() {
-		return false
-	}
-	if a.Line != b.Line {
-		return a.Line < b.Line
-	}
-	return a.Column < b.Column
-}
-
-// stepBack returns the location one character before loc, clamped to the
-// start of the document. Used to trim an end bound so it doesn't overlap
-// with the following statement.
-func stepBack(loc models.Location, lines []string) models.Location {
-	if loc.Column > 1 {
-		return models.Location{Line: loc.Line, Column: loc.Column - 1}
-	}
-	if loc.Line > 1 {
-		prev := loc.Line - 1
-		col := 1
-		if prev-1 >= 0 && prev-1 < len(lines) {
-			col = len(lines[prev-1]) + 1
-		}
-		return models.Location{Line: prev, Column: col}
-	}
-	return loc
-}
-
-// lineColToOffset converts a 1-based (line, column) Location to a 0-based
-// byte offset into content. Returns -1 if the location is out of range.
-func lineColToOffset(content string, line, col int) int {
-	if line < 1 || col < 1 {
-		return -1
-	}
-	off := 0
-	curLine := 1
-	for off < len(content) && curLine < line {
-		if content[off] == '\n' {
-			curLine++
-		}
-		off++
-	}
-	if curLine != line {
-		return -1
-	}
-	off += col - 1
-	if off > len(content) {
-		off = len(content)
-	}
-	return off
-}
-
-// offsetToLineCol converts a 0-based byte offset into a 1-based (line,
-// column) Location. Bounds are clamped to the content length.
-func offsetToLineCol(content string, offset int) models.Location {
-	if offset < 0 {
-		offset = 0
-	}
-	if offset > len(content) {
-		offset = len(content)
-	}
-	line, col := 1, 1
-	for i := 0; i < offset; i++ {
-		if content[i] == '\n' {
-			line++
-			col = 1
-		} else {
-			col++
-		}
-	}
-	return models.Location{Line: line, Column: col}
 }
 
 // handleSignatureHelp provides signature help for SQL functions.
@@ -1828,7 +1626,7 @@ func (h *Handler) handleSignatureHelp(params json.RawMessage) (*SignatureHelp, e
 	}
 
 	// Get the function name at position (doc.Lines is shared and read-only)
-	funcName, paramIndex := functionAtPosition(doc.Lines, p.Position)
+	funcName, paramIndex := functionAtPosition(doc.Lines, p.Position, doc.utf8Pos)
 	if funcName == "" {
 		return &SignatureHelp{}, nil
 	}
@@ -1848,15 +1646,16 @@ func (h *Handler) handleSignatureHelp(params json.RawMessage) (*SignatureHelp, e
 
 // functionAtPosition finds the function name and parameter index at a position.
 // lines is the document split on "\n" (Document.Lines) and is not modified.
-func functionAtPosition(lines []string, pos Position) (string, int) {
-	if pos.Line >= len(lines) {
+func functionAtPosition(lines []string, pos Position, utf8Pos bool) (string, int) {
+	if pos.Line < 0 || pos.Character < 0 || pos.Line >= len(lines) {
 		return "", 0
 	}
 
 	line := lines[pos.Line]
-	if pos.Character > len(line) {
+	if pos.Character > colLen(line, utf8Pos) {
 		return "", 0
 	}
+	pos.Character = colToByte(line, pos.Character, utf8Pos)
 
 	// Look backwards for opening parenthesis to find function name
 	parenCount := 0
@@ -2119,6 +1918,10 @@ func (h *Handler) handleCodeAction(params json.RawMessage) ([]CodeAction, error)
 // getCodeActionsForDiagnostic generates code actions for a specific diagnostic
 func (h *Handler) getCodeActionsForDiagnostic(uri string, diag Diagnostic) []CodeAction {
 	actions := []CodeAction{}
+	// Lint locations mark a point, not a safe replacement range.
+	if code, ok := diag.Code.(string); ok && strings.HasPrefix(code, "L0") {
+		return actions
+	}
 	msg := strings.ToLower(diag.Message)
 
 	// Common SQL error fixes
@@ -2150,8 +1953,8 @@ func (h *Handler) getCodeActionsForDiagnostic(uri string, diag Diagnostic) []Cod
 			lines := doc.Lines
 			if diag.Range.Start.Line < len(lines) {
 				line := lines[diag.Range.Start.Line]
-				start := diag.Range.Start.Character
-				end := diag.Range.End.Character
+				start := colToByte(line, diag.Range.Start.Character, doc.utf8Pos)
+				end := colToByte(line, diag.Range.End.Character, doc.utf8Pos)
 				if start < len(line) && end <= len(line) && start < end {
 					word := line[start:end]
 					upper := strings.ToUpper(word)
@@ -2200,44 +2003,107 @@ func (h *Handler) handleSemanticTokensFull(params SemanticTokensParams) (*Semant
 		return &SemanticTokens{Data: []uint32{}}, nil
 	}
 	spans := highlight.Spans(content, highlight.WithDialect(h.currentDialect()))
-	return &SemanticTokens{Data: encodeSemanticTokens(content, spans)}, nil
+	return &SemanticTokens{Data: encodeSemanticTokens(content, spans, h.utf8Pos())}, nil
+}
+
+// utf8Pos reports whether the client negotiated positionEncoding "utf-8".
+func (h *Handler) utf8Pos() bool { return h.server.Documents().utf8Pos.Load() }
+
+// negotiatePositionEncoding picks the position encoding from the client's
+// general.positionEncodings (LSP 3.17): utf-8 when offered, otherwise the
+// mandatory UTF-16 default.
+func (h *Handler) negotiatePositionEncoding(offered []string) PositionEncodingKind {
+	for _, e := range offered {
+		if e == string(PositionEncodingUTF8) {
+			h.server.Documents().utf8Pos.Store(true)
+			return PositionEncodingUTF8
+		}
+	}
+	h.server.Documents().utf8Pos.Store(false)
+	return ""
 }
 
 // dialectFromInitOptions extracts the "dialect" entry from the client's
-// initializationOptions (as sent by the VS Code extension). A missing,
-// non-string or unrecognised value yields DialectGeneric.
-func dialectFromInitOptions(opts interface{}) keywords.SQLDialect {
-	m, ok := opts.(map[string]interface{})
+// initializationOptions (as sent by the VS Code extension). A missing or
+// non-string value yields DialectGeneric. The name is resolved by
+// keywords.ResolveDialect (case-insensitive, aliases such as mssql or pg); an
+// unrecognised name yields DialectGeneric together with a non-nil
+// *keywords.UnknownDialectError so the caller can warn the user.
+func dialectFromInitOptions(opts any) (keywords.SQLDialect, error) {
+	m, ok := opts.(map[string]any)
 	if !ok {
-		return keywords.DialectGeneric
+		return keywords.DialectGeneric, nil
 	}
 	name, ok := m["dialect"].(string)
 	if !ok {
-		return keywords.DialectGeneric
+		return keywords.DialectGeneric, nil
 	}
-	name = strings.ToLower(strings.TrimSpace(name))
-	if name == "" || !keywords.IsValidDialect(name) {
-		return keywords.DialectGeneric
+	d, err := keywords.ResolveDialect(name)
+	if err != nil {
+		return keywords.DialectGeneric, err
 	}
-	return keywords.SQLDialect(name)
+	if d == "" {
+		return keywords.DialectGeneric, nil
+	}
+	return d, nil
+}
+
+// warnUnknownDialect tells the user that a configured dialect name was not
+// recognised and that the generic dialect is used instead.
+func (h *Handler) warnUnknownDialect(err error) {
+	if err == nil {
+		return
+	}
+	h.server.Logger().Printf("%v; falling back to generic", err)
+	h.server.SendNotification("window/showMessage", ShowMessageParams{
+		Type:    MessageWarning,
+		Message: fmt.Sprintf("%v. Using the generic dialect.", err),
+	})
+}
+
+// initDialectName returns the "dialect" entry of initializationOptions as
+// configured (any JSON value, formatted), or "" when it is absent.
+func initDialectName(opts any) string {
+	m, ok := opts.(map[string]any)
+	if !ok {
+		return ""
+	}
+	v, present := m["dialect"]
+	if !present {
+		return ""
+	}
+	return fmt.Sprint(v)
+}
+
+// dialectSettingName returns the gosqlx.dialect entry of
+// workspace/didChangeConfiguration settings as configured, or "".
+func dialectSettingName(settings any) string {
+	root, ok := settings.(map[string]any)
+	if !ok {
+		return ""
+	}
+	return initDialectName(root["gosqlx"])
+}
+
+// noteDialectSetting records name as the configured dialect value and
+// reports whether it differs from the value recorded before. Warnings about
+// an unknown dialect are shown only when the configured value changes.
+func (h *Handler) noteDialectSetting(name string) bool {
+	prev := h.dialectSetting.Swap(&name)
+	return prev == nil || *prev != name
 }
 
 // setDialect records the SQL dialect used by all language features and
 // reports whether it differs from the previous one.
 func (h *Handler) setDialect(d keywords.SQLDialect) bool {
-	h.dialectMu.Lock()
-	changed := h.dialect != d
-	h.dialect = d
-	h.dialectMu.Unlock()
+	changed, _ := h.configure(d, nil)
 	h.server.Logger().Printf("SQL dialect: %s", d)
 	return changed
 }
 
 // currentDialect returns the SQL dialect used by all language features.
 func (h *Handler) currentDialect() keywords.SQLDialect {
-	h.dialectMu.RLock()
-	defer h.dialectMu.RUnlock()
-	return h.dialect
+	return h.diagnosticSettings().dialect
 }
 
 // semanticTokenSpec describes how a highlight.Category is reported to LSP
@@ -2277,15 +2143,15 @@ type semanticTokenEncoding struct {
 }
 
 // semanticLegend is the legend advertised in the initialize response, and
-// semanticEncodings maps each category to its encoding in that legend.
+// semanticEncodings indexes each category's encoding in that legend.
 var semanticLegend, semanticEncodings = buildSemanticLegend()
 
 // buildSemanticLegend derives the legend from semanticTokenSpecs. Token types
 // and modifiers are listed in order of first use when walking categories in
 // declaration order, which keeps the legend deterministic.
-func buildSemanticLegend() (SemanticTokensLegend, map[highlight.Category]semanticTokenEncoding) {
+func buildSemanticLegend() (SemanticTokensLegend, [256]semanticTokenEncoding) {
 	legend := SemanticTokensLegend{TokenTypes: []string{}, TokenModifiers: []string{}}
-	encodings := make(map[highlight.Category]semanticTokenEncoding, len(semanticTokenSpecs))
+	var encodings [256]semanticTokenEncoding
 	typeIndex := make(map[string]uint32)
 	modIndex := make(map[string]uint32)
 
@@ -2324,6 +2190,15 @@ func semanticTokensLegend() SemanticTokensLegend {
 	}
 }
 
+// semanticRuneWidth is the width of one non-ASCII rune in the negotiated
+// position encoding: its UTF-8 byte length when utf8Pos, else its UTF-16 units.
+func semanticRuneWidth(r rune, size int, utf8Pos bool) uint32 {
+	if utf8Pos {
+		return uint32(size)
+	}
+	return uint32(utf16.RuneLen(r))
+}
+
 // encodeSemanticTokens converts highlight spans over content to the LSP
 // relative semantic token encoding. Each token is 5 uint32 values:
 //
@@ -2334,67 +2209,82 @@ func semanticTokensLegend() SemanticTokensLegend {
 // end a line. Spans covering several lines (block comments, multi-line
 // strings) are split into one token per line because clients are not required
 // to support multi-line tokens. Zero-length tokens are never emitted.
-func encodeSemanticTokens(content string, spans []highlight.Span) []uint32 {
+//
+// The emit block is deliberately written out twice (newline branch and
+// end-of-span) so the hot loop stays free of closure calls; keep both copies
+// in sync.
+func encodeSemanticTokens(content string, spans []highlight.Span, utf8Pos bool) []uint32 {
 	data := make([]uint32, 0, len(spans)*5)
-
-	// Cursor state: byte offset into content and its LSP position.
 	pos, line, char := 0, uint32(0), uint32(0)
 	prevLine, prevChar := uint32(0), uint32(0)
-
-	emit := func(l, c, length uint32, enc semanticTokenEncoding) {
-		if length == 0 {
-			return
-		}
-		deltaLine := l - prevLine
-		deltaChar := c
-		if deltaLine == 0 {
-			deltaChar = c - prevChar
-		}
-		data = append(data, deltaLine, deltaChar, length, enc.tokenType, enc.modifiers)
-		prevLine, prevChar = l, c
-	}
-
-	// step consumes one rune or line break at pos, reporting whether it was
-	// a line break.
-	step := func() bool {
-		switch content[pos] {
-		case '\n':
-			pos++
-		case '\r':
-			pos++
-			if pos < len(content) && content[pos] == '\n' {
-				pos++
-			}
-		default:
-			r, size := utf8.DecodeRuneInString(content[pos:])
-			pos += size
-			char += uint32(utf16.RuneLen(r)) // RuneError (invalid UTF-8) counts as 1
-			return false
-		}
-		line++
-		char = 0
-		return true
-	}
-
+	n := len(content)
 	for _, sp := range spans {
 		enc := semanticEncodings[sp.Category]
-		if !enc.ok || sp.Start < 0 || sp.End > len(content) || sp.Start >= sp.End {
+		if !enc.ok || sp.Start < 0 || sp.End > n || sp.Start >= sp.End {
 			continue
 		}
+		// Advance to the span start.
 		for pos < sp.Start {
-			step()
-		}
-		// A preceding "\r\n" consumed as a unit can leave pos past Start;
-		// emit only the remainder of the span.
-		segLine, segChar := line, char
-		for pos < sp.End {
-			before := char
-			if step() {
-				emit(segLine, segChar, before-segChar, enc)
-				segLine, segChar = line, char
+			c := content[pos]
+			switch {
+			case c == '\n':
+				pos++
+				line++
+				char = 0
+			case c == '\r':
+				pos++
+				if pos < n && content[pos] == '\n' {
+					pos++
+				}
+				line++
+				char = 0
+			case c < utf8.RuneSelf:
+				pos++
+				char++
+			default:
+				r, size := utf8.DecodeRuneInString(content[pos:])
+				pos += size
+				char += semanticRuneWidth(r, size, utf8Pos)
 			}
 		}
-		emit(segLine, segChar, char-segChar, enc)
+		segLine, segChar := line, char
+		for pos < sp.End {
+			c := content[pos]
+			switch {
+			case c == '\n' || c == '\r':
+				before := char
+				pos++
+				if c == '\r' && pos < n && content[pos] == '\n' {
+					pos++
+				}
+				line++
+				char = 0
+				if l := before - segChar; l != 0 {
+					dl, dc := segLine-prevLine, segChar
+					if dl == 0 {
+						dc = segChar - prevChar
+					}
+					data = append(data, dl, dc, l, enc.tokenType, enc.modifiers)
+					prevLine, prevChar = segLine, segChar
+				}
+				segLine, segChar = line, char
+			case c < utf8.RuneSelf:
+				pos++
+				char++
+			default:
+				r, size := utf8.DecodeRuneInString(content[pos:])
+				pos += size
+				char += semanticRuneWidth(r, size, utf8Pos)
+			}
+		}
+		if l := char - segChar; l != 0 {
+			dl, dc := segLine-prevLine, segChar
+			if dl == 0 {
+				dc = segChar - prevChar
+			}
+			data = append(data, dl, dc, l, enc.tokenType, enc.modifiers)
+			prevLine, prevChar = segLine, segChar
+		}
 	}
 	return data
 }

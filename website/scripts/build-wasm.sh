@@ -10,9 +10,9 @@
 #   --if-missing  only build when public/wasm/gosqlx.wasm does not exist (predev)
 set -euo pipefail
 
-# Pinned toolchain for builds without Go (Vercel). Keep in step with CI's Go 1.26.x.
-GO_VERSION="1.26.9"
-GO_SHA256="42d158b4d8f7b61ac0a830567c940a86098fb7aac52e467a5ebec03ef5cc2f8d" # linux-amd64
+# Pinned toolchain for builds without Go (Vercel). Keep in step with CI's Go 1.27.x.
+GO_VERSION="1.27.5"
+GO_SHA256="174b28eaedab04ef98bf14ee72d24122d14f66fcde618c76028b61d9f88fff91" # linux-amd64
 
 WEBSITE_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 REPO_ROOT="$(cd "$WEBSITE_DIR/.." && pwd)"
@@ -50,7 +50,11 @@ fi
 
 echo "build-wasm: building with $(go version)"
 mkdir -p "$OUT_DIR"
-(cd "$REPO_ROOT" && GOOS=js GOARCH=wasm go build -trimpath -o "$OUT_DIR/gosqlx.wasm" ./wasm/)
+# -pgo=off: the CLI's PGO profile (cmd/gosqlx/default.pgo) speeds up the
+# native WASM-bridge benchmarks by about 9-11%, but grows the gzipped download
+# by 5.6%, which the playground does not accept. scripts/perf/size-budget.sh
+# --check enforces it (no wasm/default.pgo may exist either).
+(cd "$REPO_ROOT" && GOOS=js GOARCH=wasm go build -trimpath -pgo=off -o "$OUT_DIR/gosqlx.wasm" ./wasm/)
 
 # wasm_exec.js must come from the same toolchain that compiled the binary.
 goroot="$(go env GOROOT)"

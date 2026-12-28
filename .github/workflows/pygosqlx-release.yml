@@ -50,7 +50,7 @@ name: pygosqlx Release
 
 on:
   pull_request:
-    branches: [ main ]
+    branches: [ main, 'release/**' ]
     paths:
       - 'python/**'
       - 'pkg/**'
@@ -82,7 +82,7 @@ env:
   # Go toolchain for the macOS and Windows runners. Must equal GO_VERSION in
   # python/scripts/install-go-linux.sh (used in manylinux); the sdist job
   # fails if they differ.
-  GO_VERSION: '1.26.10'
+  GO_VERSION: '1.27.5'
 
 jobs:
   wheels:
@@ -107,7 +107,7 @@ jobs:
             os: windows-2025
 
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
@@ -115,13 +115,13 @@ jobs:
       # (CIBW_BEFORE_ALL_LINUX); macOS and Windows build on the runner.
       - name: Set up Go
         if: runner.os != 'Linux'
-        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: ${{ env.GO_VERSION }}
           cache: false
 
       - name: Build and test wheels
-        uses: pypa/cibuildwheel@adba99c781d3746d38b3a09b1cf797965bcb7fe6 # v4.3.0
+        uses: pypa/cibuildwheel@c00fd09edf27d24e38c7ca523f71e198115bee93 # v4.4.0
         with:
           package-dir: python
           output-dir: wheelhouse
@@ -135,18 +135,24 @@ jobs:
 
           # auditwheel would tag x86_64 as old as manylinux_2_5 (the Go
           # library uses only ancient glibc symbols), claiming distros that
-          # were never tested and that Go 1.26 (kernel 3.2+) may not run on.
+          # were never tested and that Go 1.27 (kernel 3.2+) may not run on.
           # Pin the floor to manylinux_2_17 (manylinux2014) on both arches.
           # cibuildwheel does not expand an {arch} placeholder here, so the
           # architecture comes from the matrix (empty on macOS/Windows, where
           # this Linux-only command is unused).
           CIBW_REPAIR_WHEEL_COMMAND_LINUX: auditwheel repair --plat manylinux_2_17_${{ matrix.arch }} -w {dest_dir} {wheel}
           CIBW_BEFORE_ALL_LINUX: bash {project}/python/scripts/install-go-linux.sh
-          CIBW_BEFORE_BUILD_LINUX: cd {project}/pkg/cbinding && bash build.sh
-          CIBW_BEFORE_BUILD_MACOS: cd {project}/pkg/cbinding && bash build.sh
+          # PGO: -pgo=auto only looks for default.pgo in the main package's
+          # directory, and pkg/cbinding has none, so pass the CLI's profile
+          # explicitly; it covers the parse, lint and scan paths the bindings
+          # call. The path is relative to pkg/cbinding because {project} is
+          # "." on macOS/Windows, which the cd would otherwise invalidate.
+          # scripts/perf/size-budget.sh builds the library the same way.
+          CIBW_BEFORE_BUILD_LINUX: cd {project}/pkg/cbinding && GOFLAGS="$GOFLAGS -pgo=../../cmd/gosqlx/default.pgo" bash build.sh
+          CIBW_BEFORE_BUILD_MACOS: cd {project}/pkg/cbinding && GOFLAGS="$GOFLAGS -pgo=../../cmd/gosqlx/default.pgo" bash build.sh
           CIBW_BEFORE_BUILD_WINDOWS: >-
             cd /d "{project}\pkg\cbinding" &&
-            go build -buildmode=c-shared -o ..\..\python\pygosqlx\lib\libgosqlx.dll .
+            go build -pgo="..\..\cmd\gosqlx\default.pgo" -buildmode=c-shared -o ..\..\python\pygosqlx\lib\libgosqlx.dll .
 
           # GOFLAGS -trimpath (all platforms): keep absolute build and module
           # cache paths out of the published binaries.
@@ -158,7 +164,7 @@ jobs:
             GOFLAGS="-buildvcs=false -trimpath"
             CGO_ENABLED=1
             PYGOSQLX_TEST_INSTALLED=1
-          # Go 1.26 targets macOS 12+, and cgo objects must not be built for a
+          # Go 1.27 requires macOS 13+, and cgo objects must not be built for a
           # newer macOS than the wheel tag claims.
           CIBW_ENVIRONMENT_MACOS: >-
             MACOSX_DEPLOYMENT_TARGET=13.0
@@ -184,7 +190,7 @@ jobs:
             {project}/python/tests -v -rs
 
       - name: Upload wheels
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: pygosqlx-wheels-${{ matrix.name }}
           path: wheelhouse/*.whl
@@ -195,7 +201,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
           # Full history so a release tag can be checked against main.
@@ -238,7 +244,7 @@ jobs:
 
       - name: Build sdist
         run: |
-          python -m pip install --upgrade build twine
+          python -m pip install --require-hashes -r python/requirements-build.txt
           python -m build --sdist --outdir dist python
           python -m twine check --strict dist/*
 
@@ -252,7 +258,7 @@ jobs:
           fi
 
       - name: Upload sdist
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: pygosqlx-sdist
           path: dist/*.tar.gz
@@ -274,14 +280,14 @@ jobs:
       id-token: write  # PyPI Trusted Publishing (OIDC)
     steps:
       - name: Download distributions
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: pygosqlx-*
           path: dist
           merge-multiple: true
 
       - name: Publish to PyPI
-        uses: pypa/gh-action-pypi-publish@dc37677b2e1c63e2034f94d8a5b11f265b73ba33 # v1.14.2
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
 
   publish-testpypi:
     name: publish to TestPyPI
@@ -299,14 +305,14 @@ jobs:
       id-token: write  # TestPyPI Trusted Publishing (OIDC)
     steps:
       - name: Download distributions
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: pygosqlx-*
           path: dist
           merge-multiple: true
 
       - name: Publish to TestPyPI
-        uses: pypa/gh-action-pypi-publish@dc37677b2e1c63e2034f94d8a5b11f265b73ba33 # v1.14.2
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
         with:
           repository-url: https://test.pypi.org/legacy/
           # The version only changes per release, so repeated dry runs would

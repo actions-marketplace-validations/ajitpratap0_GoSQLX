@@ -31,7 +31,10 @@ import (
 	"sync"
 	"testing"
 	"testing/iotest"
+	"testing/synctest"
 	"time"
+
+	"github.com/ajitpratap0/GoSQLX/internal/pipenet"
 )
 
 func TestRateLimitAllowsNormalTraffic(t *testing.T) {
@@ -51,7 +54,19 @@ func TestRateLimitAllowsNormalTraffic(t *testing.T) {
 	}
 }
 
+// Tests that send burstLimit+1 requests and expect the last one to be
+// burst-limited run inside a synctest bubble. The burst bucket refills at
+// burstLimit tokens per second of wall-clock time, so on a slow runner a
+// real-time loop that takes over 1/burstLimit s refills a token and the
+// extra request is allowed. Inside the bubble time.Now does not advance
+// while the test goroutine is running, which makes the outcome
+// deterministic without changing the limiter.
+
 func TestRateLimitBlocksBurst(t *testing.T) {
+	synctest.Test(t, testRateLimitBlocksBurst)
+}
+
+func testRateLimitBlocksBurst(t *testing.T) {
 	rl := NewRateLimiter()
 	defer rl.Close()
 
@@ -72,6 +87,10 @@ func TestRateLimitBlocksBurst(t *testing.T) {
 }
 
 func TestRateLimitToolWeighting(t *testing.T) {
+	synctest.Test(t, testRateLimitToolWeighting)
+}
+
+func testRateLimitToolWeighting(t *testing.T) {
 	rl := NewRateLimiter()
 	defer rl.Close()
 
@@ -168,11 +187,18 @@ func TestRateLimitAdaptive(t *testing.T) {
 }
 
 func TestRateLimitResponse(t *testing.T) {
-	// Build a middleware that will be rate-limited.
-	handler := RateLimitMiddleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	synctest.Test(t, testRateLimitResponse)
+}
+
+func testRateLimitResponse(t *testing.T) {
+	// Build a middleware that will be rate-limited. The limiter is closed so
+	// its cleanup goroutine exits before the synctest bubble ends.
+	handler, rl := newRateLimitHandler(nil, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte(`{"jsonrpc":"2.0","result":{}}`))
-	}))
+	}), bodyReadTimeout)
+	defer rl.Close()
+	discardLogs(rl)
 
 	ip := "10.0.0.5"
 
@@ -298,7 +324,15 @@ func toolCallBody(id, tool string) string {
 }
 
 func TestRateLimitMiddleware_SpoofedXFFStillLimited(t *testing.T) {
-	handler := RateLimitMiddleware(okHandler)
+	synctest.Test(t, testSpoofedXFFStillLimited)
+}
+
+// testSpoofedXFFStillLimited checks that rotating X-Forwarded-For does not
+// give a client fresh burst budgets when no trusted proxy is configured.
+func testSpoofedXFFStillLimited(t *testing.T) {
+	handler, rl := newRateLimitHandler(nil, okHandler, bodyReadTimeout)
+	defer rl.Close()
+	discardLogs(rl)
 	var last int
 	for i := 0; i <= burstLimit; i++ {
 		req := httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(toolCallBody("1", "validate_sql")))
@@ -400,85 +434,104 @@ func TestRateLimitMiddleware_Denials(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			handler := RateLimitMiddleware(okHandler)
-			var rec *httptest.ResponseRecorder
-			for i := 0; i <= burstLimit; i++ {
-				req := httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(tt.body))
-				req.RemoteAddr = "10.9.9.9:1"
-				rec = httptest.NewRecorder()
-				handler.ServeHTTP(rec, req)
-			}
-			if rec.Code != tt.wantStatus {
-				t.Fatalf("status = %d, want %d", rec.Code, tt.wantStatus)
-			}
-			if rec.Header().Get("Retry-After") == "" {
-				t.Fatal("missing Retry-After header")
-			}
-			var resp struct {
-				ID    json.RawMessage `json:"id"`
-				Error struct {
-					Code int `json:"code"`
-				} `json:"error"`
-			}
-			if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
-				t.Fatalf("decode %q: %v", rec.Body.String(), err)
-			}
-			if string(resp.ID) != tt.wantID {
-				t.Errorf("id = %s, want %s", resp.ID, tt.wantID)
-			}
-			if resp.Error.Code != -32000 {
-				t.Errorf("error code = %d, want -32000", resp.Error.Code)
-			}
+			synctest.Test(t, func(t *testing.T) { testDenial(t, tt.body, tt.wantStatus, tt.wantID) })
 		})
+	}
+}
+
+// testDenial sends burstLimit+1 requests with body from one client and
+// checks the status and JSON-RPC error of the denied last one.
+func testDenial(t *testing.T, body string, wantStatus int, wantID string) {
+	handler, rl := newRateLimitHandler(nil, okHandler, bodyReadTimeout)
+	defer rl.Close()
+	discardLogs(rl)
+	var rec *httptest.ResponseRecorder
+	for i := 0; i <= burstLimit; i++ {
+		req := httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(body))
+		req.RemoteAddr = "10.9.9.9:1"
+		rec = httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+	}
+	if rec.Code != wantStatus {
+		t.Fatalf("status = %d, want %d", rec.Code, wantStatus)
+	}
+	if rec.Header().Get("Retry-After") == "" {
+		t.Fatal("missing Retry-After header")
+	}
+	var resp struct {
+		ID    json.RawMessage `json:"id"`
+		Error struct {
+			Code int `json:"code"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode %q: %v", rec.Body.String(), err)
+	}
+	if string(resp.ID) != wantID {
+		t.Errorf("id = %s, want %s", resp.ID, wantID)
+	}
+	if resp.Error.Code != -32000 {
+		t.Errorf("error code = %d, want -32000", resp.Error.Code)
 	}
 }
 
 func TestRateLimitMiddleware_HeadersOnDenial(t *testing.T) {
 	t.Run("burst denial reports sustained remaining", func(t *testing.T) {
-		handler := RateLimitMiddleware(okHandler)
-		var rec *httptest.ResponseRecorder
-		for i := 0; i <= burstLimit; i++ {
-			req := httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(toolCallBody("1", "validate_sql")))
-			req.RemoteAddr = "10.8.0.1:1"
-			rec = httptest.NewRecorder()
-			handler.ServeHTTP(rec, req)
-		}
-		if rec.Code != http.StatusTooManyRequests {
-			t.Fatalf("status = %d, want 429", rec.Code)
-		}
-		want := strconv.Itoa(sustainedLimit - burstLimit)
-		if got := rec.Header().Get("X-RateLimit-Remaining"); got != want {
-			t.Errorf("X-RateLimit-Remaining = %s, want %s", got, want)
-		}
-		if got := rec.Header().Get("Retry-After"); got != "1" {
-			t.Errorf("Retry-After = %s, want 1", got)
-		}
+		synctest.Test(t, testBurstDenialHeaders)
 	})
 	t.Run("sustained denial waits for window reset", func(t *testing.T) {
-		rl := NewRateLimiter()
-		defer rl.Close()
-		key := "10.8.0.2"
-		// Exhaust the sustained budget without tripping the burst limiter.
-		sh := &rl.shards[shardFor(key)]
-		rl.allow(key, 1)
-		sh.mu.Lock()
-		b, _ := sh.buckets[key].Value.(*bucket)
-		sh.mu.Unlock()
-		b.mu.Lock()
-		b.weightedCount = sustainedLimit
-		b.mu.Unlock()
-
-		d := rl.allow(key, 1)
-		if d.allowed {
-			t.Fatal("expected sustained denial")
-		}
-		if d.remaining != 0 {
-			t.Errorf("remaining = %d, want 0", d.remaining)
-		}
-		if secs := retryAfterSeconds(d.retryAfter); secs < 50 || secs > 60 {
-			t.Errorf("Retry-After = %ds, want ~60s", secs)
-		}
+		synctest.Test(t, testSustainedDenialHeaders)
 	})
+}
+
+func testBurstDenialHeaders(t *testing.T) {
+	handler, rl := newRateLimitHandler(nil, okHandler, bodyReadTimeout)
+	defer rl.Close()
+	discardLogs(rl)
+	var rec *httptest.ResponseRecorder
+	for i := 0; i <= burstLimit; i++ {
+		req := httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(toolCallBody("1", "validate_sql")))
+		req.RemoteAddr = "10.8.0.1:1"
+		rec = httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+	}
+	if rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("status = %d, want 429", rec.Code)
+	}
+	want := strconv.Itoa(sustainedLimit - burstLimit)
+	if got := rec.Header().Get("X-RateLimit-Remaining"); got != want {
+		t.Errorf("X-RateLimit-Remaining = %s, want %s", got, want)
+	}
+	if got := rec.Header().Get("Retry-After"); got != "1" {
+		t.Errorf("Retry-After = %s, want 1", got)
+	}
+}
+
+func testSustainedDenialHeaders(t *testing.T) {
+	rl := NewRateLimiter()
+	defer rl.Close()
+	key := "10.8.0.2"
+	// Exhaust the sustained budget without tripping the burst limiter.
+	sh := &rl.shards[shardFor(key)]
+	rl.allow(key, 1)
+	sh.mu.Lock()
+	b, _ := sh.buckets[key].Value.(*bucket)
+	sh.mu.Unlock()
+	b.mu.Lock()
+	b.weightedCount = sustainedLimit
+	b.mu.Unlock()
+
+	d := rl.allow(key, 1)
+	if d.allowed {
+		t.Fatal("expected sustained denial")
+	}
+	if d.remaining != 0 {
+		t.Errorf("remaining = %d, want 0", d.remaining)
+	}
+	// The bubble clock has not moved since the window opened.
+	if secs := retryAfterSeconds(d.retryAfter); secs != 60 {
+		t.Errorf("Retry-After = %ds, want 60s", secs)
+	}
 }
 
 func TestRateLimitMiddleware_BodyLimits(t *testing.T) {
@@ -509,62 +562,84 @@ func TestRateLimitMiddleware_BodyLimits(t *testing.T) {
 	}
 }
 
+// TestRateLimitMiddleware_SlowBodyTimesOut runs in a synctest bubble over an
+// in-memory connection, so the 200ms body deadline and the 5s client
+// deadline use the fake clock.
 func TestRateLimitMiddleware_SlowBodyTimesOut(t *testing.T) {
-	h, rl := newRateLimitHandler(nil, okHandler, 200*time.Millisecond)
-	defer rl.Close()
-	ts := httptest.NewServer(h)
-	defer ts.Close()
+	synctest.Test(t, func(t *testing.T) {
+		h, rl := newRateLimitHandler(nil, okHandler, 200*time.Millisecond)
+		defer rl.Close()
+		ln := pipenet.Listen()
+		srv := &http.Server{Handler: h, ReadHeaderTimeout: 10 * time.Second}
+		go func() { _ = srv.Serve(ln) }()
 
-	conn, err := net.Dial("tcp", ts.Listener.Addr().String())
-	if err != nil {
-		t.Fatalf("dial: %v", err)
-	}
-	defer conn.Close()
-	_, _ = fmt.Fprintf(conn, "POST /mcp HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: 1000\r\n\r\n{")
+		conn, err := ln.Dial()
+		if err != nil {
+			t.Fatalf("dial: %v", err)
+		}
+		defer func() {
+			_ = conn.Close()
+			if err := srv.Shutdown(context.Background()); err != nil {
+				t.Errorf("shutdown: %v", err)
+			}
+		}()
+		_, _ = fmt.Fprintf(conn, "POST /mcp HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: 1000\r\n\r\n{")
 
-	_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
-	resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
-	if err != nil {
-		t.Fatalf("no response to a stalled body within 5s: %v", err)
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusRequestTimeout {
-		t.Fatalf("status = %d, want 408", resp.StatusCode)
-	}
+		_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+		resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+		if err != nil {
+			t.Fatalf("no response to a stalled body within 5s: %v", err)
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusRequestTimeout {
+			t.Fatalf("status = %d, want 408", resp.StatusCode)
+		}
+	})
 }
 
 func TestRateLimitMiddleware_ReadDeadlineClearedAfterBody(t *testing.T) {
 	// A POST whose response streams for longer than the body read timeout
-	// must not be cancelled by that deadline.
-	slow := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_, _ = io.Copy(io.Discard, r.Body)
-		select {
-		case <-time.After(500 * time.Millisecond):
-		case <-r.Context().Done():
-			http.Error(w, "cancelled", http.StatusInternalServerError)
-			return
-		}
-		_, _ = w.Write([]byte("done"))
-	})
-	h, rl := newRateLimitHandler(nil, slow, 100*time.Millisecond)
-	defer rl.Close()
-	ts := httptest.NewServer(h)
-	defer ts.Close()
+	// must not be cancelled by that deadline. The bubble's fake clock makes
+	// the 500ms response delay instant.
+	synctest.Test(t, func(t *testing.T) {
+		slow := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = io.Copy(io.Discard, r.Body)
+			select {
+			case <-time.After(500 * time.Millisecond):
+			case <-r.Context().Done():
+				http.Error(w, "cancelled", http.StatusInternalServerError)
+				return
+			}
+			_, _ = w.Write([]byte("done"))
+		})
+		h, rl := newRateLimitHandler(nil, slow, 100*time.Millisecond)
+		defer rl.Close()
+		client, base := startTestServer(t, h)
 
-	resp, err := http.Post(ts.URL+"/mcp", "application/json", strings.NewReader(toolCallBody("1", "validate_sql")))
-	if err != nil {
-		t.Fatalf("post: %v", err)
-	}
-	defer resp.Body.Close()
-	b, _ := io.ReadAll(resp.Body)
-	if resp.StatusCode != http.StatusOK || string(b) != "done" {
-		t.Fatalf("status %d body %q, want 200 done", resp.StatusCode, b)
-	}
+		resp, err := client.Post(base+"/mcp", "application/json", strings.NewReader(toolCallBody("1", "validate_sql")))
+		if err != nil {
+			t.Fatalf("post: %v", err)
+		}
+		defer resp.Body.Close()
+		b, _ := io.ReadAll(resp.Body)
+		if resp.StatusCode != http.StatusOK || string(b) != "done" {
+			t.Fatalf("status %d body %q, want 200 done", resp.StatusCode, b)
+		}
+	})
 }
 
+// TestRateLimitMiddleware_GETStreams runs in a synctest bubble on the
+// in-memory network, so waiting for a closed stream's slot uses the fake clock.
 func TestRateLimitMiddleware_GETStreams(t *testing.T) {
+	synctest.Test(t, testGETStreams)
+}
+
+func testGETStreams(t *testing.T) {
 	started := make(chan struct{}, 16)
+	var peerOnce sync.Once
+	var peer string // the rate-limit key of the test client
 	stream := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		peerOnce.Do(func() { peer = remoteAddrKey(r) })
 		w.Header().Set("Content-Type", "text/event-stream")
 		w.WriteHeader(http.StatusOK)
 		_ = http.NewResponseController(w).Flush()
@@ -573,17 +648,16 @@ func TestRateLimitMiddleware_GETStreams(t *testing.T) {
 	})
 	h, rl := newRateLimitHandler(nil, stream, time.Second)
 	defer rl.Close()
-	ts := httptest.NewServer(h)
-	defer ts.Close()
+	client, base := startTestServer(t, h)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	open := func() *http.Response {
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, ts.URL+"/mcp", nil)
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, base+"/mcp", nil)
 		if err != nil {
 			t.Fatalf("new request: %v", err)
 		}
-		resp, err := http.DefaultClient.Do(req)
+		resp, err := client.Do(req)
 		if err != nil {
 			t.Fatalf("GET: %v", err)
 		}
@@ -617,12 +691,12 @@ func TestRateLimitMiddleware_GETStreams(t *testing.T) {
 	deadline := time.Now().Add(2 * time.Second)
 	for {
 		rl.streams.mu.Lock()
-		n := rl.streams.open["127.0.0.1"]
+		n := rl.streams.open[peer]
 		rl.streams.mu.Unlock()
 		if n < maxStreamsPerIP || time.Now().After(deadline) {
 			break
 		}
-		time.Sleep(10 * time.Millisecond)
+		synctest.Sleep(10 * time.Millisecond)
 	}
 	resp := open()
 	if resp.StatusCode != http.StatusOK {
@@ -753,7 +827,10 @@ func discardLogs(rl *rateLimiter) { rl.logf = func(string, ...any) {} }
 
 func TestRateLimitMiddleware_StreamCapRejectionIsFree(t *testing.T) {
 	started := make(chan struct{}, 16)
+	var peerOnce sync.Once
+	var peer string // the rate-limit key of the test client
 	stream := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		peerOnce.Do(func() { peer = remoteAddrKey(r) })
 		if r.Method == http.MethodGet {
 			w.Header().Set("Content-Type", "text/event-stream")
 			w.WriteHeader(http.StatusOK)
@@ -767,17 +844,16 @@ func TestRateLimitMiddleware_StreamCapRejectionIsFree(t *testing.T) {
 	})
 	h, rl := newRateLimitHandler(nil, stream, time.Second)
 	defer rl.Close()
-	ts := httptest.NewServer(h)
-	defer ts.Close()
+	client, base := startTestServer(t, h)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	get := func() *http.Response {
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, ts.URL+"/mcp", nil)
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, base+"/mcp", nil)
 		if err != nil {
 			t.Fatalf("new request: %v", err)
 		}
-		resp, err := http.DefaultClient.Do(req)
+		resp, err := client.Do(req)
 		if err != nil {
 			t.Fatalf("GET: %v", err)
 		}
@@ -792,7 +868,7 @@ func TestRateLimitMiddleware_StreamCapRejectionIsFree(t *testing.T) {
 		}
 		<-started
 	}
-	const key = "127.0.0.1"
+	key := peer
 	if got := rl.weightedCount(t, key); got != maxStreamsPerIP*streamWeight {
 		t.Fatalf("after %d streams weightedCount = %d, want %d", maxStreamsPerIP, got, maxStreamsPerIP*streamWeight)
 	}
@@ -811,7 +887,7 @@ func TestRateLimitMiddleware_StreamCapRejectionIsFree(t *testing.T) {
 	}
 
 	// The client can still make tool calls with its full remaining budget.
-	resp, err := http.Post(ts.URL+"/mcp", "application/json", strings.NewReader(toolCallBody("1", "validate_sql")))
+	resp, err := client.Post(base+"/mcp", "application/json", strings.NewReader(toolCallBody("1", "validate_sql")))
 	if err != nil {
 		t.Fatalf("post: %v", err)
 	}
@@ -917,12 +993,11 @@ func TestRateLimitMiddleware_ReadDeadlineErrors(t *testing.T) {
 			t.Errorf("warning = %q, want the error type without its address", logs[0])
 		}
 	})
-	t.Run("real connection has no deadline errors", func(t *testing.T) {
+	t.Run("http.Server connection has no deadline errors", func(t *testing.T) {
 		h, rl := newRateLimitHandler(nil, okHandler, time.Second)
 		defer rl.Close()
-		ts := httptest.NewServer(h)
-		defer ts.Close()
-		resp, err := http.Post(ts.URL+"/mcp", "application/json", strings.NewReader(toolCallBody("1", "validate_sql")))
+		client, base := startTestServer(t, h)
+		resp, err := client.Post(base+"/mcp", "application/json", strings.NewReader(toolCallBody("1", "validate_sql")))
 		if err != nil {
 			t.Fatalf("post: %v", err)
 		}
@@ -997,6 +1072,10 @@ func TestClientKey_ProxySecret(t *testing.T) {
 }
 
 func TestRateLimitMiddleware_ProxySecret(t *testing.T) {
+	synctest.Test(t, testRateLimitProxySecret)
+}
+
+func testRateLimitProxySecret(t *testing.T) {
 	cfg := &Config{TrustedProxyHeader: "Cf-Connecting-Ip", TrustedProxySecretHeader: "X-Origin-Secret", TrustedProxySecret: testProxySecret}
 	var seen []string
 	next := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

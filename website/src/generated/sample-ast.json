@@ -2,52 +2,46 @@
   "sql": "SELECT\n  u.name,\n  u.email,\n  COUNT(o.id) AS order_count,\n  SUM(o.total) AS lifetime_value\nFROM users u\nLEFT JOIN orders o ON o.user_id = u.id\nWHERE u.created_at \u003e '2024-01-01'\nGROUP BY u.name, u.email\nHAVING COUNT(o.id) \u003e 5\nORDER BY lifetime_value DESC\nLIMIT 20;",
   "formatted": "SELECT u.name, u.email, COUNT(o.id) AS order_count, SUM(o.total) AS lifetime_value\nFROM users u\nLEFT JOIN orders o ON o.user_id = u.id\nWHERE u.created_at \u003e '2024-01-01'\nGROUP BY u.name, u.email\nHAVING COUNT(o.id) \u003e 5\nORDER BY lifetime_value DESC\nLIMIT 20;",
   "ast": {
+    "version": 1,
+    "node_type": "AST",
     "Statements": [
       {
-        "With": null,
-        "Distinct": false,
-        "DistinctOnColumns": null,
-        "Top": null,
+        "node_type": "SelectStatement",
         "Columns": [
           {
+            "node_type": "Identifier",
             "Name": "name",
             "Table": "u",
             "Pos": {
               "Line": 2,
               "Column": 3
-            },
-            "Quoted": false
+            }
           },
           {
+            "node_type": "Identifier",
             "Name": "email",
             "Table": "u",
             "Pos": {
               "Line": 3,
               "Column": 3
-            },
-            "Quoted": false
+            }
           },
           {
+            "node_type": "AliasedExpression",
             "Expr": {
+              "node_type": "FunctionCall",
               "Name": "COUNT",
               "Arguments": [
                 {
+                  "node_type": "Identifier",
                   "Name": "id",
                   "Table": "o",
                   "Pos": {
                     "Line": 4,
                     "Column": 9
-                  },
-                  "Quoted": false
+                  }
                 }
               ],
-              "Parameters": null,
-              "Over": null,
-              "Distinct": false,
-              "Filter": null,
-              "OrderBy": null,
-              "WithinGroup": null,
-              "NullTreatment": "",
               "Pos": {
                 "Line": 4,
                 "Column": 3
@@ -56,26 +50,21 @@
             "Alias": "order_count"
           },
           {
+            "node_type": "AliasedExpression",
             "Expr": {
+              "node_type": "FunctionCall",
               "Name": "SUM",
               "Arguments": [
                 {
+                  "node_type": "Identifier",
                   "Name": "total",
                   "Table": "o",
                   "Pos": {
                     "Line": 5,
                     "Column": 7
-                  },
-                  "Quoted": false
+                  }
                 }
               ],
-              "Parameters": null,
-              "Over": null,
-              "Distinct": false,
-              "Filter": null,
-              "OrderBy": null,
-              "WithinGroup": null,
-              "NullTreatment": "",
               "Pos": {
                 "Line": 5,
                 "Column": 3
@@ -86,117 +75,75 @@
         ],
         "From": [
           {
+            "node_type": "TableReference",
             "Name": "users",
-            "Alias": "u",
-            "Subquery": null,
-            "Lateral": false,
-            "Final": false,
-            "WithOrdinality": false,
-            "TableHints": null,
-            "TableFunc": null,
-            "ColumnAliases": null,
-            "TimeTravel": null,
-            "ForSystemTime": null,
-            "Pivot": null,
-            "Unpivot": null,
-            "MatchRecognize": null,
-            "SetSubquery": null
+            "Alias": "u"
           }
         ],
         "TableName": "users",
         "Joins": [
           {
+            "node_type": "JoinClause",
             "Type": "LEFT",
             "Left": {
+              "node_type": "TableReference",
               "Name": "users",
-              "Alias": "u",
-              "Subquery": null,
-              "Lateral": false,
-              "Final": false,
-              "WithOrdinality": false,
-              "TableHints": null,
-              "TableFunc": null,
-              "ColumnAliases": null,
-              "TimeTravel": null,
-              "ForSystemTime": null,
-              "Pivot": null,
-              "Unpivot": null,
-              "MatchRecognize": null,
-              "SetSubquery": null
+              "Alias": "u"
             },
             "Right": {
+              "node_type": "TableReference",
               "Name": "orders",
-              "Alias": "o",
-              "Subquery": null,
-              "Lateral": false,
-              "Final": false,
-              "WithOrdinality": false,
-              "TableHints": null,
-              "TableFunc": null,
-              "ColumnAliases": null,
-              "TimeTravel": null,
-              "ForSystemTime": null,
-              "Pivot": null,
-              "Unpivot": null,
-              "MatchRecognize": null,
-              "SetSubquery": null
+              "Alias": "o"
             },
             "Condition": {
+              "node_type": "BinaryExpression",
               "Left": {
+                "node_type": "Identifier",
                 "Name": "user_id",
                 "Table": "o",
                 "Pos": {
                   "Line": 7,
                   "Column": 23
-                },
-                "Quoted": false
+                }
               },
               "Operator": "=",
               "Right": {
+                "node_type": "Identifier",
                 "Name": "id",
                 "Table": "u",
                 "Pos": {
                   "Line": 7,
                   "Column": 35
-                },
-                "Quoted": false
+                }
               },
-              "Not": false,
-              "PipesOr": false,
-              "CustomOp": null,
               "Pos": {
                 "Line": 7,
                 "Column": 33
               }
             },
-            "Using": null,
             "Pos": {
               "Line": 7,
               "Column": 1
             }
           }
         ],
-        "ArrayJoin": null,
-        "PrewhereClause": null,
-        "Sample": null,
         "Where": {
+          "node_type": "BinaryExpression",
           "Left": {
+            "node_type": "Identifier",
             "Name": "created_at",
             "Table": "u",
             "Pos": {
               "Line": 8,
               "Column": 7
-            },
-            "Quoted": false
+            }
           },
           "Operator": "\u003e",
           "Right": {
+            "node_type": "LiteralValue",
             "Value": "2024-01-01",
             "Type": "string"
           },
-          "Not": false,
-          "PipesOr": false,
-          "CustomOp": null,
           "Pos": {
             "Line": 8,
             "Column": 20
@@ -204,45 +151,40 @@
         },
         "GroupBy": [
           {
+            "node_type": "Identifier",
             "Name": "name",
             "Table": "u",
             "Pos": {
               "Line": 9,
               "Column": 10
-            },
-            "Quoted": false
+            }
           },
           {
+            "node_type": "Identifier",
             "Name": "email",
             "Table": "u",
             "Pos": {
               "Line": 9,
               "Column": 18
-            },
-            "Quoted": false
+            }
           }
         ],
         "Having": {
+          "node_type": "BinaryExpression",
           "Left": {
+            "node_type": "FunctionCall",
             "Name": "COUNT",
             "Arguments": [
               {
+                "node_type": "Identifier",
                 "Name": "id",
                 "Table": "o",
                 "Pos": {
                   "Line": 10,
                   "Column": 14
-                },
-                "Quoted": false
+                }
               }
             ],
-            "Parameters": null,
-            "Over": null,
-            "Distinct": false,
-            "Filter": null,
-            "OrderBy": null,
-            "WithinGroup": null,
-            "NullTreatment": "",
             "Pos": {
               "Line": 10,
               "Column": 8
@@ -250,48 +192,46 @@
           },
           "Operator": "\u003e",
           "Right": {
+            "node_type": "LiteralValue",
             "Value": "5",
             "Type": "int"
           },
-          "Not": false,
-          "PipesOr": false,
-          "CustomOp": null,
           "Pos": {
             "Line": 10,
             "Column": 20
           }
         },
-        "Qualify": null,
-        "StartWith": null,
-        "ConnectBy": null,
-        "Windows": null,
         "OrderBy": [
           {
+            "node_type": "OrderByExpression",
             "Expression": {
+              "node_type": "Identifier",
               "Name": "lifetime_value",
-              "Table": "",
               "Pos": {
                 "Line": 11,
                 "Column": 10
-              },
-              "Quoted": false
-            },
-            "Ascending": false,
-            "NullsFirst": null,
-            "WithFill": null
+              }
+            }
           }
         ],
         "Limit": 20,
-        "Offset": null,
-        "Fetch": null,
-        "For": null,
-        "Settings": null,
         "Pos": {
           "Line": 1,
           "Column": 1
         }
       }
     ],
-    "Comments": null
+    "StatementStarts": [
+      {
+        "Line": 1,
+        "Column": 1
+      }
+    ],
+    "StatementEnds": [
+      {
+        "Line": 12,
+        "Column": 10
+      }
+    ]
   }
 }

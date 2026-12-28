@@ -24,7 +24,7 @@
 //
 // # Version
 //
-// Current version: 1.16.0
+// Current version: 1.20.0
 //
 // # Architecture
 //
@@ -35,7 +35,7 @@
 //	├── format      - Intelligent SQL formatting with customizable rules
 //	├── parse       - AST generation and inspection
 //	├── analyze     - Security and complexity analysis
-//	├── lint        - Style and quality checking (L001-L010 rules)
+//	├── lint        - Style and quality checking (core or full)
 //	├── lsp         - Language Server Protocol for IDE integration
 //	├── config      - Configuration file management
 //	└── completion  - Shell autocompletion setup
@@ -47,7 +47,7 @@
 //   - Intelligent formatting with AST-based transformations
 //   - Security vulnerability detection (SQL injection patterns)
 //   - Complexity scoring and performance analysis
-//   - Linting with 10 built-in rules (L001-L010)
+//   - Linting with ten default style rules or all 30 rules
 //   - LSP server for real-time IDE integration
 //   - Configuration file support (.gosqlx.yml)
 //   - Multiple output formats (JSON, YAML, SARIF, text)
@@ -201,13 +201,14 @@
 //
 //	gosqlx lint [file...]
 //	gosqlx lint query.sql                      # Lint single file
+//	gosqlx lint --profile full query.sql       # All 30 rules
 //	gosqlx lint -r ./queries/                  # Recursive directory
 //	gosqlx lint --auto-fix query.sql           # Auto-fix violations
 //	gosqlx lint --max-length 120 query.sql     # Custom line length
 //	gosqlx lint --fail-on-warn query.sql       # Fail on warnings
 //	cat query.sql | gosqlx lint                # Stdin input
 //
-// Linting rules (L001-L010):
+// Default linting rules (L001-L010):
 //
 //	L001 - Trailing whitespace at end of lines
 //	L002 - Mixed tabs and spaces for indentation
@@ -309,7 +310,7 @@
 //	  recursive: false
 //	  pattern: "*.sql"
 //	  security:
-//	    max_file_size: 10485760  # 10MB
+//	    max_file_size: 10485760  # 10 MiB (default and maximum)
 //
 //	output:
 //	  format: auto
@@ -407,7 +408,7 @@
 //   - name: Validate SQL
 //     run: gosqlx validate --output-format sarif --output-file results.sarif ./sql/
 //   - name: Upload SARIF
-//     uses: github/codeql-action/upload-sarif@v2
+//     uses: github/codeql-action/upload-sarif@v4
 //     with:
 //     sarif_file: results.sarif
 //
@@ -431,7 +432,7 @@
 //
 //   - File path validation with path traversal prevention
 //   - Symlink resolution and validation
-//   - File size limits (default: 10MB, configurable)
+//   - File size limit of 10 MiB, which validate.security.max_file_size can lower
 //   - Binary data detection in stdin input
 //   - SQL injection pattern detection in queries
 //
@@ -444,7 +445,7 @@
 // ## DoS Prevention
 //
 //   - Maximum file size enforcement
-//   - Stdin size limits (10MB default)
+//   - Fixed 10 MiB limit for stdin and inline SQL
 //   - Timeout handling for long operations
 //   - Resource cleanup with defer patterns
 //
@@ -619,7 +620,7 @@
 // Solution: Check file permissions and path traversal restrictions
 //
 // Problem: "stdin input too large"
-// Solution: Input exceeds 10MB limit - use file input instead
+// Solution: Split the input at statement boundaries. Stdin and files both have a 10 MiB ceiling.
 //
 // Problem: "parsing failed: unexpected token"
 // Solution: SQL may use dialect-specific syntax - specify --dialect flag

@@ -15,11 +15,13 @@
 package cmd
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 
+	"github.com/ajitpratap0/GoSQLX/cmd/gosqlx/internal/cmdutil"
 	"github.com/ajitpratap0/GoSQLX/cmd/gosqlx/internal/validate"
 )
 
@@ -34,6 +36,13 @@ const (
 	//   - Processing timeouts
 	MaxFileSize = 10 * 1024 * 1024
 )
+
+// ErrEmptyFile is returned (wrapped) when an input file has no content.
+var ErrEmptyFile = errors.New("file is empty")
+
+// ErrFileNotFound is returned (wrapped) when an argument looks like a file
+// path (see looksLikePath) but names no file.
+var ErrFileNotFound = errors.New("file not found")
 
 // InputType represents the type of input detected.
 //
@@ -72,9 +81,8 @@ type InputResult struct {
 // Detection logic:
 //  1. Check if input is a valid file path (os.Stat succeeds)
 //  2. If file exists, validate security and read content
-//  3. If not a file, check if it looks like a file path (.sql extension, path separators)
-//  4. If looks like file path, return file not found error
-//  5. Otherwise treat as direct SQL query
+//  3. If not a file, treat a path-like token (separator, glob or .sql/.txt, no whitespace) as a missing file, anything else as SQL
+//  4. The parser reports invalid SQL with a position
 //
 // Security measures:
 //   - File path validation (path traversal prevention)
@@ -100,6 +108,10 @@ type InputResult struct {
 //	result, err := DetectAndReadInput("SELECT * FROM users")
 //	// result.Type == InputTypeSQL, result.Content contains SQL query
 //
+//	// Blank input is SQL with no statements
+//	result, err := DetectAndReadInput("")
+//	// result.Type == InputTypeSQL, len(result.Content) == 0
+//
 //	// Error case
 //	result, err := DetectAndReadInput("nonexistent.sql")
 //	// Returns file not found error
@@ -107,30 +119,36 @@ type InputResult struct {
 // DetectAndReadInput robustly detects whether input is a file path or direct SQL
 // and returns the SQL content with proper validation and security limits
 func DetectAndReadInput(input string) (*InputResult, error) {
-	if input == "" {
-		return nil, fmt.Errorf("empty input provided")
-	}
+	return DetectAndReadInputLimit(input, 0)
+}
 
-	// Trim whitespace for better detection
+// DetectAndReadInputLimit is DetectAndReadInput with the configured maximum
+// file size (validate.security.max_file_size; 0 means the 10MB default, and
+// a larger value does not raise it). It applies to files only: inline SQL keeps the MaxFileSize limit.
+func DetectAndReadInputLimit(input string, maxFileSize int64) (*InputResult, error) {
+	// Blank input is inline SQL with no statements, like an empty file or
+	// stdin; os.Stat("") fails, so it is never read as a path.
+	// Detect paths on the trimmed text, but keep SQL as written so error
+	// positions are those of the input (as for stdin and files).
+	sql := input
 	input = strings.TrimSpace(input)
 
 	// Check if input looks like a file path using os.Stat
 	_, statErr := os.Stat(input)
 	if statErr == nil {
 		// Input is a valid file path - perform comprehensive security validation
-		if err := validate.ValidateInputFile(input); err != nil {
+		if err := validate.ValidateInputFileLimit(input, maxFileSize); err != nil {
 			return nil, fmt.Errorf("security validation failed: %w", err)
 		}
 
 		// Read the file
-		// G304: Path is validated by ValidateInputFile above
-		content, err := os.ReadFile(input) // #nosec G304
+		content, err := validate.ReadFileLimit(input, maxFileSize)
 		if err != nil {
 			return nil, fmt.Errorf("failed to read file %s: %w", input, err)
 		}
 
 		if len(content) == 0 {
-			return nil, fmt.Errorf("file is empty: %s", input)
+			return nil, fmt.Errorf("%w: %s", ErrEmptyFile, input)
 		}
 
 		return &InputResult{
@@ -140,27 +158,21 @@ func DetectAndReadInput(input string) (*InputResult, error) {
 		}, nil
 	}
 
-	// If stat failed, check if it looks like a file path that doesn't exist
-	// (contains path separators or has .sql extension)
-	if strings.Contains(input, string(filepath.Separator)) || strings.HasSuffix(strings.ToLower(input), ".sql") {
-		// Looks like a file path but doesn't exist - return the original stat error
-		return nil, fmt.Errorf("invalid file path: %w", statErr)
+	// SQL can contain path separators in comments, division, or string literals.
+	// Only report a missing path when the input does not look like SQL.
+	if looksLikePath(input) {
+		return nil, fmt.Errorf("%w: %s: %w", ErrFileNotFound, input, statErr)
 	}
 
-	// Input is not a file path, treat as direct SQL
-	// Validate that it looks like SQL (basic heuristics)
-	if !looksLikeSQL(input) {
-		return nil, fmt.Errorf("input does not appear to be valid SQL or a file path: %s", input)
-	}
-
+	// Not a path: treat as direct SQL; the parser reports positioned errors.
 	// Security check: SQL length limit
-	if len(input) > MaxFileSize {
-		return nil, fmt.Errorf("SQL query too long: %d characters (max %d)", len(input), MaxFileSize)
+	if len(sql) > MaxFileSize {
+		return nil, fmt.Errorf("SQL query too long: %d characters (max %d)", len(sql), MaxFileSize)
 	}
 
 	return &InputResult{
 		Type:    InputTypeSQL,
-		Content: []byte(input),
+		Content: []byte(sql),
 		Source:  "direct input",
 	}, nil
 }
@@ -175,19 +187,10 @@ func isValidSQLFileExtension(ext string) bool {
 	}
 }
 
-// looksLikeSQL performs basic heuristic checks to see if input looks like SQL
+// looksLikeSQL reports whether input is inline SQL rather than a file path;
+// it is cmdutil.LooksLikeSQL, the one implementation shared by every command.
 func looksLikeSQL(input string) bool {
-	upper := strings.ToUpper(strings.TrimSpace(input))
-	keywords := []string{
-		"SELECT", "INSERT", "UPDATE", "DELETE", "CREATE", "DROP", "ALTER",
-		"TRUNCATE", "WITH", "MERGE", "EXPLAIN", "ANALYZE", "SHOW", "DESCRIBE", "DESC",
-	}
-	for _, kw := range keywords {
-		if strings.HasPrefix(upper, kw+" ") || strings.HasPrefix(upper, kw+"\n") || strings.HasPrefix(upper, kw+"\t") || upper == kw {
-			return true
-		}
-	}
-	return false
+	return cmdutil.LooksLikeSQL(input)
 }
 
 // ExpandFileArgs expands file arguments, handling directories and wildcards
@@ -254,7 +257,8 @@ func ValidateFileAccess(path string) error {
 	return validate.ValidateInputFile(path)
 }
 
-// expandFileArgs is a lowercase alias for ExpandFileArgs for backward compatibility
-func expandFileArgs(args []string) ([]string, error) {
-	return ExpandFileArgs(args)
+// looksLikePath reports whether input is a file path or glob rather than
+// inline SQL; it is cmdutil.LooksLikePath.
+func looksLikePath(input string) bool {
+	return cmdutil.LooksLikePath(input)
 }

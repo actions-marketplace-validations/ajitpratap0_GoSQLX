@@ -35,6 +35,17 @@ export interface LintData {
   /** Set when the linter itself failed, or when the WASM call threw. */
   error?: string;
   violations?: LintViolation[];
+  /** Violations by severity. */
+  error_count?: number;
+  warning_count?: number;
+  info_count?: number;
+  /**
+   * The `gosqlx lint` pass/fail rule applied to these violations: false for a
+   * parse error or an error-severity violation; warnings and info do not fail.
+   * The playground runs rules L001-L030 (the CLI runs L001-L010), so an error
+   * rule such as L011 (DELETE without WHERE) fails here and not in the CLI.
+   */
+  passed?: boolean;
 }
 
 export interface SecurityFinding {
@@ -118,6 +129,17 @@ export interface HighlightSpan {
 export interface HighlightData {
   /** Sorted and non-overlapping; text between spans is plain. */
   spans: HighlightSpan[];
+}
+
+/**
+ * Result of Format and Transpile (bridge.TextResponse). On success `result`
+ * holds the SQL; on failure `error` says why. The loader turns a set `error`
+ * into an exception, so the tabs receive `{ error }` from the playground's
+ * safe call wrapper instead.
+ */
+export interface TextData {
+  result?: string;
+  error?: string;
 }
 
 /** Formats a 1-based position, or returns null when the position is unknown. */

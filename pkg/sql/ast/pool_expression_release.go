@@ -14,10 +14,6 @@
 
 package ast
 
-import (
-	"sync/atomic"
-)
-
 // GetUpdateExpression gets an UpdateExpression from the pool
 func GetUpdateExpression() *UpdateExpression {
 	return updateExprPool.Get().(*UpdateExpression)
@@ -324,8 +320,8 @@ func putExpressionBounded(expr Expression, depth int, mode releaseMode, maxWork,
 			if e.Right != nil {
 				workQueue = append(workQueue, e.Right)
 			}
-			if e.DialectExtras().Escape != nil {
-				workQueue = append(workQueue, e.DialectExtras().Escape)
+			if e.extrasRO().Escape != nil {
+				workQueue = append(workQueue, e.extrasRO().Escape)
 			}
 			if mode == releaseAll {
 				// CustomOp is not pooled; the reset drops it for the GC.
@@ -337,6 +333,10 @@ func putExpressionBounded(expr Expression, depth int, mode releaseMode, maxWork,
 			if mode == releaseAll {
 				*e = LiteralValue{}
 				literalValuePool.Put(e)
+			}
+		case *UnicodeEscapeExpression:
+			if mode == releaseAll {
+				*e = UnicodeEscapeExpression{}
 			}
 
 		case *FunctionCall:
@@ -356,11 +356,24 @@ func putExpressionBounded(expr Expression, depth int, mode releaseMode, maxWork,
 			workQueue = appendOrderByExprs(workQueue, e.OrderBy)
 			workQueue = appendOrderByExprs(workQueue, e.WithinGroup)
 			workQueue = appendWindowSpecExprs(workQueue, e.Over)
-			if sep := e.DialectExtras().Separator; sep != nil {
+			if sep := e.extrasRO().Separator; sep != nil {
 				workQueue = append(workQueue, sep)
 			}
-			if e.DialectExtras().Keep != nil {
-				workQueue = appendOrderByExprs(workQueue, e.DialectExtras().Keep.OrderBy)
+			if e.extrasRO().Keep != nil {
+				workQueue = appendOrderByExprs(workQueue, e.extrasRO().Keep.OrderBy)
+			}
+			if e.Extras != nil {
+				for _, t := range e.Extras.Tail {
+					if t != nil {
+						workQueue = append(workQueue, t)
+					}
+				}
+				if e.Extras.Having != nil {
+					workQueue = append(workQueue, e.Extras.Having)
+				}
+				if e.Extras.Limit != nil {
+					workQueue = append(workQueue, e.Extras.Limit)
+				}
 			}
 			if mode == releaseAll {
 				// Keep Arguments/Parameters capacity; OrderBy, WithinGroup and
@@ -462,6 +475,12 @@ func putExpressionBounded(expr Expression, depth int, mode releaseMode, maxWork,
 			if e.Array != nil {
 				workQueue = append(workQueue, e.Array)
 			}
+			workQueue = append(workQueue, e.List...)
+
+		case *IsPredicateExpression:
+			if e.Expr != nil {
+				workQueue = append(workQueue, e.Expr)
+			}
 
 		case *TernaryExpression:
 			if e.Cond != nil {
@@ -496,6 +515,9 @@ func putExpressionBounded(expr Expression, depth int, mode releaseMode, maxWork,
 		case *CastExpression:
 			if e.Expr != nil {
 				workQueue = append(workQueue, e.Expr)
+			}
+			if e.Format != nil {
+				workQueue = append(workQueue, e.Format)
 			}
 			if mode == releaseAll {
 				*e = CastExpression{}
@@ -718,6 +740,9 @@ func putExpressionBounded(expr Expression, depth int, mode releaseMode, maxWork,
 			if e.Ilike != nil {
 				workQueue = append(workQueue, e.Ilike)
 			}
+			if e.ExceptPattern != nil {
+				workQueue = append(workQueue, e.ExceptPattern)
+			}
 			for _, r := range e.Replace {
 				if r != nil {
 					workQueue = append(workQueue, r)
@@ -728,11 +753,12 @@ func putExpressionBounded(expr Expression, depth int, mode releaseMode, maxWork,
 					workQueue = append(workQueue, a)
 				}
 			}
-			e.Star, e.Ilike = nil, nil
+			e.Star, e.Ilike, e.ExceptPattern = nil, nil, nil
 			clear(e.Replace)
 			e.Replace = e.Replace[:0]
 			clear(e.Apply)
 			e.Apply = e.Apply[:0]
+			e.ApplyBare = 0
 
 		case *ObjectLiteral:
 			for i := range e.Entries {
@@ -806,7 +832,7 @@ func putExpressionBounded(expr Expression, depth int, mode releaseMode, maxWork,
 	// ceil(total_nodes / MaxWorkQueueSize). MaxCleanupDepth = 100 bounds this
 	// at ~10_000_000 total nodes in an AST — far beyond any real SQL query.
 	if len(workQueue) > 0 {
-		atomic.AddUint64(&poolLeakCount, uint64(len(workQueue)))
+		poolLeakCount.Add(uint64(len(workQueue)))
 		if depth < maxDepth {
 			for _, remaining := range workQueue {
 				putExpressionBounded(remaining, depth+1, mode, maxWork, maxDepth)
@@ -823,6 +849,9 @@ func appendOrderByExprs(q []Expression, obs []OrderByExpression) []Expression {
 	for i := range obs {
 		if obs[i].Expression != nil {
 			q = append(q, obs[i].Expression)
+		}
+		if obs[i].Collate != nil {
+			q = append(q, obs[i].Collate)
 		}
 		if wf := obs[i].WithFill; wf != nil {
 			if wf.From != nil {
@@ -926,6 +955,45 @@ func GetTupleExpression() *TupleExpression {
 	te := tupleExprPool.Get().(*TupleExpression)
 	te.Expressions = te.Expressions[:0]
 	return te
+}
+
+// releaseDroppedExpression returns one expression the parser drew from a pool
+// and dropped on an error path to its pool, cleared as putExpressionImpl
+// clears it but without releasing its children (see astrelease.ReleaseDropped).
+// These are the expression types the parser draws (releaseDrawn mode).
+func releaseDroppedExpression(node any) {
+	switch e := node.(type) {
+	case *TupleExpression:
+		if e == nil {
+			return
+		}
+		exprs := e.Expressions
+		clear(exprs)
+		*e = TupleExpression{Expressions: exprs[:0]}
+		tupleExprPool.Put(e)
+	case *ArrayConstructorExpression:
+		if e == nil {
+			return
+		}
+		elems := e.Elements
+		clear(elems)
+		*e = ArrayConstructorExpression{Elements: elems[:0]}
+		arrayConstructorPool.Put(e)
+	case *ArraySubscriptExpression:
+		if e == nil {
+			return
+		}
+		indices := e.Indices
+		clear(indices)
+		*e = ArraySubscriptExpression{Indices: indices[:0]}
+		arraySubscriptExprPool.Put(e)
+	case *ArraySliceExpression:
+		if e == nil {
+			return
+		}
+		*e = ArraySliceExpression{}
+		arraySliceExprPool.Put(e)
+	}
 }
 
 // PutTupleExpression returns a TupleExpression to the pool

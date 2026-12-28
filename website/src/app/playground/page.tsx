@@ -9,7 +9,7 @@ import { PROJECT } from '@/data/metrics';
 export const metadata: Metadata = pageMeta({
   title: 'SQL Playground',
   description:
-    'Try GoSQLX in your browser: paste SQL to parse it into an AST, format, lint and analyze it across dialects, with no install and no server round trip.',
+    'Try GoSQLX in your browser: parse SQL into an AST, format, lint and analyze it, or transpile it between dialects, with no install and no server round trip.',
   path: '/playground/',
 });
 
@@ -38,13 +38,8 @@ export default function PlaygroundPage() {
   return (
     <>
       <JsonLd data={jsonLd} />
-      {/* Preload WASM binary to start download before JS hydration */}
-      <link
-        rel="preload"
-        href="/wasm/gosqlx.wasm"
-        as="fetch"
-        crossOrigin="anonymous"
-      />
+      {/* Let useWasm start the download on mount. A preload here also runs
+          when another page prefetches this route. */}
       <ServiceWorkerRegister />
       <div className="border-b border-border bg-bg-raised">
        <div className="mx-auto max-w-7xl px-4 sm:px-6 lg:px-8 py-3">
@@ -52,10 +47,11 @@ export default function PlaygroundPage() {
           Online Go SQL Parser Playground
         </h1>
         <p className="mt-1 max-w-3xl text-sm text-fg-muted">
-          Parse, format, lint, and analyze SQL right in your browser with
-          GoSQLX compiled to WebAssembly. Pick a dialect (PostgreSQL, MySQL,
-          SQL Server, Oracle, SQLite, Snowflake, ClickHouse), paste a query, and
-          inspect the tokens and AST. Nothing leaves your machine.
+          Parse, format, lint, analyze and transpile SQL right in your browser
+          with GoSQLX compiled to WebAssembly. Pick a dialect (PostgreSQL, MySQL,
+          MariaDB, SQL Server, Oracle, SQLite, Snowflake, ClickHouse), paste a query, and
+          inspect the tokens and AST, or convert it to another dialect. Nothing
+          leaves your machine.
         </p>
         <noscript>
           <p className="mt-2 text-sm text-warn">

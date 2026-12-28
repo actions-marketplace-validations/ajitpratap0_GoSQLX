@@ -12,6 +12,9 @@ on:
   pull_request:
     paths:
       - 'action.yml'
+  # Nightly, including macOS, which pull requests and pushes skip.
+  schedule:
+    - cron: '13 4 * * *'
   workflow_dispatch:
 
 permissions:
@@ -23,11 +26,13 @@ jobs:
     runs-on: ${{ matrix.os }}
     strategy:
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        # macOS runs nightly only: GitHub often has no arm64 macOS runner free and cancels the
+        # job ("not acquired by Runner of type hosted"), which turned commits on main red.
+        os: ${{ fromJSON((github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && '["ubuntu-latest","macos-latest"]' || '["ubuntu-latest"]') }}
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Create test SQL files
         shell: bash
@@ -87,7 +92,7 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Create invalid SQL files
         run: |
@@ -121,7 +126,7 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Create unformatted SQL
         run: |
@@ -159,7 +164,7 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Create dialect-specific SQL
         run: |
@@ -179,7 +184,7 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Test with no matching files
         uses: ./
@@ -200,7 +205,7 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Generate test files
         run: |
@@ -248,7 +253,7 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Create test SQL
         run: |
@@ -262,6 +267,64 @@ jobs:
           strict: true
           validate: true
 
+  test-lint-severity:
+    name: Test Lint Severity
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Create lint fixtures
+        run: |
+          mkdir -p test-action/lint
+          # Lower-case keywords: L007 (keyword case) is a warning, no errors.
+          printf 'select id from users\n' > test-action/lint/warn.sql
+          # L011 is an error only in the full profile.
+          printf 'DELETE FROM users\n' > test-action/lint/delete.sql
+
+      - name: Lint with severity error (should pass)
+        uses: ./
+        with:
+          files: 'test-action/lint/**/*.sql'
+          validate: false
+          lint: true
+          severity: error
+
+      - name: Check full profile in advisory mode
+        uses: ./
+        id: lint-full
+        with:
+          files: 'test-action/lint/**/*.sql'
+          validate: false
+          lint: true
+          lint-profile: full
+          severity: error
+          fail-on-error: false
+
+      - name: Verify only the unsafe DELETE failed lint
+        env:
+          FAILED: ${{ steps.lint-full.outputs.lint-failed-files }}
+        run: test "$FAILED" = 1
+
+      - name: Lint with severity warning (should fail)
+        uses: ./
+        id: lint-warning
+        continue-on-error: true
+        with:
+          files: 'test-action/lint/**/*.sql'
+          validate: false
+          lint: true
+          severity: warning
+
+      - name: Verify the warning threshold failed
+        run: |
+          if [ "${{ steps.lint-warning.outcome }}" != "failure" ]; then
+            echo "ERROR: Expected severity=warning to fail on a warning-only file"
+            exit 1
+          fi
+          echo "✅ Lint severity test passed"
+
   summary:
     name: Test Summary
     needs:
@@ -272,6 +335,7 @@ jobs:
       - test-no-files
       - test-performance
       - test-strict-mode
+      - test-lint-severity
     runs-on: ubuntu-latest
     if: always()
 
@@ -289,6 +353,7 @@ jobs:
           echo "| No Files | ${{ needs.test-no-files.result == 'success' && '✅' || '❌' }} |" >> $GITHUB_STEP_SUMMARY
           echo "| Performance | ${{ needs.test-performance.result == 'success' && '✅' || '❌' }} |" >> $GITHUB_STEP_SUMMARY
           echo "| Strict Mode | ${{ needs.test-strict-mode.result == 'success' && '✅' || '❌' }} |" >> $GITHUB_STEP_SUMMARY
+          echo "| Lint Severity | ${{ needs.test-lint-severity.result == 'success' && '✅' || '❌' }} |" >> $GITHUB_STEP_SUMMARY
 
           # Check if any test failed
           if [[ "${{ needs.test-valid-sql.result }}" == "failure" ]] || \
@@ -297,7 +362,8 @@ jobs:
              [[ "${{ needs.test-dialects.result }}" == "failure" ]] || \
              [[ "${{ needs.test-no-files.result }}" == "failure" ]] || \
              [[ "${{ needs.test-performance.result }}" == "failure" ]] || \
-             [[ "${{ needs.test-strict-mode.result }}" == "failure" ]]; then
+             [[ "${{ needs.test-strict-mode.result }}" == "failure" ]] || \
+             [[ "${{ needs.test-lint-severity.result }}" == "failure" ]]; then
             echo "" >> $GITHUB_STEP_SUMMARY
             echo "❌ **Some tests failed**" >> $GITHUB_STEP_SUMMARY
             exit 1

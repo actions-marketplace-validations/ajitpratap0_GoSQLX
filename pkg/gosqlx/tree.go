@@ -19,6 +19,8 @@ import (
 	"errors"
 	"fmt"
 
+	"github.com/ajitpratap0/GoSQLX/internal/emptyinput"
+	"github.com/ajitpratap0/GoSQLX/internal/scratchparse"
 	"github.com/ajitpratap0/GoSQLX/internal/tokscratch"
 	"github.com/ajitpratap0/GoSQLX/pkg/formatter"
 	"github.com/ajitpratap0/GoSQLX/pkg/models"
@@ -139,12 +141,16 @@ func (t *Tree) Functions() []string {
 // faster and guaranteed to match the parsed structure.
 //
 // Pass zero or more FormatOption values to customize indent width and keyword
-// casing; see WithIndent and WithUppercaseKeywords.
+// casing; see WithIndent and WithUppercaseKeywords. It returns an empty string
+// on rendering errors; use FormatChecked to handle errors.
 func (t *Tree) Format(opts ...FormatOption) string {
-	if t == nil || t.ast == nil {
-		return ""
-	}
-	return FormatAST(t.ast, opts...)
+	out, _ := t.FormatChecked(opts...)
+	return out
+}
+
+// FormatChecked is Format with semantic rendering errors returned to the caller.
+func (t *Tree) FormatChecked(opts ...FormatOption) (string, error) {
+	return FormatTreeChecked(t, opts...)
 }
 
 // Release returns any pooled resources associated with the tree. It is
@@ -309,9 +315,11 @@ func ParseTree(ctx context.Context, sql string, opts ...Option) (*Tree, error) {
 func parseWithConfig(ctx context.Context, sql string, cfg parseOptions) (*ast.AST, error) {
 	// Validate the dialect up front so we return a well-typed sentinel rather
 	// than a free-form error from deeper layers.
-	if cfg.dialect != "" && !keywords.IsValidDialect(cfg.dialect) {
+	d, err := keywords.ResolveDialect(cfg.dialect)
+	if err != nil {
 		return nil, fmt.Errorf("%w: %q", ErrUnsupportedDialect, cfg.dialect)
 	}
+	cfg.dialect = string(d)
 
 	// PutTokenizer restores the default dialect, so a dialect configured here
 	// never leaks to a later pool user.
@@ -325,7 +333,7 @@ func parseWithConfig(ctx context.Context, sql string, cfg parseOptions) (*ast.AS
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return nil, wrapContextErr(ctxErr)
 		}
-		return nil, fmt.Errorf("%w: %w", ErrTokenize, tokErr)
+		return nil, newWrap(ErrTokenize, tokErr)
 	}
 
 	p := parser.GetParser()
@@ -346,7 +354,7 @@ func parseWithConfig(ctx context.Context, sql string, cfg parseOptions) (*ast.AS
 			// Join all diagnostics but surface them under ErrSyntax so
 			// errors.Is(err, ErrSyntax) still matches.
 			joined := errors.Join(errs...)
-			return &ast.AST{Statements: stmts}, fmt.Errorf("%w: %w", ErrSyntax, joined)
+			return &ast.AST{Statements: stmts}, newWrap(ErrSyntax, joined)
 		}
 		recovered := &ast.AST{Statements: stmts}
 		if cfg.comments {
@@ -355,12 +363,19 @@ func parseWithConfig(ctx context.Context, sql string, cfg parseOptions) (*ast.AS
 		return recovered, nil
 	}
 
-	astNode, err := p.ParseContextFromModelTokens(ctx, tokens)
+	astNode, err := scratchparse.ParseContext(ctx, p, tokens)
 	if err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return nil, wrapContextErr(ctxErr)
 		}
-		return nil, fmt.Errorf("%w: %w", ErrSyntax, err)
+		if !emptyinput.HasStatementTokens(tokens, tkz.Comments) {
+			astNode = ast.NewAST()
+			if cfg.comments {
+				attachComments(astNode, tkz.Comments)
+			}
+			return astNode, nil
+		}
+		return nil, newWrap(ErrSyntax, err)
 	}
 	if cfg.comments {
 		attachComments(astNode, tkz.Comments)
@@ -384,7 +399,7 @@ func wrapContextErr(err error) error {
 	if err == nil {
 		return nil
 	}
-	return fmt.Errorf("%w: %w", ErrTimeout, err)
+	return newWrap(ErrTimeout, err)
 }
 
 // ─── Format options on the new top-level API ──────────────────────────────
@@ -471,22 +486,36 @@ func applyFormatOptions(cfg formatOptions, opts []FormatOption) formatOptions {
 
 // FormatTree renders a Tree back to SQL text using the AST-based formatter.
 // It does not re-tokenize or re-parse; if you already have a Tree, prefer
-// this over the top-level Format(sql, opts) function.
+// this over the top-level Format(sql, opts) function. It returns an empty string
+// on rendering errors; use FormatTreeChecked to handle errors.
 func FormatTree(t *Tree, opts ...FormatOption) string {
-	if t == nil || t.ast == nil {
-		return ""
+	out, _ := FormatTreeChecked(t, opts...)
+	return out
+}
+
+// FormatTreeChecked is FormatTree with semantic rendering errors returned to the caller.
+func FormatTreeChecked(t *Tree, opts ...FormatOption) (string, error) {
+	if t == nil {
+		return "", nil
 	}
-	return FormatAST(t.ast, opts...)
+	return FormatASTChecked(t.ast, opts...)
 }
 
 // FormatAST renders a raw *ast.AST back to SQL text. This is the escape-hatch
 // equivalent of FormatTree for callers that hold the underlying AST directly
 // (e.g., from the low-level parser API). Internally it delegates to
-// pkg/formatter.FormatAST — it does not re-parse.
+// pkg/formatter.FormatAST — it does not re-parse. It returns an empty string
+// on rendering errors; use FormatASTChecked to handle errors.
 func FormatAST(a *ast.AST, opts ...FormatOption) string {
+	out, _ := FormatASTChecked(a, opts...)
+	return out
+}
+
+// FormatASTChecked is FormatAST with semantic rendering errors returned to the caller.
+func FormatASTChecked(a *ast.AST, opts ...FormatOption) (string, error) {
 	if a == nil {
-		return ""
+		return "", nil
 	}
 	astOpts := buildASTFormatOptions(opts)
-	return formatter.FormatAST(a, astOpts)
+	return formatter.FormatASTChecked(a, astOpts)
 }

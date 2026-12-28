@@ -287,6 +287,12 @@
 //
 // # Version History
 //
+// v1.20.0: Typed SQL Server statements, quoted names that contain dots, faster parsing and linting, Go 1.27.5 minimum
+// v1.19.0: Go 1.27 minimum, typed T-SQL BEGIN...END and TRY...CATCH, one lint verdict on every surface, fingerprint v3 folding
+// v1.18.2: SQL Server cursor, BREAK/CONTINUE, GOTO and label parsing; Go 1.26.12 builds
+// v1.18.1: Cache-line-aligned pools, MCP server container image, new project mark
+// v1.18.0: Performance overhaul, fingerprint v2, parser and dialect fixes
+// v1.17.0: Real-world dialect corpus, dialect-faithful round trips, security scanner and LSP hardening, faster Transpile
 // v1.16.0: Performance audit, SQL highlighting, dialect-aware LSP, Claude Code plugin and ChatGPT app, pygosqlx on PyPI
 // v1.15.0: ParseTree opaque Tree API, typed walkers
 // v1.14.0: Dialect-aware transforms, Snowflake and ClickHouse coverage, schema introspection

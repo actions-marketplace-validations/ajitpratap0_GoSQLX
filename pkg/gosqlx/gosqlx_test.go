@@ -15,8 +15,14 @@
 package gosqlx
 
 import (
+	"errors"
 	"strings"
 	"testing"
+
+	goerrors "github.com/ajitpratap0/GoSQLX/pkg/errors"
+	"github.com/ajitpratap0/GoSQLX/pkg/fingerprint"
+	"github.com/ajitpratap0/GoSQLX/pkg/sql/keywords"
+	"github.com/ajitpratap0/GoSQLX/pkg/sql/parser"
 )
 
 func TestParse(t *testing.T) {
@@ -73,11 +79,6 @@ func TestParse(t *testing.T) {
 		{
 			name:    "invalid SQL - unclosed quote",
 			sql:     "SELECT * FROM users WHERE name = 'unclosed",
-			wantErr: true,
-		},
-		{
-			name:    "empty string",
-			sql:     "",
 			wantErr: true,
 		},
 	}
@@ -156,6 +157,120 @@ func TestValidate(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestValidateBlankInputErrorContract(t *testing.T) {
+	tests := []struct {
+		name      string
+		sql       string
+		wantCode  goerrors.ErrorCode
+		wantCause string
+	}{
+		// Empty, ASCII-space and BOM-only input holds no statements and is
+		// valid (TestNoStatementInputIsValidEverywhere); whitespace the
+		// tokenizer rejects is still an error.
+		{name: "vertical tab", sql: "\v", wantCode: goerrors.ErrCodeInvalidSyntax, wantCause: "E1001"},
+		{name: "form feed", sql: "\f", wantCode: goerrors.ErrCodeInvalidSyntax, wantCause: "E1001"},
+		{name: "no-break space", sql: "\u00a0", wantCode: goerrors.ErrCodeInvalidSyntax, wantCause: "E1001"},
+		{name: "em space", sql: "\u2003", wantCode: goerrors.ErrCodeInvalidSyntax, wantCause: "E1001"},
+		{name: "next line", sql: "\u0085", wantCode: goerrors.ErrCodeInvalidSyntax, wantCause: "E1001"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			err := Validate(tt.sql)
+			if err == nil {
+				t.Fatal("Validate() unexpectedly accepted blank input")
+			}
+			if !errors.Is(err, ErrSyntax) {
+				t.Errorf("Validate() error = %v, want ErrSyntax", err)
+			}
+			if !hasStructuredCode(err, tt.wantCode) {
+				t.Errorf("Validate() error = %v, want structured code %s", err, tt.wantCode)
+			}
+			if tt.wantCause != "" && !strings.Contains(err.Error(), tt.wantCause) {
+				t.Errorf("Validate() error = %v, want nested cause %s", err, tt.wantCause)
+			}
+		})
+	}
+}
+
+func TestValidateCommentOnlyInputIsValid(t *testing.T) {
+	for _, sql := range []string{"-- c", "/* x */"} {
+		t.Run(sql, func(t *testing.T) {
+			if err := Validate(sql); err != nil {
+				t.Errorf("Validate(%q) = %v, want nil (no statements)", sql, err)
+			}
+		})
+	}
+}
+
+func TestParserValidateStringAndBytesBlankInputParity(t *testing.T) {
+	inputs := []struct {
+		sql      string
+		wantCode goerrors.ErrorCode
+	}{
+		{sql: "", wantCode: goerrors.ErrCodeIncompleteStatement},
+		{sql: " \t\r\n", wantCode: goerrors.ErrCodeIncompleteStatement},
+		{sql: "\uFEFF", wantCode: goerrors.ErrCodeIncompleteStatement},
+		{sql: "\v", wantCode: goerrors.ErrCodeInvalidSyntax},
+		{sql: "\f", wantCode: goerrors.ErrCodeInvalidSyntax},
+		{sql: "\u00a0", wantCode: goerrors.ErrCodeInvalidSyntax},
+		{sql: "\u2003", wantCode: goerrors.ErrCodeInvalidSyntax},
+		{sql: "\u0085", wantCode: goerrors.ErrCodeInvalidSyntax},
+	}
+	for _, tt := range inputs {
+		t.Run(tt.sql, func(t *testing.T) {
+			stringErr, bytesErr := parser.Validate(tt.sql), parser.ValidateBytes([]byte(tt.sql))
+			if stringErr == nil || bytesErr == nil {
+				t.Fatalf("blank input must be rejected: string=%v bytes=%v", stringErr, bytesErr)
+			}
+			if stringErr.Error() != bytesErr.Error() {
+				t.Errorf("Validate string/bytes differ: string=%v bytes=%v", stringErr, bytesErr)
+			}
+			if !hasStructuredCode(stringErr, tt.wantCode) {
+				t.Errorf("Validate error = %v, want code %s", stringErr, tt.wantCode)
+			}
+			if tt.wantCode == goerrors.ErrCodeInvalidSyntax && !hasStructuredCode(stringErr, goerrors.ErrCodeUnexpectedChar) {
+				t.Errorf("Validate error = %v, want nested tokenizer code %s", stringErr, goerrors.ErrCodeUnexpectedChar)
+			}
+
+			dialectStringErr := parser.ValidateWithDialect(tt.sql, keywords.DialectPostgreSQL)
+			dialectBytesErr := parser.ValidateBytesWithDialect([]byte(tt.sql), keywords.DialectPostgreSQL)
+			if dialectStringErr == nil || dialectBytesErr == nil {
+				t.Fatalf("dialect blank input must be rejected: string=%v bytes=%v", dialectStringErr, dialectBytesErr)
+			}
+			if dialectStringErr.Error() != dialectBytesErr.Error() {
+				t.Errorf("ValidateWithDialect string/bytes differ: string=%v bytes=%v", dialectStringErr, dialectBytesErr)
+			}
+			if !hasStructuredCode(dialectStringErr, tt.wantCode) {
+				t.Errorf("ValidateWithDialect error = %v, want code %s", dialectStringErr, tt.wantCode)
+			}
+			if tt.wantCode == goerrors.ErrCodeInvalidSyntax && !hasStructuredCode(dialectStringErr, goerrors.ErrCodeUnexpectedChar) {
+				t.Errorf("ValidateWithDialect error = %v, want nested tokenizer code %s", dialectStringErr, goerrors.ErrCodeUnexpectedChar)
+			}
+		})
+	}
+}
+
+func hasStructuredCode(err error, want goerrors.ErrorCode) bool {
+	if err == nil {
+		return false
+	}
+	if structured, ok := err.(*goerrors.Error); ok {
+		return structured.Code == want || hasStructuredCode(structured.Cause, want)
+	}
+	if multi, ok := err.(interface{ Unwrap() []error }); ok {
+		for _, cause := range multi.Unwrap() {
+			if hasStructuredCode(cause, want) {
+				return true
+			}
+		}
+		return false
+	}
+	if wrapped, ok := err.(interface{ Unwrap() error }); ok {
+		return hasStructuredCode(wrapped.Unwrap(), want)
+	}
+	return false
 }
 
 func TestParseBytes(t *testing.T) {
@@ -505,12 +620,6 @@ func TestFormat(t *testing.T) {
 			options: DefaultFormatOptions(),
 			wantErr: true,
 		},
-		{
-			name:    "empty SQL",
-			sql:     "",
-			options: DefaultFormatOptions(),
-			wantErr: true,
-		},
 	}
 
 	for _, tt := range tests {
@@ -615,7 +724,7 @@ func TestGosqlx_Normalize_PreservesPlaceholder(t *testing.T) {
 }
 
 func TestGosqlx_Fingerprint_CrossVersion(t *testing.T) {
-	fp, err := Fingerprint("SELECT 1")
+	fp, err := fingerprint.FingerprintWithOptions("SELECT 1", fingerprint.Options{Mode: fingerprint.ModeLegacy})
 	if err != nil {
 		t.Fatalf("Fingerprint() error: %v", err)
 	}
@@ -639,8 +748,69 @@ func TestGosqlx_Fingerprint_SameStructureDifferentLiterals(t *testing.T) {
 }
 
 func TestGosqlx_Fingerprint_InvalidSQL_ReturnsError(t *testing.T) {
-	_, err := Fingerprint("NOT VALID SQL @@##")
+	_, err := fingerprint.FingerprintWithOptions("NOT VALID SQL @@##", fingerprint.Options{Mode: fingerprint.ModeLegacy})
 	if err == nil {
 		t.Error("Fingerprint() should return error for invalid SQL")
+	}
+}
+
+func TestGosqlx_Fingerprint_V2(t *testing.T) {
+	fp, err := Fingerprint("SELECT 1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(fp) != 67 || !strings.HasPrefix(fp, "v2:") {
+		t.Fatalf("expected 67-char v2 fingerprint, got %q", fp)
+	}
+}
+func TestGosqlx_Normalize_V2SyntaxAndTokenErrors(t *testing.T) {
+	for _, tc := range []struct {
+		sql       string
+		wantError bool
+	}{{"SELECT FROM WHERE", false}, {"SELECT 'unterminated", true}, {"", true}} {
+		t.Run(tc.sql, func(t *testing.T) {
+			_, err := Normalize(tc.sql)
+			if (err != nil) != tc.wantError {
+				t.Fatalf("Normalize() error = %v, want error %v", err, tc.wantError)
+			}
+		})
+	}
+}
+
+func TestGosqlx_NormalizeFingerprint_Dialect(t *testing.T) {
+	got, err := Normalize("SELECT `a` FROM t WHERE x = \"s\"", WithDialect("mysql"))
+	if err != nil || got != "SELECT a FROM t WHERE x = ?" {
+		t.Fatalf("Normalize(mysql) = %q, %v", got, err)
+	}
+	a, err1 := Fingerprint(`SELECT 'it\'s' FROM t`, WithDialect("snowflake"))
+	b, err2 := Fingerprint(`SELECT 'x' FROM t`, WithDialect("snowflake"))
+	if err1 != nil || err2 != nil || a != b {
+		t.Errorf("snowflake fingerprints differ: %q %q %v %v", a, b, err1, err2)
+	}
+	n, err := Normalize("SELECT [a b] FROM t WHERE x = 1", WithDialect("sqlserver"))
+	if err != nil || n != "SELECT [a b] FROM t WHERE x = ?" {
+		t.Errorf("Normalize(sqlserver) = %q, %v", n, err)
+	}
+}
+
+func TestGosqlx_NormalizeFingerprint_Folding(t *testing.T) {
+	n, err := Normalize("SELECT a FROM t WHERE x = $1 AND y = -1", WithFingerprintFolding())
+	if err != nil || n != "SELECT a FROM t WHERE x = ? AND y = ?" {
+		t.Fatalf("Normalize(folding) = %q, %v", n, err)
+	}
+	if n, err := Normalize("SELECT a FROM t WHERE x = $1 AND y = -1"); err != nil || n != "SELECT a FROM t WHERE x = $1 AND y = -?" {
+		t.Fatalf("Normalize() = %q, %v; the default must not fold", n, err)
+	}
+	a, err1 := Fingerprint("SELECT * FROM users WHERE id = :1", WithDialect("oracle"), WithFingerprintFolding())
+	b, err2 := Fingerprint("SELECT * FROM users WHERE id = ?", WithFingerprintFolding(), WithDialect("oracle"))
+	if err1 != nil || err2 != nil || a != b || fingerprint.VersionOf(a) != fingerprint.VersionFolded {
+		t.Fatalf("folded fingerprints = %q %q (%v %v), want one v3 value", a, b, err1, err2)
+	}
+	want, err := fingerprint.FingerprintWithOptions("SELECT * FROM users WHERE id = :1", fingerprint.Options{Mode: fingerprint.ModeFolded, Dialect: keywords.DialectOracle})
+	if err != nil || a != want {
+		t.Fatalf("Fingerprint = %q, want fingerprint package value %q (%v)", a, want, err)
+	}
+	if d, _ := Fingerprint("SELECT * FROM users WHERE id = :1", WithDialect("oracle")); d == a || fingerprint.VersionOf(d) != fingerprint.Version {
+		t.Fatalf("default Fingerprint = %q, want an unfolded v2 value", d)
 	}
 }

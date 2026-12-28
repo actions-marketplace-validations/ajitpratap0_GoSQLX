@@ -71,7 +71,7 @@ func (p *Parser) renderCurrentIdent() string {
 // as is.
 func (p *Parser) renderPivotValue() string {
 	if p.isStringLiteral() {
-		return p.newStringLiteral(p.currentToken.Token.Value).SQL()
+		return p.newStringLiteralFrom(p.currentToken.Token.Value, p.currentPos+1).SQL()
 	}
 	return p.renderCurrentIdent()
 }
@@ -82,14 +82,14 @@ func (p *Parser) renderPivotValue() string {
 func (p *Parser) parsePivotAlias(ref *ast.TableReference) {
 	if p.isType(models.TokenTypeAs) {
 		p.advance() // consume AS
-		if p.isIdentifier() {
+		if p.isIdentifier() && !p.isReservedTopName() {
 			ref.Alias = p.currentToken.Token.Value
 			ref.AliasQuote = p.currentNameQuote()
 			p.advance()
 		}
 		return
 	}
-	if p.isIdentifier() {
+	if p.isIdentifier() && !p.isReservedTopName() {
 		ref.Alias = p.currentToken.Token.Value
 		ref.AliasQuote = p.currentNameQuote()
 		p.advance()
@@ -268,6 +268,9 @@ func (p *Parser) parsePivotClause() (*ast.PivotClause, error) {
 		return nil, p.expectedError(") to close PIVOT IN list")
 	}
 	p.advance() // close IN list )
+	if err := p.parsePivotDefault(clause); err != nil {
+		return nil, err
+	}
 
 	if !p.isType(models.TokenTypeRParen) {
 		return nil, p.expectedError(") to close PIVOT clause")

@@ -14,63 +14,116 @@
 
 package security
 
-import (
-	"regexp"
-	"strings"
-)
+import "strings"
 
-// dollarQuotePattern matches PostgreSQL dollar-quoted strings: $$...$$ or $tag$...$tag$
-// Tags must be valid identifiers (letters, digits, underscore; cannot start with digit).
-var dollarQuotePattern = regexp.MustCompile(`\$([A-Za-z_][A-Za-z0-9_]*)?\$`)
+// dollarLane is one dialect interpretation simulated by stripDollarQuotedStrings.
+type dollarLane struct {
+	lex                             sqlLexState
+	escapes, nested, hash, brackets bool
+}
 
-// stripDollarQuotedStrings replaces the content of dollar-quoted strings with empty
-// strings (preserving the delimiters) so that injection patterns inside string literals
-// don't cause false positives, and injection patterns that use dollar-quoting to evade
-// detection are neutralized.
+// stripDollarQuotedStrings blanks (replaces with spaces, keeping line breaks and
+// length) the bodies of PostgreSQL ($$ and $tag$) and
+// Snowflake ($$) quotes outside strings, identifiers and comments. Ambiguous
+// escapes, block nesting and bracket identifiers must permit an opener in every
+// interpretation before text
+// is hidden. ScanSQL has no dialect: MySQL can use $x$ as an identifier, so a
+// MySQL-only payload of that shape is still stripped.
+//
+// The interpretations are the cross product of escapes, nesting, bracket
+// identifiers, hash comments and PostgreSQL E-string-only escapes. Only the
+// distinct ones are simulated (see lexModes): a dimension the input cannot
+// trigger leaves every state equal to the state without it, so the AND over
+// code() is the same as over the full product.
 func stripDollarQuotedStrings(sql string) string {
-	// Every dollar-quote starts with '$'; skip the regex on the common path.
-	if strings.IndexByte(sql, '$') < 0 {
+	last := lastDollarOpener(sql)
+	if last < 0 {
 		return sql
 	}
-
-	// Find all potential opening dollar-quote tags
-	matches := dollarQuotePattern.FindAllStringIndex(sql, -1)
-	if len(matches) == 0 {
+	var lanes [32]dollarLane
+	n := 0
+	for mode := range lexModes(lexDimensions(sql, dimEscapes|dimBrackets|dimHash|dimEOnly|dimNested)) {
+		lanes[n] = dollarLane{
+			lex:      sqlLexState{eOnly: mode&dimEOnly != 0},
+			escapes:  mode&dimEscapes != 0,
+			nested:   mode&dimNested != 0,
+			hash:     mode&dimHash != 0,
+			brackets: mode&dimBrackets != 0,
+		}
+		n++
+	}
+	active := lanes[:n]
+	var out strings.Builder
+	start := 0
+	// pending is set while some lane still has to consume the second byte of a
+	// pair (skip); otherwise a byte outside lexSensitive changes no lane.
+	pending := false
+	// No byte after the last possible opener can start a strip.
+	for i := 0; i <= last; i++ {
+		c := sql[i]
+		if !pending && !lexSensitive[c] {
+			continue
+		}
+		if c == '$' && (i == 0 || !identifierByte(sql[i-1])) && allCode(active) {
+			if end := dollarTagEnd(sql, i); end != 0 {
+				tag := sql[i:end]
+				closeAt := strings.Index(sql[end:], tag)
+				if closeAt < 0 {
+					break
+				}
+				if start == 0 {
+					out.Grow(len(sql))
+				}
+				out.WriteString(sql[start:end])
+				writeBlank(&out, sql[end:end+closeAt])
+				out.WriteString(tag)
+				i = end + closeAt + len(tag) - 1
+				start = i + 1
+				for j := range active {
+					active[j].lex = sqlLexState{eOnly: active[j].lex.eOnly}
+				}
+				pending = false
+				continue
+			}
+		}
+		pending = false
+		for j := range active {
+			l := &active[j]
+			l.lex.step(sql, i, l.escapes, l.nested, l.hash, l.brackets)
+			pending = pending || l.lex.skip
+		}
+	}
+	if start == 0 {
 		return sql
 	}
+	out.WriteString(sql[start:])
+	return out.String()
+}
 
-	var result strings.Builder
-	result.Grow(len(sql))
-	pos := 0
-
-	for pos < len(sql) {
-		// Find next dollar-quote opening from current position
-		loc := dollarQuotePattern.FindStringIndex(sql[pos:])
-		if loc == nil {
-			result.WriteString(sql[pos:])
-			break
+func allCode(lanes []dollarLane) bool {
+	for j := range lanes {
+		if !lanes[j].lex.code() {
+			return false
 		}
-
-		// Write everything before this match
-		openStart := pos + loc[0]
-		openEnd := pos + loc[1]
-		result.WriteString(sql[pos:openStart])
-
-		openTag := sql[openStart:openEnd]
-
-		// Find the matching closing tag
-		closeIdx := strings.Index(sql[openEnd:], openTag)
-		if closeIdx == -1 {
-			// No closing tag - write the rest as-is (unterminated)
-			result.WriteString(sql[openStart:])
-			break
-		}
-
-		// Write opening tag, skip content, write closing tag
-		result.WriteString(openTag)
-		result.WriteString(openTag)
-		pos = openEnd + closeIdx + len(openTag)
 	}
+	return true
+}
 
-	return result.String()
+// lastDollarOpener returns the offset of the last '$' that could open a dollar
+// quote (the opener condition stripDollarQuotedStrings uses), or -1. With none,
+// the lexer can never strip anything and is skipped. It walks forward with
+// IndexByte, which is vectorized; LastIndexByte is a byte loop.
+func lastDollarOpener(sql string) int {
+	last := -1
+	for i := strings.IndexByte(sql, '$'); i >= 0; {
+		if (i == 0 || !identifierByte(sql[i-1])) && dollarTagEnd(sql, i) != 0 {
+			last = i
+		}
+		j := strings.IndexByte(sql[i+1:], '$')
+		if j < 0 {
+			break
+		}
+		i += 1 + j
+	}
+	return last
 }

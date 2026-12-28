@@ -21,6 +21,7 @@ package parser
 
 import (
 	"fmt"
+	"strings"
 
 	goerrors "github.com/ajitpratap0/GoSQLX/pkg/errors"
 	"github.com/ajitpratap0/GoSQLX/pkg/models"
@@ -155,6 +156,9 @@ func (p *Parser) isDMLOutputKeywordAt() bool {
 // isDMLTargetAlias reports whether the current token is a bare alias after
 // an UPDATE/DELETE target name rather than the clause that follows it.
 func (p *Parser) isDMLTargetAlias() bool {
+	if p.isReservedTopName() {
+		return false
+	}
 	t := p.currentToken.Token.Type
 	return (t == models.TokenTypeIdentifier || t == models.TokenTypeDoubleQuotedString) && p.isDMLTargetAliasAt()
 }
@@ -175,22 +179,39 @@ func (p *Parser) parseDMLTargetRef() (ast.TableReference, error) {
 		return p.parseFromTableReference()
 	}
 	var ref ast.TableReference
-	err := p.parseDMLTargetName(&ref.Name, &ref.NameQuote, &ref.Alias, &ref.AliasQuote)
+	var dots ast.NameDots
+	err := p.parseDMLTargetName(&ref.Name, &ref.NameQuote, &ref.Alias, &ref.AliasQuote, nil, &dots)
+	if dots != 0 {
+		ref.SetNameDots(dots)
+	}
 	return ref, err
 }
 
 // parseDMLTargetName parses a plain UPDATE/DELETE target: a possibly
 // qualified table name with an optional alias. The alias is set only after
-// the name parsed; on an error after AS only the name is set.
-func (p *Parser) parseDMLTargetName(name *string, nameQuote *ast.NameQuote, alias *string, aliasQuote *ast.NameQuote) error {
+// the name parsed; on an error after AS only the name is set. When portion
+// is not nil, a MariaDB FOR PORTION OF clause between the name and the alias
+// is parsed into it.
+func (p *Parser) parseDMLTargetName(name *string, nameQuote *ast.NameQuote, alias *string, aliasQuote *ast.NameQuote, portion **ast.ForPortionOf, dots *ast.NameDots) error {
+	from, noted := p.currentPos, p.hasLostDelimiter
 	n, q, err := p.parseTableNameQuoted()
 	if err != nil {
 		return p.qualifiedNameError(err, "table name")
 	}
+	if p.hasLostDelimiter != noted {
+		*dots = p.recoverNameDots(from)
+	}
 	*name, *nameQuote = n, q
+	if portion != nil && p.isMariaDB() && p.isType(models.TokenTypeFor) && p.peekValueIs(1, "PORTION") {
+		po, err := p.parseForPortionOf()
+		if err != nil {
+			return err
+		}
+		*portion = po
+	}
 	if p.isType(models.TokenTypeAs) {
 		p.advance() // Consume AS
-		if !p.isIdentifier() {
+		if !p.isIdentifier() || p.isReservedTopName() {
 			return p.expectedError("alias after AS")
 		}
 		*alias, *aliasQuote = p.currentToken.Token.Value, p.currentNameQuote()
@@ -202,10 +223,43 @@ func (p *Parser) parseDMLTargetName(name *string, nameQuote *ast.NameQuote, alia
 	return nil
 }
 
+// parseForPortionOf parses the MariaDB "FOR PORTION OF period FROM x TO y"
+// of UPDATE and DELETE; the current token is FOR.
+func (p *Parser) parseForPortionOf() (*ast.ForPortionOf, error) {
+	p.advance() // Consume FOR
+	p.advance() // Consume PORTION
+	if !p.isUnquotedWord("OF") {
+		return nil, p.expectedError("OF after PORTION")
+	}
+	p.advance() // Consume OF
+	if !p.isIdentifier() && !p.isNonReservedKeyword() {
+		return nil, p.expectedError("period name")
+	}
+	po := &ast.ForPortionOf{Period: p.currentToken.Token.Value, PeriodQuote: p.currentNameQuote()}
+	p.advance()
+	if !p.isType(models.TokenTypeFrom) {
+		return nil, p.expectedError("FROM")
+	}
+	p.advance() // Consume FROM
+	var err error
+	if po.From, err = p.parseExpression(); err != nil {
+		return nil, err
+	}
+	if !p.isUnquotedWord("TO") {
+		return nil, p.expectedError("TO")
+	}
+	p.advance() // Consume TO
+	if po.To, err = p.parseExpression(); err != nil {
+		return nil, err
+	}
+	return po, nil
+}
+
 // dmlTargetQuotes points to the TableNameQuote and AliasQuote fields of the
 // UPDATE / DELETE statement being parsed.
 type dmlTargetQuotes struct {
 	name, alias *ast.NameQuote
+	dots        ast.NameDots
 }
 
 // finishDMLExtras returns a heap copy of x for the statement's Extras, or nil
@@ -231,7 +285,7 @@ func (p *Parser) parseDMLTargets(name, alias *string, q *dmlTargetQuotes, d *ast
 		// building a TableReference.
 		var n, a string
 		var nq, aq ast.NameQuote
-		if err := p.parseDMLTargetName(&n, &nq, &a, &aq); err != nil {
+		if err := p.parseDMLTargetName(&n, &nq, &a, &aq, &d.PortionOf, &q.dots); err != nil {
 			return false, err
 		}
 		*name, *alias = n, a
@@ -264,6 +318,7 @@ func (p *Parser) parseDMLParenTarget(name, alias *string, q *dmlTargetQuotes, d 
 	if first.Subquery == nil && first.SetSubquery == nil && first.TableFunc == nil {
 		*name, *alias = first.Name, first.Alias
 		*q.name, *q.alias = first.NameQuote, first.AliasQuote
+		q.dots = first.NameDots()
 	} else {
 		d.Tables = append(d.Tables, first)
 	}
@@ -296,6 +351,9 @@ func (p *Parser) parseAssignmentTarget() (ast.Expression, error) {
 	if p.isType(models.TokenTypeLParen) {
 		p.advance() // Consume (
 		tuple := &ast.TupleExpression{}
+		// Heap-built, but of a type ReleaseAST recycles: count it so the release
+		// walk still runs and keeps returning it to the pool.
+		p.notePooledDraw()
 		for {
 			col, err := p.parseAssignmentColumn()
 			if err != nil {
@@ -327,7 +385,7 @@ func (p *Parser) parseAssignmentColumn() (ast.Expression, error) {
 	if !p.isWordToken() {
 		return nil, p.expectedError("column name")
 	}
-	q := p.currentIdentQuote()
+	q, start := p.currentIdentQuote(), p.currentPos
 	ident := &ast.Identifier{
 		Name:       p.currentToken.Token.Value,
 		Pos:        p.currentLocation(),
@@ -358,6 +416,9 @@ func (p *Parser) parseAssignmentColumn() (ast.Expression, error) {
 			ident.Quotes = p.appendNamePartQuoted(ident.Quotes, q)
 		}
 		p.advance()
+	}
+	if ident.Quotes != 0 && strings.IndexByte(ident.Table, '.') >= 0 {
+		p.identifierNameDots(ident, start) // SET "a.b".c = 1
 	}
 	return ident, nil
 }

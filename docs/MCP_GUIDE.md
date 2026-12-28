@@ -32,7 +32,7 @@ The GoSQLX MCP server (`gosqlx-mcp`) exposes all GoSQLX SQL capabilities as [Mod
 - **7 SQL Tools**: validate, format, parse, extract metadata, security scan, lint, and composite analyze
 - **Streamable HTTP**: Compatible with any MCP client that supports the streamable HTTP transport
 - **Optional Bearer Auth**: Protect the server with a token when exposing to a network
-- **Multi-Dialect Validation**: generic, postgresql, mysql, mariadb, sqlserver, oracle, sqlite, snowflake, bigquery, redshift, clickhouse
+- **Dialect argument on every SQL tool**: `validate_sql`, `format_sql`, `parse_sql`, `extract_metadata`, `lint_sql` and `analyze_sql` take an optional, case-insensitive `dialect` (generic, postgresql, mysql, mariadb, sqlserver, oracle, sqlite, snowflake, bigquery, redshift, clickhouse, or an alias such as `mssql`, `tsql`, `pg`, `postgres`); `security_scan` is dialect-independent
 - **Concurrent Analysis**: `analyze_sql` fans out all 6 tools via `sync.WaitGroup` - one round trip for a full SQL health report
 - **Zero Business Logic Duplication**: Every tool delegates to the existing `pkg/gosqlx`, `pkg/linter`, and `pkg/sql/security` packages
 
@@ -74,7 +74,7 @@ All 7 GoSQLX SQL tools are available instantly:
 - `parse_sql` - Parse SQL into AST statement types
 - `extract_metadata` - Extract tables, columns, and functions
 - `security_scan` - Detect SQL injection patterns
-- `lint_sql` - Lint against the ten style rules L001–L010 (not the L011–L030 safety, performance and naming rules)
+- `lint_sql` - Check style with the default `core` profile (L001–L010) or choose `full` for all 30 rules
 - `analyze_sql` - Run all 6 tools in one concurrent request
 
 ### Rate Limits
@@ -100,12 +100,28 @@ curl https://mcp.gosqlx.dev/health
 
 ### Self-Hosting
 
-To run your own instance, use Docker:
+To run your own instance, use the published container image (linux/amd64 and
+linux/arm64, built from `Dockerfile` by `.github/workflows/container.yml` for
+every release after v1.18.0):
 
 ```bash
-docker build -t gosqlx-mcp .
-docker run -p 8080:8080 -e GOSQLX_MCP_HOST=0.0.0.0 gosqlx-mcp
+# HTTP on localhost:8080 (the image already listens on 0.0.0.0 inside the container)
+docker run --rm -p 127.0.0.1:8080:8080 ghcr.io/ajitpratap0/gosqlx-mcp:latest
+curl http://127.0.0.1:8080/health
+
+# stdio, for MCP clients that spawn the server as a subprocess
+docker run -i --rm ghcr.io/ajitpratap0/gosqlx-mcp:latest --stdio
 ```
+
+Pin a release (`:X.Y.Z`, or `:X.Y` for the latest patch) instead of `latest`
+in production. Set `GOSQLX_MCP_AUTH_TOKEN` with `-e` before exposing the port
+beyond localhost. Each image carries a signed build-provenance attestation:
+
+```bash
+gh attestation verify oci://ghcr.io/ajitpratap0/gosqlx-mcp:latest --repo ajitpratap0/GoSQLX
+```
+
+To build the image yourself instead: `docker build -t gosqlx-mcp .`
 
 Or deploy to Render:
 
@@ -266,7 +282,7 @@ Deploy the rule before the server variables: until both sides agree, requests fa
 
 ### HTTP server limits
 
-`gosqlx-mcp` sets `ReadHeaderTimeout` 10 s, `IdleTimeout` 120 s and `MaxHeaderBytes` 32 KB. It sets no global `ReadTimeout`/`WriteTimeout`, because those would cut long-lived `GET /mcp` SSE streams. POST bodies instead get a 30 s read deadline in the rate-limit middleware, so slow-body (slowloris) connections are closed with HTTP 408.
+`gosqlx-mcp` sets `ReadHeaderTimeout` 10 s, `IdleTimeout` 120 s, `MaxHeaderBytes` 32 KB and `MaxHeaderValueCount` 64 (requests with more header values get HTTP 431; `Server.Start` applies the same count limit). It sets no global `ReadTimeout`/`WriteTimeout`, because those would cut long-lived `GET /mcp` SSE streams. POST bodies instead get a 30 s read deadline in the rate-limit middleware, so slow-body (slowloris) connections are closed with HTTP 408.
 
 ---
 
@@ -294,13 +310,13 @@ Requests missing or carrying an incorrect token receive HTTP `401 Unauthorized`.
 
 ## Tools Reference
 
-All tools accept a required `sql` string parameter. Errors are reported at three levels:
+All tools accept a required `sql` string parameter. An empty string is valid input with no statements and gets the same result as whitespace-only input (for example `valid: true` with `statement_count: 0`, and `formatted_sql: ""`). Errors are reported at three levels:
 
-- **Result data**: `validate_sql` reports invalid SQL as a normal result with `valid: false`; `analyze_sql` reports sub-tool failures under its `errors` key.
-- **Tool errors** (`isError: true`, message in the text content): input problems the model can fix, such as a missing, empty or non-string `sql`, SQL that `parse_sql`, `extract_metadata` or `format_sql` cannot parse, or an optional argument of the wrong type or out of range (the message names the argument).
+- **Result data**: `validate_sql` reports invalid SQL as a normal result with `valid: false` (an unknown dialect is a tool error), and valid SQL whose procedural code (BEGIN blocks, stored routines, PL/SQL) is kept as verbatim text under `unchecked_statements` (`count` and `statements[]` with `line`, `column`, `kind`; kind is `unknown` when the text does not start with a known keyword), because such bodies are not syntax-checked; empty, comment-only and lone-`;` input is valid with `statement_count: 0` in every tool; `analyze_sql` reports sub-tool failures under its `errors` key.
+- **Tool errors** (`isError: true`, message in the text content): input problems the model can fix, such as a missing, null or non-string `sql`, SQL that `parse_sql`, `extract_metadata` or `format_sql` cannot parse, or an optional argument of the wrong type or out of range (the message names the argument).
 - **JSON-RPC errors**: unknown tools, malformed requests and genuine server faults.
 
-Optional arguments must match their schema type. Absent or `null` means the default. For clients that stringify scalars, `"true"`/`"false"` and decimal-integer strings are also accepted.
+Optional arguments must match their schema type. Omitting an argument selects its default. An explicit `null` also selects the default except for `lint_sql.profile`, which requires a string when supplied. For clients that stringify scalars, `"true"`/`"false"` and decimal-integer strings are also accepted.
 
 ---
 
@@ -321,7 +337,11 @@ Optional arguments must match their schema type. Absent or `null` means the defa
 |-------|------|-------------|
 | `valid` | bool | `true` if syntax is valid |
 | `error` | string | *(present on failure)* Parse error message |
-| `dialect` | string | *(present when dialect was specified)* Echo of the dialect used |
+| `dialect` | string | *(present when dialect was specified)* Echo of the canonical dialect used |
+| `statement_count` | int | *(present when valid)* Number of statements; `0` for empty or comment-only input, which is valid |
+| `unchecked_statements` | object | *(present when valid)* Procedural code kept as verbatim text and not fully syntax-checked: `count` (int, `0` for ordinary SQL) and `statements[]` with `line`, `column` and `kind` (`unknown` when the text does not start with a known keyword) |
+
+An unknown dialect is returned as a tool error (`isError`), exactly like `parse_sql`; aliases such as `mssql` and `tsql` are normalised. Dialect names are case-insensitive in every tool (`PostgreSQL` works); the schema enum lists the lower-case spellings and the aliases, and the `dialect` description in `tools/list` says so.
 
 #### Example
 
@@ -361,6 +381,7 @@ Invalid SQL:
 | `indent_size` | integer | no | `2` | Spaces per indent level (0–16) |
 | `uppercase_keywords` | boolean | no | `false` | Uppercase SQL keywords |
 | `add_semicolon` | boolean | no | `false` | Append a trailing semicolon |
+| `dialect` | string | no | *(generic)* | Dialect or alias (`sqlserver`, `mssql`, `tsql`, ...); use `sqlserver` to format T-SQL blocks. Unknown dialect is a tool error |
 
 #### Response
 
@@ -392,20 +413,27 @@ curl -s -X POST http://127.0.0.1:8080/mcp \
 
 ### parse\_sql
 
-**Description**: Parse SQL and return an AST summary: statement count and types.
+**Description**: Parse SQL and return an AST summary: statement count and types, optionally for a specific dialect.
 
 #### Parameters
 
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
 | `sql` | string | yes | The SQL string to parse |
+| `dialect` | string | no | Defaults to `generic`; one of `generic`, `postgresql`, `mysql`, `mariadb`, `sqlserver`, `oracle`, `sqlite`, `snowflake`, `bigquery`, `redshift`, `clickhouse` |
 
 #### Response
 
 | Field | Type | Description |
 |-------|------|-------------|
-| `statement_count` | integer | Number of statements parsed |
+| `statement_count` | integer | Number of SQL statements parsed, excluding `GO` batch separators |
 | `statement_types` | array of string | Go type names of each parsed statement (e.g. `*ast.SelectStatement`) |
+
+SQL Server `GO` batch separators
+(`*ast.BatchSeparator`) are left out of `statement_count` and `statement_types`.
+`parse_sql` defaults to the generic dialect. Set `"dialect": "sqlserver"` to
+parse T-SQL scripts containing `GO`; repeat counts on `GO` do not increase
+`statement_count`.
 
 #### Example
 
@@ -436,6 +464,7 @@ curl -s -X POST http://127.0.0.1:8080/mcp \
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
 | `sql` | string | yes | The SQL string to analyze |
+| `dialect` | string | no | Defaults to generic parsing; one of the dialects listed under `validate_sql`. Aliases (`mssql`, `tsql`, `postgres`, `pg`) are accepted. Use `sqlserver` to analyse T-SQL blocks such as `BEGIN TRY ... END CATCH`. An unknown dialect is a tool error |
 
 #### Response
 
@@ -460,6 +489,12 @@ curl -s -X POST http://127.0.0.1:8080/mcp \
   "functions": ["COUNT"]
 }
 ```
+
+Since v1.17.0 (issue #849), an unqualified name
+in `ORDER BY` or `HAVING` that matches a SELECT-list alias is treated as the
+alias, so `extract_metadata` and the metadata part of `analyze_sql` no longer
+report SELECT aliases as columns. For `SELECT count(*) AS orders FROM t GROUP BY
+customer_id ORDER BY orders`, `columns` holds only `customer_id`.
 
 ---
 
@@ -521,13 +556,17 @@ curl -s -X POST http://127.0.0.1:8080/mcp \
 
 ### lint\_sql
 
-**Description**: Lint SQL against the ten GoSQLX style rules L001–L010, the same set `gosqlx lint` runs, with L005's maximum line length fixed at 100 characters. The safety, performance and naming rules L011–L030, which `gosqlx.Lint` also runs, are not applied.
+By default, `lint_sql` runs the ten style rules L001–L010, just like `gosqlx lint`. Set `profile` to `"full"` to add the [safety, performance and naming rules](LINTING_RULES.md#safety-rules) L011–L030. Both profiles use a 100-character line limit for L005.
+
+For example, `{"sql":"DELETE FROM users","profile":"full"}` reports L011 at line 1, column 1 and returns `passed: false`. The default profile passes this query.
 
 #### Parameters
 
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
 | `sql` | string | yes | The SQL string to lint |
+| `profile` | string | no | `core` (default) or `full`. Values are case-sensitive. Empty strings, unknown names and non-string values including `null` return a tool error. |
+| `dialect` | string | no | Defaults to generic parsing; one of the dialects listed under `validate_sql`. Aliases (`mssql`, `tsql`, `postgres`, `pg`) are accepted. Use `sqlserver` to analyse T-SQL blocks such as `BEGIN TRY ... END CATCH`. An unknown dialect is a tool error |
 
 #### Response
 
@@ -535,8 +574,11 @@ curl -s -X POST http://127.0.0.1:8080/mcp \
 |-------|------|-------------|
 | `violation_count` | integer | Number of violations found |
 | `violations` | array of object | Each violation: `rule`, `rule_name`, `severity`, `message`, `line`, `column`, `suggestion` |
+| `error_count`, `warning_count`, `info_count` | integer | Violations by severity |
+| `passed` | boolean | The `gosqlx lint` exit code as a boolean: `false` when the SQL does not parse or has an error-severity violation. Warnings and info do not fail (the CLI fails warnings only with `--fail-on-warn`) |
+| `parse_error` | string | Present when the SQL does not tokenize or parse; the text rules still report their violations |
 
-#### Lint Rules
+#### Core rules in both profiles
 
 | Rule | Name | Category |
 |------|------|----------|
@@ -572,7 +614,11 @@ curl -s -X POST http://127.0.0.1:8080/mcp \
       "column": 1,
       "suggestion": "Use 'SELECT' instead of 'select'"
     }
-  ]
+  ],
+  "error_count": 0,
+  "warning_count": 1,
+  "info_count": 0,
+  "passed": true
 }
 ```
 
@@ -587,6 +633,7 @@ curl -s -X POST http://127.0.0.1:8080/mcp \
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
 | `sql` | string | yes | The SQL string to analyze |
+| `dialect` | string | no | Defaults to generic parsing; one of the dialects listed under `validate_sql`. Aliases (`mssql`, `tsql`, `postgres`, `pg`) are accepted. Use `sqlserver` to analyse T-SQL blocks such as `BEGIN TRY ... END CATCH`. An unknown dialect is a tool error |
 
 #### Response
 
@@ -596,7 +643,7 @@ curl -s -X POST http://127.0.0.1:8080/mcp \
 | `parse` | object | Output of `parse_sql` |
 | `metadata` | object | Output of `extract_metadata` |
 | `security` | object | Output of `security_scan` |
-| `lint` | object | Output of `lint_sql` |
+| `lint` | object | Output of `lint_sql` with the `core` profile. To use `full`, call `lint_sql` directly. |
 | `format` | object | Output of `format_sql` (indent_size=2, defaults) |
 | `errors` | object | *(present only on partial failure)* Map of tool name → error message |
 

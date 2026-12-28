@@ -92,6 +92,14 @@ func TestWriteNameList(t *testing.T) {
 }
 
 func TestQuoteName_FastPathAllocs(t *testing.T) {
+	for _, name := range []string{"users", "t.$1", "naïve"} {
+		if n := testing.AllocsPerRun(100, func() { _ = identifierNeedsQuoting(name) }); n != 0 {
+			t.Errorf("identifierNeedsQuoting(%q) allocs = %v, want 0", name, n)
+		}
+	}
+	if n := testing.AllocsPerRun(100, func() { _ = isReservedName("Orders", true) }); n != 0 {
+		t.Errorf("isReservedName(Orders) allocs = %v, want 0", n)
+	}
 	if n := testing.AllocsPerRun(100, func() { _ = QuoteName("users") }); n != 0 {
 		t.Errorf("QuoteName(users) allocs = %v, want 0", n)
 	}
@@ -118,7 +126,7 @@ func TestReservedNameWords_LengthBound(t *testing.T) {
 // with Quoted cleared. Not parallel: it relies on sync.Pool handing the
 // just-Put object back on the same P.
 func TestIdentifierPool_ResetsQuoted(t *testing.T) {
-	for try := 0; try < maxReuseTries; try++ {
+	for range maxReuseTries {
 		id := GetIdentifier()
 		id.Name = "x"
 		id.Quoted = true

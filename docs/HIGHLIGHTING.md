@@ -227,11 +227,12 @@ for _, s := range highlight.Spans(sql) {
 ```
 
 Inputs the tokenizer refuses outright yield no spans, so they render as plain
-text. This covers input over the tokenizer's 10 MB size limit (`MaxInputSize`)
+text. This covers input over the tokenizer's 10 MiB size limit (`MaxInputSize`)
 and input with more than 1,000,000 tokens, where comments count toward the
-token limit (`MaxTokens`). The CLI rejects files over 10 MB before it
-highlights them. Renderers skip out-of-range or overlapping spans, so they
-always reproduce the source exactly.
+token limit (`MaxTokens`). Before highlighting a file, the CLI checks
+`validate.security.max_file_size` from [the CLI configuration](CONFIGURATION.md).
+The default and maximum are 10 MiB. Renderers skip out-of-range or
+overlapping spans, so they always reproduce the source exactly.
 
 ## Dialects
 
@@ -351,6 +352,20 @@ html += escape(sql.slice(pos));
 The result has the shape `{"spans":[{"start":0,"end":6,"category":"keyword"}]}`.
 The [gosqlx.dev playground](https://gosqlx.dev/playground/) uses it for editor
 highlighting.
+
+### Dialect arguments
+
+The WASM bridge accepts dialect names for these calls:
+
+| Call | Unknown dialect | Empty or omitted dialect |
+|------|-----------------|--------------------------|
+| `gosqlxParse`, `gosqlxFormat`, `gosqlxLint`, `gosqlxAnalyze`, `gosqlxHighlight` | Generic rules | Generic rules |
+| `gosqlxTranspile` | Error response for an unsupported source or target dialect | Empty means generic; both arguments are required |
+
+Transpile validates both dialects because silently choosing another dialect
+could produce misleading SQL. Its raw JSON response includes an `error` such
+as `unsupported source dialect "nope"`; the playground wrapper throws that
+error message. The other calls retain their lenient fallback.
 
 ## Performance
 

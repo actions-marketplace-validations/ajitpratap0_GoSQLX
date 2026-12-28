@@ -21,11 +21,18 @@ GoSQLX ships 30 linting rules in six categories: whitespace, style, keywords, sa
 
 | Entry point | Rules that run |
 |-------------|----------------|
-| `gosqlx.Lint()` (Go library) | All 30 rules (L001-L030), enabled by default |
+| `gosqlx.Lint()` (Go library) and the WASM playground | All 30 rules (L001-L030), enabled by default |
 | `pkg/linter` | The rules you pass to `linter.New(...)`. All 30 rule constructors are exported from `pkg/linter/rules/*` |
-| `gosqlx lint` (CLI), `gosqlx action` and the MCP `lint_sql` tool | The style rules L001-L010 |
+| `gosqlx lint` or `gosqlx lint --profile core` | The ten style rules (L001-L010) |
+| `gosqlx lint --profile full` | All 30 rules (L001-L030) |
+| `gosqlx action` subcommand | The ten style rules (L001-L010) by default |
+| [GitHub Action](../ACTION_README.md) with `lint: true` | `lint-profile: core` (default) or `lint-profile: full`. The latter requires a CLI with `--profile` support. |
+| [MCP](MCP_GUIDE.md) | `lint_sql` accepts `profile` set to `core` (default) or `full`. The lint step in `analyze_sql` always uses `core`. |
+| [Language server](LSP_GUIDE.md) and VS Code | `gosqlx.lintProfile` defaults to `off` for syntax diagnostics only. Choose `core` or `full` to add lint diagnostics. |
 
-The safety, performance and naming rules (L011-L030) are applied through the Go library. To enforce them in CI, call `gosqlx.Lint` from a Go test, as shown in [Lint SQL in CI](guides/lint-sql-in-ci.md).
+The full profile adds safety, performance and naming checks. Both CLI profiles default to a 100-character limit for L005. Use `--max-length 120` to match `gosqlx.Lint`. In Go, `rules.FullRules(cfg)` accepts the same `rules.CoreConfig` as `rules.CoreRules(cfg)`.
+
+For example, `DELETE FROM users` triggers L011 only under `full`. The CLI exits with an error and `lint_sql` reports `passed: false`. The Action counts a failing file and respects `fail-on-error`. Editors display a diagnostic without editing the query.
 
 ---
 
@@ -221,6 +228,8 @@ SELECT * FROM users WHERE id = 1
 
 Ensures columns in SELECT statements are consistently aligned.
 
+Only the SELECT lists of statements the parser understood are checked. A list ends at its first `FROM`, `INTO`, `WHERE`, ... or `;` token, and only a column that starts its own line outside parentheses counts. A `SELECT` inside a PL/SQL or PL/pgSQL body, a `$$` body or any other verbatim or procedural text is not a column list and is skipped. SQL that does not parse falls back to a line-based scan.
+
 **Severity**: Info
 **Auto-Fix**: No
 
@@ -278,6 +287,8 @@ FROM users;
 
 Ensures consistent use of table and column aliases.
 
+A table function such as `UNNEST(arr)` or `generate_series(...)` without an alias names no table, so it never makes the aliasing inconsistent.
+
 **Severity**: Warning
 **Auto-Fix**: No
 
@@ -306,6 +317,8 @@ JOIN orders o ON u.id = o.user_id;
 ### L007: Keyword Case Consistency
 
 Enforces consistent case for SQL keywords.
+
+The rule works on the tokenizer's tokens, so only unquoted keywords in keyword position are reported or rewritten. Comments, string literals, `$$` bodies, quoted identifiers (`"x"`, `` `x` ``, `[x]`), bind names (`:offset`, `@rows`, `$1`), qualified names (`t.rows`), aliases after `AS`, and non-reserved words used as plain columns (`SELECT table, partition, rows FROM system.parts`) are left alone. In ClickHouse, whose function and column names are case-sensitive, words such as `range(` and `nullIf(` are never changed. `--auto-fix` rewrites only those token spans, so the fixed SQL parses to the same tree apart from keyword case and fixing it again changes nothing. SQL the tokenizer rejects gets no L007 findings; the syntax error is reported instead.
 
 **Severity**: Warning
 **Auto-Fix**: Yes
@@ -368,7 +381,7 @@ UPDATE users SET active = false WHERE last_login < '2025-01-01';
 
 ### L013: Drop Without IF EXISTS
 
-A `DROP` statement is missing `IF EXISTS`, so it fails when the object does not exist.
+A `DROP` statement is missing `IF EXISTS`, so it fails when the object does not exist. It covers `DROP TABLE`, `VIEW`, `MATERIALIZED VIEW`, `INDEX`, `SEQUENCE`, `SCHEMA`, `DOMAIN` and `FUNCTION`.
 
 **Severity**: Warning
 **Auto-Fix**: No
@@ -435,7 +448,7 @@ SELECT id, name, email FROM users WHERE id = 1;
 
 ### L017: Missing WHERE on Full Scan
 
-A `SELECT` on a table without a `WHERE` or `LIMIT` clause may cause a full table scan. The rule applies at any nesting level, including subqueries and CTE bodies.
+A `SELECT` on a table without a `WHERE` or `LIMIT` clause may cause a full table scan. The rule judges the query a statement itself runs, including its derived tables in `FROM`; CTE bodies, `UNION`/`INTERSECT`/`EXCEPT` branches and subqueries (`IN`, `EXISTS`, scalar) are filtered by the query around them and are not reported.
 
 **Severity**: Warning
 **Auto-Fix**: No
@@ -677,7 +690,7 @@ SELECT DISTINCT a, b, c, d, e FROM wide_table;
 
 ## CLI Usage
 
-The `gosqlx lint` command runs the style rules L001-L010. See [Which rules run where](#which-rules-run-where).
+Choose `--profile core` (the default) or `--profile full` for files, inline SQL or stdin. An empty or unknown profile fails before the command reads or fixes SQL.
 
 ### Basic Commands
 
@@ -705,6 +718,9 @@ gosqlx lint --auto-fix -r ./queries/
 ### Options
 
 ```bash
+# Run all 30 rules and fail on warnings
+gosqlx lint --profile full --fail-on-warn query.sql
+
 # Set max line length (L005)
 gosqlx lint --max-length 120 query.sql
 
@@ -714,10 +730,19 @@ gosqlx lint --fail-on-warn query.sql
 
 ### Exit Codes
 
+Both profiles use the same exit policy for files, inline SQL and stdin.
+For example, `DELETE FROM users` triggers L011 and exits 1 with `--profile full`.
+The core profile does not check L011. The separate `--security` scanner is
+opt-in for either profile. With `--auto-fix`, the remaining violations determine
+the result.
+
+The MCP `lint_sql` tool reports `passed` for the selected profile. The C and
+Python bindings report it for L001-L010 and the WASM playground for L001-L030.
+
 | Code | Meaning |
 |------|---------|
-| 0 | No violations (or info only) |
-| 1 | Violations found (errors/warnings), or the SQL has a syntax error |
+| 0 | No error-severity violations (warnings and info only, or none) |
+| 1 | An error-severity violation, a warning with `--fail-on-warn`, a syntax error, an unreadable file, or a `--security` finding. Info never fails the run |
 
 ---
 
@@ -804,7 +829,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with:
-          go-version: '1.26'
+          go-version: '1.27'
       - run: go install github.com/ajitpratap0/GoSQLX/cmd/gosqlx@latest
       - run: gosqlx lint --fail-on-warn *.sql
 ```

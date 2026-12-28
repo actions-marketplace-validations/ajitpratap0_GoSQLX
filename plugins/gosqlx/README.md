@@ -55,8 +55,8 @@ The skills also trigger from plain requests, for example "is this query valid on
 
 ### Things to know
 
-- `lint_sql` and `gosqlx lint` apply the style rules **L001-L010**. Rules L011-L030 (safety, performance, naming) run only through the Go library (`gosqlx.Lint`). See [LINTING_RULES.md](https://github.com/ajitpratap0/GoSQLX/blob/main/docs/LINTING_RULES.md).
-- `validate_sql` accepts these dialects: `generic`, `mysql`, `postgresql`, `sqlite`, `sqlserver`, `oracle`, `snowflake`. Newer server builds also accept `mariadb` and `clickhouse`; if the connected server's tool schema does not list them, use the CLI: `gosqlx validate --dialect clickhouse file.sql`.
+- `lint_sql` and `gosqlx lint` default to the style rules **L001-L010**. For L001-L030, pass `"profile": "full"` to a server that advertises it, run `gosqlx lint --profile full` or use `gosqlx.Lint`. See [LINTING_RULES.md](https://github.com/ajitpratap0/GoSQLX/blob/main/docs/LINTING_RULES.md).
+- Every tool except `security_scan` takes an optional `dialect`: `generic`, `postgresql`, `mysql`, `mariadb`, `sqlserver`, `oracle`, `sqlite`, `snowflake`, `bigquery`, `redshift` or `clickhouse`. Names are case-insensitive and aliases such as `postgres`, `pg`, `mssql`, `tsql`, `plsql`, `sqlite3`, `ch` and `bq` are accepted. An unknown name is a tool error.
 - The public server is rate limited: a burst of 10 requests per second and 120 weighted requests per minute per IP. `analyze_sql` costs more than the other tools.
 
 ## The validation hook
@@ -74,13 +74,27 @@ Install the CLI to enable it:
 go install github.com/ajitpratap0/GoSQLX/cmd/gosqlx@latest
 ```
 
-The CLI validates with its default dialect. Dialect-specific files can produce false positives.
+The CLI validates with the dialect from the project's `.gosqlx.yml`, or its default dialect when there is none, so dialect-specific files can produce false positives. Set the dialect (and optionally strict mode) in `.gosqlx.yml` in the directory Claude Code runs in:
 
-## Privacy
+```yaml
+validate:
+  dialect: sqlserver
+  strict_mode: false
+```
 
-By default the plugin uses the hosted server `https://mcp.gosqlx.dev/mcp`. **Any SQL that Claude passes to a GoSQLX tool is sent to that server.** Don't send SQL that contains secrets, credentials or personal data. For proprietary schemas or queries, use local mode.
+An invalid `.gosqlx.yml` (for example an unknown `validate.dialect`) is reported as a validation failure on every `.sql` edit until it is fixed; older CLI versions ignored the bad value.
+
+## Privacy and data flow
+
+What the plugin runs, sends and fetches:
+
+- **MCP server (remote).** The plugin's only network connection is the hosted server `https://mcp.gosqlx.dev/mcp`. **Any SQL that Claude passes to a GoSQLX tool is sent to that server.** It needs no account or API key and the plugin sends no credentials. The server keeps no SQL, results or request data on disk. Don't send SQL that contains secrets, credentials or personal data. For proprietary schemas or queries, use local mode.
+- **Validation hook (local).** The hook runs only the `gosqlx` CLI already installed on your machine, reads only the `.sql` file Claude just wrote, and sends nothing over the network. It downloads and installs nothing.
+- **Skills, commands and the agent** are Markdown instructions. They call the MCP tools above or, when the server isn't available, the local `gosqlx` CLI.
 
 The tools only parse and analyze text. They never connect to or execute anything against a database.
+
+Privacy policy: <https://gosqlx.dev/privacy/>.
 
 ## Local / private mode
 
@@ -90,16 +104,7 @@ Install the MCP server binary:
 go install github.com/ajitpratap0/GoSQLX/cmd/gosqlx-mcp@latest
 ```
 
-**Option A: keep the plugin and point it at a local HTTP server.** The plugin's server URL honours `GOSQLX_MCP_URL`:
-
-```sh
-gosqlx-mcp    # listens on 127.0.0.1:8080 (GOSQLX_MCP_HOST / GOSQLX_MCP_PORT)
-GOSQLX_MCP_URL=http://127.0.0.1:8080/mcp claude
-```
-
-Tool names stay the same, so the skills, commands and agent work unchanged.
-
-**Option B: run the server over stdio.** Add it as a separate MCP server:
+**Run the server over stdio** and add it as a separate MCP server:
 
 ```sh
 claude mcp add gosqlx-local -- gosqlx-mcp --stdio
@@ -118,13 +123,15 @@ Or add it to a project `.mcp.json`:
 }
 ```
 
-With option B, the tools are named `mcp__gosqlx-local__<tool>`. The skills refer to tools by their short names (`analyze_sql` and so on), so Claude still finds them, but you may be asked for permission the first time each one runs. To keep everything local, also disable the plugin's remote server in `/mcp`.
+The local tools are named `mcp__gosqlx-local__<tool>`. The skills refer to tools by their short names (`analyze_sql` and so on), so Claude still finds them, but you may be asked for permission the first time each one runs. To keep everything local, also disable the plugin's remote server (`plugin:gosqlx:gosqlx`) in `/mcp`.
+
+`gosqlx-mcp` without `--stdio` serves HTTP on `127.0.0.1:8080` (`GOSQLX_MCP_HOST` / `GOSQLX_MCP_PORT`); add it with `claude mcp add --transport http gosqlx-local http://127.0.0.1:8080/mcp`.
 
 **CLI only:** with no MCP server at all, every skill, command and the agent fall back to the local `gosqlx` CLI (`validate`, `format`, `lint`, `analyze`).
 
 ## Claude.ai and Claude Desktop (custom connector)
 
-Claude.ai, Claude Desktop and Cowork can't run Claude Code plugins, but they can use the same GoSQLX tools as a remote MCP custom connector.
+Hooks and slash commands run only in Claude Code. In Claude.ai, Claude Desktop and Cowork you can use the same GoSQLX tools as a remote MCP custom connector.
 
 **Pro / Max:**
 

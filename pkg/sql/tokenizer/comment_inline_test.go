@@ -15,10 +15,12 @@
 package tokenizer
 
 import (
-	"math/rand"
+	"math/rand/v2"
 	"strings"
 	"testing"
-	"time"
+
+	"github.com/ajitpratap0/GoSQLX/internal/scaletest"
+	"github.com/ajitpratap0/GoSQLX/pkg/models"
 )
 
 // inlineReference is the straightforward definition of Comment.Inline: some
@@ -41,15 +43,15 @@ func TestTokenizer_CommentInlineMatchesReference(t *testing.T) {
 		" ", "  ", "\t", "\r", "\n", "\r\n", "--x\n", "-- y", "/**/", "/* z */",
 		"/*\n*/", "SELECT", "1", "a", ",", "(", ")", ";", "'s'", "x.y",
 	}
-	rng := rand.New(rand.NewSource(1))
+	rng := rand.New(rand.NewPCG(1, 1))
 
 	tkz := GetTokenizer()
 	defer PutTokenizer(tkz)
 
-	for n := 0; n < 20000; n++ {
+	for range 20000 {
 		var sb strings.Builder
-		for k := rng.Intn(24); k >= 0; k-- {
-			sb.WriteString(frags[rng.Intn(len(frags))])
+		for k := rng.IntN(24); k >= 0; k-- {
+			sb.WriteString(frags[rng.IntN(len(frags))])
 		}
 		src := sb.String()
 		if _, err := tkz.TokenizeString(src); err != nil {
@@ -75,51 +77,68 @@ func TestTokenizer_CommentInlineMatchesReference(t *testing.T) {
 
 // TestTokenizer_CommentRunLinearTime checks that many comments on one line
 // after a long whitespace prefix are tokenized in time linear in the input:
-// the inline check must not rescan the line prefix for every comment. With a
-// per-comment rescan this input takes on the order of 10 s; the linear scan
-// takes milliseconds. The bound is relative to tokenizing an input of the
-// same length without comments, so race and coverage instrumentation on CI
-// slow both runs alike instead of tripping a fixed wall-clock limit.
+// the inline check must not rescan the line prefix for every comment. The
+// work of a rescan is comments x prefix length, so the test grows both by 4x
+// (1/64 vs 1/16 of the input, so a regressed run fails fast):
+// a linear scan takes about 4x as long, a rescanning one about 16x.
 func TestTokenizer_CommentRunLinearTime(t *testing.T) {
 	const (
 		spaces   = 1 << 20
 		comments = 20000
 	)
-	input := strings.Repeat(" ", spaces) + strings.Repeat("/**/", comments) + "SELECT 1"
+	build := func(div int) string {
+		return strings.Repeat(" ", spaces/div) + strings.Repeat("/**/", comments/div) + "SELECT 1"
+	}
+	const div = 16 // correctness and the larger scaling sample share one input
+	input := build(div)
+	n := comments / div
 
 	tkz := GetTokenizer()
 	defer PutTokenizer(tkz)
 
-	start := time.Now()
 	tokens, err := tkz.TokenizeString(input)
-	elapsed := time.Since(start)
 	if err != nil {
 		t.Fatalf("TokenizeString: %v", err)
 	}
 	if len(tokens) != 3 {
 		t.Fatalf("got %d tokens, want 3", len(tokens))
 	}
-	if len(tkz.Comments) != comments {
-		t.Fatalf("collected %d comments, want %d", len(tkz.Comments), comments)
+	if len(tkz.Comments) != n {
+		t.Fatalf("collected %d comments, want %d", len(tkz.Comments), n)
 	}
 	if tkz.Comments[0].Inline {
 		t.Error("first comment after only whitespace reported as inline")
 	}
-	for _, i := range []int{1, comments / 2, comments - 1} {
+	for _, i := range []int{1, n / 2, n - 1} {
 		if !tkz.Comments[i].Inline {
 			t.Errorf("comment %d after another comment on the same line not reported as inline", i)
 		}
 	}
 
-	baseInput := strings.Repeat(" ", spaces+4*comments) + "SELECT 1"
-	start = time.Now()
-	if _, err := tkz.TokenizeString(baseInput); err != nil {
-		t.Fatalf("TokenizeString(baseline): %v", err)
+	if testing.Short() {
+		t.Skip("scaling check skipped in short mode")
 	}
-	base := time.Since(start)
-	// Linear: a small multiple of the baseline. Quadratic: several hundred.
-	if limit := 50*base + 100*time.Millisecond; elapsed > limit {
-		t.Fatalf("tokenizing %d comments after %d spaces took %v, want under %v (50x the %v comment-free baseline)",
-			comments, spaces, elapsed, limit, base)
+
+	// The first nextToken scans the entire comment run before SELECT.
+	// Time that path without allocating the estimated token slice. Reset
+	// retains only the smaller comment buffer, so reuse the storage from
+	// the correctness check after load resets the scanner for each size.
+	buf := tkz.Comments[:0]
+	run := func(src string, want int) {
+		tkz.load(stringBytes(src), src)
+		tkz.Comments = buf
+		tkz.prescan()
+		tkz.skipWhitespace()
+		var tok models.Token
+		if err := tkz.nextToken(&tok); err != nil {
+			t.Fatalf("nextToken: %v", err)
+		}
+		if got := len(tkz.Comments); got != want {
+			t.Fatalf("scanned %d comments, want %d", got, want)
+		}
 	}
+	small := build(4 * div)
+	scaletest.AssertLinearGrowth(t, "comments after whitespace", 10,
+		func() { run(small, comments/(4*div)) },
+		func() { run(input, n) })
 }

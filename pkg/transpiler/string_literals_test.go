@@ -24,6 +24,40 @@ import (
 	"github.com/ajitpratap0/GoSQLX/pkg/sql/parser"
 )
 
+func TestForEachLiteralDeepChain(t *testing.T) {
+	first := &ast.LiteralValue{Value: "first", Type: "string"}
+	last := &ast.LiteralValue{Value: "last", Type: "string"}
+	var expr ast.Expression = first
+	for range 50000 {
+		expr = &ast.BinaryExpression{Left: expr, Operator: "OR", Right: last}
+	}
+	var got []string
+	forEachLiteral(reflect.ValueOf(expr), make(map[seenPtr]bool), func(l *ast.LiteralValue) {
+		if s, ok := l.Value.(string); ok {
+			got = append(got, s)
+		}
+	})
+	if !reflect.DeepEqual(got, []string{"first", "last"}) {
+		t.Fatalf("visit order = %v", got)
+	}
+}
+
+func TestForEachLiteralCycleAndMap(t *testing.T) {
+	lit := &ast.LiteralValue{Value: "shared", Type: "string"}
+	type holder struct {
+		First  *ast.LiteralValue
+		Values map[string]*ast.LiteralValue
+		Next   *holder
+	}
+	node := &holder{First: lit, Values: map[string]*ast.LiteralValue{"shared": lit}}
+	node.Next = node
+	count := 0
+	forEachLiteral(reflect.ValueOf(node), make(map[seenPtr]bool), func(*ast.LiteralValue) { count++ })
+	if count != 1 {
+		t.Fatalf("literal visits = %d, want 1", count)
+	}
+}
+
 // stringValues parses sql in d and returns the decoded value of every string
 // literal, in the order the reflective walk finds them.
 func stringValues(t *testing.T, sql string, d keywords.SQLDialect) []string {
@@ -74,8 +108,8 @@ func TestTranspileStringLiteralsKeepValue(t *testing.T) {
 		{name: "mysql charset introducer to pg", from: my, to: pg, sql: `SELECT _utf8mb4'x\\y'`, want: `SELECT 'x\y'`},
 		{name: "mysql charset introducer kept for mariadb", from: my, to: keywords.DialectMariaDB, sql: `SELECT _utf8mb4'x'`, want: `SELECT _utf8mb4'x'`},
 
-		{name: "oracle q-quote to pg", from: ora, to: pg, sql: `SELECT q'[it's]' FROM dual`, want: `SELECT 'it''s' FROM dual`},
-		{name: "oracle q-quote with backslash to pg", from: ora, to: pg, sql: `SELECT q'{a\b}' FROM dual`, want: `SELECT 'a\b' FROM dual`},
+		{name: "oracle q-quote to pg", from: ora, to: pg, sql: `SELECT q'[it's]' FROM dual`, want: `SELECT 'it''s'`},
+		{name: "oracle q-quote with backslash to pg", from: ora, to: pg, sql: `SELECT q'{a\b}' FROM dual`, want: `SELECT 'a\b'`},
 		{name: "oracle backslash to mysql", from: ora, to: my, sql: `SELECT 'a\b', q'[c\d]' FROM dual`, want: `SELECT 'a\\b', 'c\\d' FROM dual`},
 		{name: "oracle q-quote kept for oracle", from: ora, to: ora, sql: `SELECT q'[it's]' FROM dual`, want: `SELECT q'[it's]' FROM dual`},
 		{name: "pg E-string kept for pg", from: pg, to: pg, sql: `SELECT E'a\\b'`, want: `SELECT E'a\\b'`},

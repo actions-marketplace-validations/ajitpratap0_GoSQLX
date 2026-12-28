@@ -18,12 +18,13 @@ import (
 	"bytes"
 	"context"
 	"fmt"
-	"log/slog"
+	"slices"
 	"strings"
 	"time"
 	"unicode/utf8"
 	"unsafe"
 
+	"github.com/ajitpratap0/GoSQLX/internal/tokhook"
 	"github.com/ajitpratap0/GoSQLX/pkg/errors"
 	"github.com/ajitpratap0/GoSQLX/pkg/metrics"
 	"github.com/ajitpratap0/GoSQLX/pkg/models"
@@ -309,7 +310,6 @@ type Tokenizer struct {
 	litBuf bytes.Buffer
 
 	pos        Position            // Current scanning position
-	lineStart  Position            // Start of current line
 	lineStarts []int               // Byte offsets of line starts (for position tracking)
 	line       int                 // Current line number (1-based)
 	dialect    keywords.SQLDialect // SQL dialect for dialect-specific keyword recognition
@@ -318,9 +318,42 @@ type Tokenizer struct {
 	// explicitly: the default PostgreSQL keyword set still decodes the
 	// escapes every backslash-escaping dialect agrees on, and rejects the
 	// rest instead of guessing their meaning.
+	//
+	// The one-byte fields from strEscape to inExec share one word; keep them
+	// together so the struct stays in the 416-byte allocation class (see
+	// TestTokenizerSize).
 	strEscape sqldialect.StringEscape
-	logger    *slog.Logger     // Optional structured logger for verbose tracing
-	Comments  []models.Comment // Comments captured during tokenization
+	// legacyBigQuery keeps the pre-v1.19 BigQuery lexing (see
+	// internal/tokhook.SetLegacyBigQueryLexing).
+	legacyBigQuery bool
+	// keepExecComments, set by KeepExecutableComments, makes executable
+	// comments ordinary comments (recorded in Comments, content not lexed),
+	// for callers that rewrite or classify the source text and must not
+	// unwrap them. It is configuration like the dialect: Reset keeps it and
+	// PutTokenizer clears it.
+	keepExecComments bool
+	// legacyLexing, set by LegacyLexing, restores the token shapes of
+	// releases before v1.19 for callers whose stored output depends on them
+	// (fingerprints). Like keepExecComments it is configuration.
+	legacyLexing bool
+	// inExec is true while the content of an executable comment is being
+	// lexed; its closing "*/" then ends the comment instead of lexing as * and
+	// /. execStart is the byte offset of the opening "/*".
+	inExec bool
+	// bqBytes is set while the body of a BigQuery bytes literal (b'..') is
+	// read: its \x and octal escapes then name bytes, not characters.
+	bqBytes    bool
+	execStart  int
+	traceToken func(*models.TokenWithSpan) // Set by SetLogger; nil keeps log/slog out of the link
+	Comments   []models.Comment            // Comments captured during tokenization
+
+	// ExecutableComments lists, in source order, the MySQL/MariaDB executable
+	// comments (/*! .. */, /*!NNNNN .. */ and MariaDB /*M!NNNNN .. */) whose
+	// content was lexed as SQL instead of being skipped, with their full text
+	// including the delimiters. They are not in Comments, because the SQL they
+	// hold is part of the token stream. Cleared by Reset; empty unless the
+	// dialect is MySQL or MariaDB.
+	ExecutableComments []models.Comment
 
 	// emitted is the number of tokens produced so far by the current call.
 	// Together with len(Comments) it is checked against MaxTokens.
@@ -338,6 +371,14 @@ type Tokenizer struct {
 	// for the current input/lineStarts and is reset by Reset().
 	posCacheLine int
 
+	// Current-line window for the inlined location fast path in tokenize:
+	// a byte offset idx with curLS <= idx < nextLS is on line curLi (0-based),
+	// so its location is {curLi+1, idx-curLS+1} with no call. Anything else
+	// goes through locSlow, which reloads the window. It is only valid while
+	// lineStarts is immutable (prescan and the BOM adjustment both finish
+	// before the first lookup) and is cleared by Reset.
+	curLi, curLS, nextLS int
+
 	// Forward cursor used by hasCodeBeforeOnLine so that a run of comments
 	// on one line costs time linear in the line length instead of
 	// rescanning the line prefix for every comment. Invalidated by Reset().
@@ -351,14 +392,16 @@ type Tokenizer struct {
 	// It is reused across scratch calls, so its tokens are valid only until
 	// the next tokenize call, Reset or PutTokenizer. The public Tokenize
 	// methods never use it. INVARIANT: tokBuf[len:cap] is zero; Reset zeroes
-	// [0:len) and truncates it, or drops it when it has grown past
-	// maxRetainedTokBuf.
+	// [0:len) and truncates it when it fits maxRetainedTokBuf; a larger one
+	// is zeroed and handed to sharedTokBufs (up to maxSharedTokBuf) or
+	// dropped, so after Reset another tokenizer may reuse its memory.
 	tokBuf []models.TokenWithSpan
 	// wordSlab is the Word chunk of the scratch path: scratch calls hand out
 	// Words from it first instead of allocating a fresh chunk, so it carries
 	// the same validity rule as tokBuf. wordSlabUsed is how many of its
-	// leading elements the last scratch call handed out; Reset zeroes them.
-	// INVARIANT: wordSlab[wordSlabUsed:cap] is zero.
+	// leading elements the last scratch call handed out; Reset zeroes them,
+	// and hands a slab larger than maxRetainedWordSlab back to
+	// sharedWordSlabs. INVARIANT: wordSlab[wordSlabUsed:cap] is zero.
 	wordSlab     []models.Word
 	wordSlabUsed int
 }
@@ -419,8 +462,30 @@ func (t *Tokenizer) SetDialect(dialect keywords.SQLDialect) {
 		t.strEscape = sqldialect.StringEscapeStrict
 		return
 	}
+	d := sqldialect.Parse(string(dialect))
+	if d != sqldialect.Unknown {
+		// Aliases and other casings (pg, MSSQL) resolve to the canonical
+		// name, as keywords.ResolveDialect does.
+		dialect = keywords.SQLDialect(d.String())
+	}
 	t.dialect = dialect
-	t.strEscape = sqldialect.Parse(string(dialect)).StringEscape()
+	t.strEscape = d.StringEscape()
+}
+
+func init() {
+	// The legacy BigQuery token view is for pkg/fingerprint only, so it is
+	// reachable through an internal hook rather than a public method.
+	tokhook.SetLegacyBigQueryLexing = func(tkz any, on bool) {
+		if t, ok := tkz.(*Tokenizer); ok && t != nil {
+			t.legacyBigQuery = on
+		}
+	}
+}
+
+// bigQueryLexing reports whether BigQuery's own string, comment and
+// parameter lexing applies.
+func (t *Tokenizer) bigQueryLexing() bool {
+	return t.dialect == keywords.DialectBigQuery && !t.legacyBigQuery
 }
 
 // NewWithKeywords initializes a Tokenizer from a keyword classifier.
@@ -605,14 +670,22 @@ func (t *Tokenizer) load(input []byte, src string) {
 // the caller. When scratch is true (the internal tokscratch path) it is built
 // in t.tokBuf and stays owned by t; see tokBuf.
 func (t *Tokenizer) tokenize(ctx context.Context, input []byte, src string, haveSrc, scratch bool) ([]models.TokenWithSpan, error) {
-	// Record start time for metrics
-	startTime := time.Now()
+	// Read the clock only when metrics are enabled; time.Now is a measurable
+	// share of short tokenizations. If metrics are enabled mid-call, that call
+	// is not recorded.
+	var startTime time.Time
+	metricsOn := metrics.IsEnabled()
+	if metricsOn {
+		startTime = time.Now()
+	}
 
 	// Validate input size to prevent DoS attacks. This must stay ahead of the
 	// string copy below so an oversized input is rejected before it is copied.
 	if len(input) > MaxInputSize {
 		err := errors.InputTooLargeError(int64(len(input)), MaxInputSize, models.Location{Line: 1, Column: 1})
-		metrics.RecordTokenization(time.Since(startTime), len(input), err)
+		if metricsOn {
+			metrics.RecordTokenization(time.Since(startTime), len(input), err)
+		}
 		return nil, err
 	}
 
@@ -635,9 +708,14 @@ func (t *Tokenizer) tokenize(ctx context.Context, input []byte, src string, have
 	var tokens []models.TokenWithSpan
 	if scratch {
 		// load ran Reset, so tokBuf and wordSlab are empty and all zero.
-		if cap(t.tokBuf) >= estimatedTokens {
+		switch {
+		case cap(t.tokBuf) >= estimatedTokens:
 			tokens = t.tokBuf[:0]
-		} else {
+		case estimatedTokens > maxRetainedTokBuf && estimatedTokens <= maxSharedTokBuf:
+			// Too large to keep on this tokenizer: borrow from the shared
+			// pool; Reset zeroes the slice and returns it there.
+			tokens = takeSharedTokBuf(estimatedTokens)
+		default:
 			tokens = make([]models.TokenWithSpan, 0, estimatedTokens)
 		}
 		t.useWordSlab()
@@ -682,30 +760,45 @@ func (t *Tokenizer) tokenize(ctx context.Context, input []byte, src string, have
 			// Compute the start location before scanning so position requests
 			// stay monotone. nextToken replaces it when it skips comments, so
 			// that Start always addresses the token and not the trivia before it.
-			t.tokStart = t.toSQLPosition(t.pos)
+			if idx := t.pos.Index; uint(idx-t.curLS) < uint(t.nextLS-t.curLS) {
+				t.tokStart = models.Location{Line: t.curLi + 1, Column: idx - t.curLS + 1}
+			} else {
+				t.tokStart = t.locSlow(idx)
+			}
 
-			token, err := t.nextToken()
-			if err != nil {
+			// Build the token in its slot (see token_out.go). The slot is
+			// zero: tokens[len:cap] is always zero, because the slice is
+			// fresh or Reset-zeroed scratch, and a failed slot is zeroed
+			// again below.
+			n := len(tokens)
+			if n == cap(tokens) {
+				tokens = slices.Grow(tokens, 1)
+			}
+			tokens = tokens[:n+1]
+			tw := &tokens[n]
+			if err := t.nextToken(&tw.Token); err != nil {
 				// nextToken returns structured errors, pass through directly
+				*tw = models.TokenWithSpan{}
+				tokens = tokens[:n]
 				tokenErr = err
 				return
 			}
 
-			tw := models.TokenWithSpan{
-				Token: token,
-				Start: t.tokStart,
-				End:   t.getCurrentPosition(),
+			tw.Start = t.tokStart
+			if idx := t.pos.Index; uint(idx-t.curLS) < uint(t.nextLS-t.curLS) {
+				tw.End = models.Location{Line: t.curLi + 1, Column: idx - t.curLS + 1}
+			} else {
+				tw.End = t.locSlow(idx)
 			}
-			if t.logger != nil && t.logger.Enabled(context.Background(), slog.LevelDebug) {
-				t.logger.LogAttrs(context.Background(), slog.LevelDebug, "token",
-					slog.String("type", fmt.Sprintf("%T", token)),
-					slog.Int("start_line", int(tw.Start.Line)),
-					slog.Int("start_col", int(tw.Start.Column)),
-				)
+			if t.traceToken != nil {
+				t.traceToken(tw)
 			}
-			tokens = append(tokens, tw)
 		}
 	}()
+
+	if tokenErr == nil && t.inExec {
+		tokenErr = errors.UnterminatedBlockCommentError(t.toSQLPosition(Position{Index: t.execStart}), t.src)
+	}
 
 	if scratch {
 		// Keep the slice, partial or not, so the next Reset zeroes it and
@@ -716,41 +809,126 @@ func (t *Tokenizer) tokenize(ctx context.Context, input []byte, src string, have
 
 	if tokenErr != nil {
 		// Record metrics for failed tokenization
-		duration := time.Since(startTime)
-		metrics.RecordTokenization(duration, len(input), tokenErr)
+		if metricsOn {
+			metrics.RecordTokenization(time.Since(startTime), len(input), tokenErr)
+		}
 		return nil, tokenErr
 	}
 
-	// Add EOF token
-	tokens = append(tokens, models.TokenWithSpan{
+	// Add the EOF token. When only comments (an executable comment's "*/"
+	// included) followed the last token, nextToken skipped them, reached the
+	// end of the input and already produced it as the last token: that one
+	// becomes the single EOF instead of a second one being appended.
+	eof := models.TokenWithSpan{
 		Token: models.Token{Type: models.TokenTypeEOF},
 		Start: t.getCurrentPosition(),
 		End:   t.getCurrentPosition(),
-	})
+	}
+	if n := len(tokens); n > 0 && tokens[n-1].Token.Type == models.TokenTypeEOF {
+		tokens[n-1] = eof
+	} else {
+		tokens = append(tokens, eof)
+	}
+	// Snowflake ? and :N bind variables (markSnowflakeBinds); the legacy
+	// shapes that fingerprints depend on keep the ? and : tokens.
+	if t.dialect == keywords.DialectSnowflake && !t.legacyLexing {
+		tokens = markSnowflakeBinds(tokens)
+	}
 	if scratch {
 		t.tokBuf = tokens
 		t.noteWordSlabUse()
 	}
 
 	// Record metrics for successful tokenization
-	duration := time.Since(startTime)
-	metrics.RecordTokenization(duration, len(input), nil)
+	if metricsOn {
+		metrics.RecordTokenization(time.Since(startTime), len(input), nil)
+	}
 
 	return tokens, nil
 }
 
-// tokenBoundary marks ASCII bytes that always end the lexeme before them and
-// (except whitespace) form a token of their own or start a punctuation/operator
-// token. It is used only by prescan to estimate the token count.
-var tokenBoundary = func() (tbl [256]bool) {
-	for _, c := range []byte(" \t\n\r,()[];.=<>+-*/%|&!^~:?") {
-		tbl[c] = true
+// minTokenCapacity is the floor for the token slice capacity estimate.
+const minTokenCapacity = 16
+
+// Byte classes of prescan. Every ASCII byte that always ends the lexeme
+// before it is a boundary: blank (space, tab, CR), newline, or punctuation,
+// which (unlike whitespace) also forms or starts a token of its own. Any
+// other byte is a word byte; one that starts an identifier (an ASCII letter,
+// '_' or a non-ASCII byte) is a word-start byte.
+const (
+	pcWordCont  = iota // word byte that does not start an identifier (digits, ', ...)
+	pcWordStart        // ASCII letter, '_' or any byte >= 0x80
+	pcBlank            // ' ', '\t', '\r'
+	pcNewline          // '\n'
+	pcPunct            // ,()[];.=<>+-*/%|&!^~:?
+	pcQuote            // '"' or '`': a word byte after which any word byte starts a (delimited) word
+)
+
+var prescanClass = func() (tbl [256]uint8) {
+	for c := range 256 {
+		b := byte(c)
+		switch {
+		case b == ' ' || b == '\t' || b == '\r':
+			tbl[c] = pcBlank
+		case b == '\n':
+			tbl[c] = pcNewline
+		case strings.IndexByte(",()[];.=<>+-*/%|&!^~:?", b) >= 0:
+			tbl[c] = pcPunct
+		case b >= utf8.RuneSelf || b == '_' || (b|0x20 >= 'a' && b|0x20 <= 'z'):
+			tbl[c] = pcWordStart
+		case b == '"' || b == '`':
+			tbl[c] = pcQuote
+		default:
+			tbl[c] = pcWordCont
+		}
 	}
 	return tbl
 }()
 
-// minTokenCapacity is the floor for the token slice capacity estimate.
-const minTokenCapacity = 16
+// Lanes of the prescan accumulator: prescanPair values are added into one
+// uint64 holding three 16-bit counters.
+const (
+	prescanEstLane  = 0  // token estimate increment
+	prescanWordLane = 16 // identifier-start words
+	prescanNLLane   = 32 // newlines
+	prescanLaneMask = 0xffff
+	// prescanBlock is the number of bytes summed into the accumulator before
+	// it is flushed. No lane can overflow within a block: a byte adds at
+	// most 2 to the estimate lane (a punctuation byte that also ends a
+	// word), and only after a word byte, which adds 0, so a block adds at
+	// most prescanBlock+1 to any lane.
+	prescanBlock = 32 << 10
+)
+
+// prescanPair[prev<<3|cur] is the packed contribution of byte class cur
+// following byte class prev: one to the estimate for a word end (a word byte
+// followed by a boundary) and one for every punctuation byte, one to the word
+// lane when cur starts a word: an identifier-start byte after a boundary, or
+// any word byte after '"' or '`' (a delimited name is a Word whatever its
+// first character, as in "2024_sales"), and one to the newline lane for a
+// newline.
+var prescanPair = func() (tbl [64]uint64) {
+	isWord := func(c int) bool { return c == pcWordCont || c == pcWordStart || c == pcQuote }
+	for p := range pcQuote + 1 {
+		for c := range pcQuote + 1 {
+			var v uint64
+			if isWord(p) && !isWord(c) {
+				v += 1 << prescanEstLane
+			}
+			if c == pcPunct {
+				v += 1 << prescanEstLane
+			}
+			if (!isWord(p) && c == pcWordStart) || (p == pcQuote && (c == pcWordStart || c == pcWordCont)) {
+				v += 1 << prescanWordLane
+			}
+			if c == pcNewline {
+				v += 1 << prescanNLLane
+			}
+			tbl[p<<3|c] = v
+		}
+	}
+	return tbl
+}()
 
 // prescan walks t.input once, recording the byte offset after every newline in
 // t.lineStarts (which must already hold the initial 0) and returning a capacity
@@ -772,33 +950,38 @@ const minTokenCapacity = 16
 // '_' or a non-ASCII byte) into t.wordHint, which sizes the Word chunks (see
 // nextWordChunk). Words inside comments and string literals are counted too,
 // so the hint can run high; nextWordChunk caps how much of it is trusted.
+//
+// Each byte is classified once (prescanClass) and the pair (previous class,
+// class) indexes prescanPair, whose packed counts are summed without a
+// data-dependent branch. The newline offsets are then collected with
+// bytes.IndexByte, only when there are any.
 func (t *Tokenizer) prescan() int {
-	est := 1 // EOF token
-	words := 0
-	inWord := false
-	for i := 0; i < len(t.input); i++ {
-		b := t.input[i]
-		if !tokenBoundary[b] {
-			if !inWord && (b >= utf8.RuneSelf || b == '_' || (b|0x20 >= 'a' && b|0x20 <= 'z')) {
-				words++
-			}
-			inWord = true
-			continue
+	in := t.input
+	est, words, newlines := 1, 0, 0 // est starts at 1 for the EOF token
+	prev := uint8(pcBlank)          // the start of input behaves like a boundary
+	for off := 0; off < len(in); off += prescanBlock {
+		var acc uint64
+		for _, b := range in[off:min(off+prescanBlock, len(in))] {
+			c := prescanClass[b]
+			acc += prescanPair[(prev<<3|c)&63]
+			prev = c
 		}
-		if inWord {
-			est++
-			inWord = false
-		}
-		switch b {
-		case '\n':
-			t.lineStarts = append(t.lineStarts, i+1)
-		case ' ', '\t', '\r':
-		default:
-			est++
-		}
+		est += int(acc >> prescanEstLane & prescanLaneMask)
+		words += int(acc >> prescanWordLane & prescanLaneMask)
+		newlines += int(acc >> prescanNLLane & prescanLaneMask)
 	}
-	if inWord {
-		est++
+	if prev <= pcWordStart || prev == pcQuote {
+		est++ // a word ends at the end of the input
+	}
+	if newlines > 0 {
+		for i := 0; ; {
+			j := bytes.IndexByte(in[i:], '\n')
+			if j < 0 {
+				break
+			}
+			i += j + 1
+			t.lineStarts = append(t.lineStarts, i)
+		}
 	}
 	t.wordHint = words
 	if est < minTokenCapacity {
@@ -858,11 +1041,18 @@ const maxRetainedWordSlab = 4096
 
 // useWordSlab makes the retained wordSlab the first Word chunk of a scratch
 // call, first growing it to prescan's word hint when that fits under
-// maxRetainedWordSlab. Words beyond the slab come from nextWordChunk as usual.
-// It must run after prescan and before the first newWord.
+// maxRetainedWordSlab, or borrowing a slab from sharedWordSlabs when the hint
+// is larger but fits maxSharedWordSlab (Reset returns it there). Words beyond
+// the slab come from nextWordChunk as usual. It must run after prescan and
+// before the first newWord.
 func (t *Tokenizer) useWordSlab() {
-	if need := t.wordHint; cap(t.wordSlab) < need && need <= maxRetainedWordSlab {
-		t.wordSlab = make([]models.Word, 0, need)
+	if need := t.wordHint; cap(t.wordSlab) < need {
+		switch {
+		case need <= maxRetainedWordSlab:
+			t.wordSlab = make([]models.Word, 0, need)
+		case need <= maxSharedWordSlab:
+			t.wordSlab = takeSharedWordSlab(need)
+		}
 	}
 	if c := cap(t.wordSlab); c > 0 {
 		t.wordChunk = t.wordSlab[:0]
@@ -886,79 +1076,114 @@ func (t *Tokenizer) noteWordSlabUse() {
 	}
 }
 
-// skipWhitespace advances past any whitespace
-// Optimized with ASCII fast-path since >99% of SQL whitespace is ASCII
+// skipWhitespace advances past any ASCII whitespace (space, tab, CR, LF).
+//
+// The cursor is kept in a local and Index, Line and Column are stored once
+// per run. Line and Column move exactly as one step per byte would: a
+// newline adds a line and sets Column to 0, and every other blank adds one
+// to Column, so Column ends as the number of blanks after the last newline
+// of the run. Any byte >= 0x80 ends the run: it starts a multi-byte rune or
+// is invalid UTF-8 (decoded as U+FFFD), and neither is ASCII whitespace.
 func (t *Tokenizer) skipWhitespace() {
-	for t.pos.Index < len(t.input) {
-		b := t.input[t.pos.Index]
-		// Fast path: ASCII whitespace (covers >99% of cases)
-		if b < 128 {
-			switch b {
-			case ' ', '\t', '\r':
-				t.pos.Index++
-				t.pos.Column++
-				continue
-			case '\n':
-				t.pos.Index++
-				t.pos.Line++
-				t.pos.Column = 0
-				continue
-			}
-			// Not whitespace, exit
-			break
-		}
-		// Slow path: UTF-8 encoded character (rare in SQL)
-		r, size := utf8.DecodeRune(t.input[t.pos.Index:])
-		if r == ' ' || r == '\t' || r == '\n' || r == '\r' {
-			t.pos.AdvanceRune(r, size)
+	in := t.input
+	i := t.pos.Index
+	start := i
+	lines, afterNL := 0, 0
+	for i < len(in) {
+		c := in[i]
+		if c == ' ' || c == '\t' || c == '\r' {
+			i++
 			continue
 		}
-		break
+		if c != '\n' {
+			break
+		}
+		i++
+		lines++
+		afterNL = i
 	}
+	if lines == 0 {
+		t.pos.Column += i - start
+	} else {
+		t.pos.Line += lines
+		t.pos.Column = i - afterNL
+	}
+	t.pos.Index = i
 }
 
-// nextToken picks out the next token from the input.
+// nextToken picks out the next token from the input and writes it to *out
+// (see token_out.go).
 //
 // Comments are recorded in t.Comments and skipped, together with the
 // whitespace after them, in a loop until a token or the end of input is
 // reached. Skipping iteratively keeps stack usage constant however many
 // comments appear in a row.
-func (t *Tokenizer) nextToken() (models.Token, error) {
+func (t *Tokenizer) nextToken(out *models.Token) error {
 	for {
 		if t.pos.Index >= len(t.input) {
-			return models.Token{Type: models.TokenTypeEOF}, nil
+			if t.inExec {
+				return errors.UnterminatedBlockCommentError(t.toSQLPosition(Position{Index: t.execStart}), t.src)
+			}
+			return setToken(out, models.Token{Type: models.TokenTypeEOF})
 		}
 
 		// Fast path for common cases
 		r, _ := utf8.DecodeRune(t.input[t.pos.Index:])
 		switch {
 		case isIdentifierStart(r):
-			return t.readIdentifier()
+			return t.readIdentifier(out)
 		case r >= '0' && r <= '9':
-			return t.readNumber(nil)
+			return t.readNumber(out, nil)
 		case r == '"' || isUnicodeQuote(r):
-			return t.readQuotedIdentifier()
+			if r == '"' && t.bigQueryLexing() {
+				// BigQuery has no double-quoted identifiers: "..." is a
+				// string literal (backticks quote names).
+				return t.readQuotedString(out, '"')
+			}
+			return t.readQuotedIdentifier(out)
 		case r == '`':
 			// MySQL-style backtick identifier
-			return t.readBacktickIdentifier()
+			return t.readBacktickIdentifier(out)
 		case r == '\'' || r == '\u2018' || r == '\u2019' || r == '\u00AB' || r == '\u00BB':
-			return t.readQuotedString(r)
+			return t.readQuotedString(out, r)
 		}
 
-		// Comments: "--" up to end of line, "/*" up to "*/".
+		// Comments: "--" (and MySQL/MariaDB "#") to end of line, "/*" to "*/".
+		if r == '#' && (t.dialect == keywords.DialectMySQL || t.dialect == keywords.DialectMariaDB || t.bigQueryLexing()) {
+			if err := t.skipLineComment(1); err != nil {
+				return err
+			}
+			t.skipWhitespace()
+			t.tokStart = t.toSQLPosition(t.pos)
+			continue
+		}
+		if r == '*' && t.inExec && t.pos.Index+1 < len(t.input) && t.input[t.pos.Index+1] == '/' {
+			// The "*/" that closes an executable comment whose content is
+			// being lexed.
+			t.endExecutableComment()
+			t.skipWhitespace()
+			t.tokStart = t.toSQLPosition(t.pos)
+			continue
+		}
 		if (r == '-' || r == '/') && t.pos.Index+1 < len(t.input) {
 			next := t.input[t.pos.Index+1]
-			if r == '-' && next == '-' {
-				if err := t.skipLineComment(); err != nil {
-					return models.Token{}, err
+			if r == '-' && next == '-' && t.dashDashStartsComment() {
+				if err := t.skipLineComment(2); err != nil {
+					return err
 				}
 				t.skipWhitespace()
 				t.tokStart = t.toSQLPosition(t.pos)
 				continue
 			}
 			if r == '/' && next == '*' {
+				if openEnd, live := t.executableCommentOpener(); openEnd > 0 && live {
+					t.beginExecutableComment(openEnd)
+					t.skipWhitespace()
+					t.tokStart = t.toSQLPosition(t.pos)
+					continue
+				}
 				if err := t.skipBlockComment(); err != nil {
-					return models.Token{}, err
+					return err
 				}
 				t.skipWhitespace()
 				t.tokStart = t.toSQLPosition(t.pos)
@@ -967,22 +1192,144 @@ func (t *Tokenizer) nextToken() (models.Token, error) {
 		}
 
 		// Slower path for punctuation and operators
-		return t.readPunctuation()
+		return t.readPunctuation(out)
 	}
 }
 
-// skipLineComment consumes a "--" comment starting at t.pos, up to and
+// dashDashStartsComment reports whether the "--" at t.pos starts a line
+// comment. In every dialect but MySQL and MariaDB it always does. Those two
+// need whitespace, a control character or the end of the input after the
+// dashes: "10--5" is 10 - -5, and "--5" is not a comment.
+func (t *Tokenizer) dashDashStartsComment() bool {
+	if t.legacyLexing || t.dialect != keywords.DialectMySQL && t.dialect != keywords.DialectMariaDB {
+		return true
+	}
+	i := t.pos.Index + 2
+	if i >= len(t.input) {
+		return true
+	}
+	c := t.input[i]
+	return c <= ' ' || c == 0x7f
+}
+
+// KeepExecutableComments selects how MySQL and MariaDB executable comments
+// are tokenized. By default (keep false) the content of /*! .. */,
+// /*!NNNNN .. */ and MariaDB's /*M!NNNNN .. */ is lexed as SQL, as the
+// engines execute it (see ExecutableComments). With keep true they are
+// ordinary comments recorded in Comments and their content is skipped; the
+// formatter, the transformer, the fingerprinter and the highlighter use that,
+// because they reproduce the source text and must not unwrap them. Like the
+// dialect, the setting survives Tokenize calls and PutTokenizer clears it.
+func (t *Tokenizer) KeepExecutableComments(keep bool) {
+	t.keepExecComments = keep
+}
+
+// LegacyLexing selects the token shapes of releases before v1.19 (legacy
+// true) instead of the dialect-accurate ones: MySQL and MariaDB read "--"
+// without a following space as a comment, block comments never nest, and the
+// operators @?, <#>, <<=, >>=, !~~, !~~*, ^=, !< and !> and the quoted user
+// variables, Oracle quoted binds and generic N”, X” and B” literals are
+// lexed as the shorter tokens they were split into before. Fingerprints
+// depend on the token stream and are stored by callers, so they use it; every
+// other consumer should keep the default. Like the dialect, the setting
+// survives Tokenize calls and PutTokenizer clears it.
+func (t *Tokenizer) LegacyLexing(legacy bool) {
+	t.legacyLexing = legacy
+}
+
+// Reference server versions for versioned executable comments. The tokenizer
+// does not know the version of the server the SQL is for, so a versioned
+// comment (/*!80000 .. */) is live when its version is not newer than the
+// newest MySQL (9.9) for the five-digit form, or MariaDB (12.9) for the
+// six-digit form. The idiomatic "never run" versions 99999 and 999999 are
+// therefore skipped as ordinary comments.
+const (
+	maxExecutableVersion5 = 90999
+	maxExecutableVersion6 = 129999
+)
+
+// executableCommentOpener reports, for a "/*" at t.pos, the byte offset just
+// past the opener of a MySQL/MariaDB executable comment: "/*!", MariaDB's
+// "/*M!", and the optional version number after either. A version is exactly
+// five or six digits, as in the servers; shorter digit runs belong to the
+// content ("/*!12 1 */" holds "12 1"). It returns 0 for an ordinary comment
+// in this dialect or mode. live is false when the version is newer than the
+// reference versions above: the comment is then skipped like any other.
+func (t *Tokenizer) executableCommentOpener() (end int, live bool) {
+	if t.keepExecComments || t.inExec ||
+		(t.dialect != keywords.DialectMySQL && t.dialect != keywords.DialectMariaDB) {
+		return 0, false
+	}
+	i := t.pos.Index + 2
+	switch {
+	case i < len(t.input) && t.input[i] == '!':
+		i++
+	case i+1 < len(t.input) && t.input[i] == 'M' && t.input[i+1] == '!' && t.dialect == keywords.DialectMariaDB:
+		i += 2
+	default:
+		return 0, false
+	}
+	n := 0
+	for i+n < len(t.input) && t.input[i+n] >= '0' && t.input[i+n] <= '9' {
+		n++
+	}
+	switch {
+	case n >= 6:
+		n = 6
+	case n == 5:
+	default:
+		return i, true // no version: always live
+	}
+	version := 0
+	for _, c := range t.input[i : i+n] {
+		version = version*10 + int(c-'0')
+	}
+	limit := maxExecutableVersion5
+	if n == 6 {
+		limit = maxExecutableVersion6
+	}
+	return i + n, version <= limit
+}
+
+// beginExecutableComment consumes the opener of an executable comment, which
+// ends at byte offset openEnd, and starts lexing its content as SQL. The
+// opener is ASCII.
+func (t *Tokenizer) beginExecutableComment(openEnd int) {
+	t.execStart = t.pos.Index
+	t.inExec = true
+	n := openEnd - t.pos.Index
+	t.pos.Index += n
+	t.pos.Column += n
+}
+
+// endExecutableComment consumes the "*/" at t.pos that closes the executable
+// comment being lexed and records the whole comment in ExecutableComments.
+func (t *Tokenizer) endExecutableComment() {
+	t.pos.Index += 2
+	t.pos.Column += 2
+	t.inExec = false
+	t.ExecutableComments = append(t.ExecutableComments, models.Comment{
+		Text:   t.src[t.execStart:t.pos.Index],
+		Style:  models.BlockComment,
+		Start:  t.toSQLPosition(Position{Index: t.execStart}),
+		End:    t.toSQLPosition(t.pos),
+		Inline: t.hasCodeBeforeOnLine(t.execStart),
+	})
+}
+
+// skipLineComment consumes a line comment starting at t.pos whose opener is
+// openerLen bytes long ("--" is 2, the MySQL/MariaDB "#" is 1), up to and
 // including the next newline (or to the end of input), and records it in
 // t.Comments. The recorded text excludes the trailing newline. It returns a
 // token-limit error when the comment would exceed MaxTokens.
-func (t *Tokenizer) skipLineComment() error {
+func (t *Tokenizer) skipLineComment(openerLen int) error {
 	if err := t.commentLimitError(); err != nil {
 		return err
 	}
 	commentStartIdx := t.pos.Index
 	commentStartPos := t.toSQLPosition(t.pos)
-	t.pos.Index += 2 // "--"
-	t.pos.Column += 2
+	t.pos.Index += openerLen
+	t.pos.Column += openerLen
 	// Skip until end of line or EOF
 	for t.pos.Index < len(t.input) {
 		cr, csize := utf8.DecodeRune(t.input[t.pos.Index:])
@@ -1016,8 +1363,8 @@ func (t *Tokenizer) commentLimitError() error {
 }
 
 // skipBlockComment consumes a "/* ... */" comment starting at t.pos and
-// records it in t.Comments. Block comments do not nest. It returns an
-// unterminated-comment error when no closing "*/" follows, and a token-limit
+// records it in t.Comments. Block comments nest in PostgreSQL and SQL Server
+// and do not nest elsewhere. It returns an unterminated-comment error when no closing "*/" follows, and a token-limit
 // error when the comment would exceed MaxTokens.
 func (t *Tokenizer) skipBlockComment() error {
 	if err := t.commentLimitError(); err != nil {
@@ -1027,15 +1374,24 @@ func (t *Tokenizer) skipBlockComment() error {
 	commentStartPos := t.toSQLPosition(t.pos)
 	t.pos.Index += 2 // "/*"
 	t.pos.Column += 2
-	// Skip until */ or EOF
+	// PostgreSQL and SQL Server nest block comments: every "/*" inside needs
+	// its own "*/". The other dialects end the comment at the first "*/".
+	nests := !t.legacyLexing && (t.dialect == keywords.DialectPostgreSQL || t.dialect == keywords.DialectSQLServer)
+	depth := 1
+	// Skip until the matching */ or EOF
 	closed := false
 	for t.pos.Index < len(t.input) {
 		cr, csize := utf8.DecodeRune(t.input[t.pos.Index:])
 		t.pos.AdvanceRune(cr, csize)
 		if cr == '*' && t.pos.Index < len(t.input) && t.input[t.pos.Index] == '/' {
-			t.pos.AdvanceRune('/', 1) // End of block comment
-			closed = true
-			break
+			t.pos.AdvanceRune('/', 1)
+			if depth--; depth == 0 {
+				closed = true // End of block comment
+				break
+			}
+		} else if nests && cr == '/' && t.pos.Index < len(t.input) && t.input[t.pos.Index] == '*' {
+			t.pos.AdvanceRune('*', 1)
+			depth++
 		}
 	}
 	if !closed {
@@ -1056,8 +1412,51 @@ func isIdentifierStart(r rune) bool {
 	return isUnicodeIdentifierStart(r)
 }
 
+// readPrefixedWordString reads the string literal that the one- or
+// two-letter word ident introduces when the quote c directly follows it, the
+// word itself already consumed: a prefixed string (N'..', X'..', B'..',
+// E'..', q'[..]', see prefixed_string.go), Oracle nq'[..]', or BigQuery
+// r'..', b'..', rb'..' (see bigquery_strings.go), tried in that order. done
+// reports that a token was stored in out or that err is set; otherwise
+// nothing was consumed and ident is an ordinary word.
+func (t *Tokenizer) readPrefixedWordString(out *models.Token, ident string, c byte) (done bool, err error) {
+	if len(ident) == 1 && c == '\'' {
+		if tok, ok, err := t.readPrefixedString(ident[0]); ok || err != nil {
+			return true, storeToken(out, tok, err)
+		}
+	}
+	if !t.legacyLexing && len(ident) == 2 && (ident[0] == 'n' || ident[0] == 'N') && (ident[1] == 'q' || ident[1] == 'Q') &&
+		c == '\'' {
+		if tok, ok, err := t.readNationalAltQuotedString(); ok || err != nil {
+			return true, storeToken(out, tok, err)
+		}
+	}
+	if t.bigQueryLexing() {
+		if kind := bigQueryStringPrefix(ident); kind != 0 {
+			return true, t.readBigQueryPrefixedString(out, kind)
+		}
+	}
+	return false, nil
+}
+
 // readIdentifier reads an identifier (e.g. foo or foo.bar)
-func (t *Tokenizer) readIdentifier() (models.Token, error) {
+func (t *Tokenizer) readIdentifier(out *models.Token) error {
+	if (t.input[t.pos.Index] == 'U' || t.input[t.pos.Index] == 'u') && t.pos.Index+2 < len(t.input) &&
+		t.input[t.pos.Index+1] == '&' && (t.input[t.pos.Index+2] == '\'' || t.input[t.pos.Index+2] == '"') {
+		switch t.dialect {
+		case keywords.DialectPostgreSQL:
+			tok, err := t.readUnicodeEscape()
+			return storeToken(out, tok, err)
+		case keywords.DialectOracle, keywords.DialectSnowflake, keywords.DialectClickHouse:
+			// These dialects have neither U& literals nor an & operator, so
+			// U&'...' cannot be read as U & '...' (formatting would turn it
+			// into BITAND(U, '...') or bitAnd(U, '...')).
+			return errors.NewError(errors.ErrCodeUnsupportedFeature,
+				"unsupported feature: U& Unicode escape literals in "+string(t.dialect), t.toSQLPosition(t.pos)).
+				WithContext(t.src, 2).
+				WithHint("U&'...' is PostgreSQL syntax; write the characters directly")
+		}
+	}
 	start := t.pos.Index
 	r, size := utf8.DecodeRune(t.input[t.pos.Index:])
 	t.pos.AdvanceRune(r, size)
@@ -1067,39 +1466,40 @@ func (t *Tokenizer) readIdentifier() (models.Token, error) {
 
 	ident := t.src[start:t.pos.Index]
 
-	// Prefixed string literal: N'..', X'..', B'..', E'..', q'[..]' (see
-	// prefixed_string.go). Only a single letter directly followed by a quote
-	// qualifies.
-	if len(ident) == 1 && t.pos.Index < len(t.input) && t.input[t.pos.Index] == '\'' {
-		if tok, ok, err := t.readPrefixedString(ident[0]); ok || err != nil {
-			return tok, err
+	// A string prefix is one or two letters directly followed by a quote;
+	// one test keeps every other word off the three checks below.
+	if len(ident) <= 2 && t.pos.Index < len(t.input) {
+		if c := t.input[t.pos.Index]; c == '\'' || c == '"' {
+			if done, err := t.readPrefixedWordString(out, ident, c); done {
+				return err
+			}
 		}
 	}
 
 	word := t.newWord(ident)
 
 	// Determine token type based on whether it's a keyword. Pure-ASCII words
-	// are upper-cased into a stack buffer and the maps are indexed with
-	// m[string(b)], which the compiler performs without allocating. The
-	// string(kbuf[:n]) conversions below must stay inline in the index
-	// expressions; assigning them to a variable would force an allocation.
-	var kbuf [keywordKeyBufLen]byte
+	// are looked up word-at-a-time without allocating (kwFind).
 	var tokenType models.TokenType
 	isKeyword, compoundStart := false, false
+	e, ascii := kwFind(t.input, start, len(ident))
 	switch {
-	case len(ident) <= keywordKeyBufLen && asciiUpper(kbuf[:len(ident)], ident):
-		key := kbuf[:len(ident)]
-		tokenType, isKeyword = keywordTokenTypes[string(key)]
-		compoundStart = compoundKeywordStarts[string(key)]
-	case isASCII(ident):
-		// Pure-ASCII word longer than any keyword: cannot match.
+	case e != nil:
+		tokenType, isKeyword, compoundStart = e.typ, e.isKeyword, e.compoundStart
+	case ascii:
+		// Pure-ASCII word that is no keyword.
 	default:
 		// Non-ASCII word: keep Unicode case mapping so that, for example,
 		// U+017F (long s) folds to 'S' and U+0131 (dotless i) folds to 'I'
-		// exactly as strings.ToUpper does.
-		upper := strings.ToUpper(ident)
-		tokenType, isKeyword = keywordTokenTypes[upper]
-		compoundStart = compoundKeywordStarts[upper]
+		// exactly as strings.ToUpper does. Every keyword is ASCII and those
+		// two are the only runes that upper-case to ASCII (foldsToASCII), so
+		// any other non-ASCII word is an identifier without the allocation
+		// of strings.ToUpper or the map lookups.
+		if foldsToASCII(ident) {
+			upper := strings.ToUpper(ident)
+			tokenType, isKeyword = keywordTokenTypes[upper]
+			compoundStart = compoundKeywordStarts[upper]
+		}
 	}
 	if !isKeyword {
 		tokenType = models.TokenTypeIdentifier
@@ -1126,8 +1526,12 @@ func (t *Tokenizer) readIdentifier() (models.Token, error) {
 				nextIdent := t.src[nextStart:t.pos.Index]
 
 				// Check if it's a valid compound keyword. The key is built in
-				// the stack buffer; the joined Value string is only allocated
-				// on a hit.
+				// a stack buffer and the map is indexed with m[string(b)],
+				// which the compiler performs without allocating; the
+				// string(kbuf[:n]) conversion must stay inline in the index
+				// expression. The joined Value string is only allocated on a
+				// hit.
+				var kbuf [keywordKeyBufLen]byte
 				var compoundType models.TokenType
 				matched := false
 				n := len(ident) + 1 + len(nextIdent)
@@ -1136,10 +1540,12 @@ func (t *Tokenizer) readIdentifier() (models.Token, error) {
 					asciiUpper(kbuf[len(ident)+1:n], nextIdent) {
 					kbuf[len(ident)] = ' '
 					compoundType, matched = compoundKeywordTypes[string(kbuf[:n])]
-				} else if !isASCII(ident) || !isASCII(nextIdent) {
+				} else if foldsToASCII(ident) || foldsToASCII(nextIdent) {
 					compoundType, matched = compoundKeywordTypes[strings.ToUpper(ident+" "+nextIdent)]
 				}
-				// Otherwise: pure-ASCII pair longer than any compound key, no match.
+				// Otherwise no match: a pure-ASCII pair longer than any
+				// compound key, or a non-ASCII word with no rune that
+				// upper-cases to ASCII (every compound key is ASCII).
 
 				if matched {
 					// Exactly one ASCII space between the words: the joined
@@ -1151,11 +1557,11 @@ func (t *Tokenizer) readIdentifier() (models.Token, error) {
 					} else {
 						value = ident + " " + nextIdent
 					}
-					return models.Token{
+					return setToken(out, models.Token{
 						Type:  compoundType,
 						Word:  word,
 						Value: value,
-					}, nil
+					})
 				}
 			}
 		}
@@ -1164,11 +1570,112 @@ func (t *Tokenizer) readIdentifier() (models.Token, error) {
 		t.pos = savePos
 	}
 
-	return models.Token{
+	return setToken(out, models.Token{
 		Type:  tokenType,
 		Word:  word,
 		Value: ident,
-	}, nil
+	})
+}
+
+// scanAtName consumes the name after '@' or '@@' (t.pos is on its first
+// character, already known to start an identifier) when that name is plain,
+// so the caller can use the zero-copy slice t.src[atStart:t.pos.Index] as the
+// token value instead of concatenating "@"+name. It reports false, with the
+// position untouched, for every name readIdentifier would treat specially:
+// U&"..." escapes, a single letter directly before a quote (N'..' style
+// prefixed strings), a possible compound-keyword start (which readIdentifier
+// joins with the following word), and any non-ASCII name (Unicode case
+// folding can make it a keyword). The caller then takes the readIdentifier
+// path, so those inputs behave exactly as before.
+func (t *Tokenizer) scanAtName() bool {
+	start := t.pos.Index
+	c := t.input[start]
+	if c >= utf8.RuneSelf {
+		return false
+	}
+	if (c == 'U' || c == 'u') && start+2 < len(t.input) && t.input[start+1] == '&' &&
+		(t.input[start+2] == '\'' || t.input[start+2] == '"') {
+		return false
+	}
+	saved := t.pos
+	t.scanIdentifierTail()
+	end := t.pos.Index
+	ident := t.src[start:end]
+	if !isASCII(ident) ||
+		(len(ident) == 1 && end < len(t.input) && t.input[end] == '\'') {
+		t.pos = saved
+		return false
+	}
+	if len(ident) <= keywordKeyBufLen {
+		var kbuf [keywordKeyBufLen]byte
+		if kh, ok := asciiUpperHash(kbuf[:len(ident)], ident); ok {
+			if e := kwLookup(kh, kbuf[:len(ident)]); e != nil && e.compoundStart {
+				t.pos = saved
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// atFollowsNameChar reports whether the byte before offset i ends a name or a
+// quoted string: an identifier character or a quote.
+func (t *Tokenizer) atFollowsNameChar(i int) bool {
+	if i == 0 {
+		return false
+	}
+	switch c := t.input[i-1]; {
+	case c == '\'' || c == '"' || c == '`':
+		return true
+	case c >= utf8.RuneSelf || c == '_' || c == '$' || c >= '0' && c <= '9' || c|0x20 >= 'a' && c|0x20 <= 'z':
+		return true
+	}
+	return false
+}
+
+// scanDottedVariableTail extends a MySQL/MariaDB user variable name over the
+// ".part" segments that follow it: the name of @a.b is "a.b". A dot that no
+// identifier character follows is left alone.
+func (t *Tokenizer) scanDottedVariableTail() {
+	for t.pos.Index+1 < len(t.input) && t.input[t.pos.Index] == '.' {
+		nr, _ := utf8.DecodeRune(t.input[t.pos.Index+1:])
+		if !isIdentifierChar(nr) {
+			return
+		}
+		t.pos.Index++
+		t.pos.Column++
+		t.scanIdentifierTail()
+	}
+}
+
+// readQuotedUserVariable reads a quoted MySQL/MariaDB user variable such as
+// @`my var`, @'name' or @"name". atStart is the offset of the '@' and t.pos is
+// on the opening quote. The token is a placeholder whose value is the text as
+// written, quotes included. A doubled quote stands for the quote character;
+// backslash escapes the next character inside '...' and "..." names.
+func (t *Tokenizer) readQuotedUserVariable(out *models.Token, atStart int, quote rune) error {
+	openPos := t.pos
+	t.pos.Index++ // the quote is ASCII
+	t.pos.Column++
+	for t.pos.Index < len(t.input) {
+		cr, csize := utf8.DecodeRune(t.input[t.pos.Index:])
+		switch {
+		case cr == quote:
+			t.pos.AdvanceRune(cr, csize)
+			if t.pos.Index < len(t.input) && rune(t.input[t.pos.Index]) == quote {
+				t.pos.AdvanceRune(quote, 1) // doubled quote
+				continue
+			}
+			return setToken(out, models.Token{Type: models.TokenTypePlaceholder, Value: t.src[atStart:t.pos.Index]})
+		case cr == '\\' && quote != '`' && t.pos.Index+1 < len(t.input):
+			t.pos.AdvanceRune(cr, csize)
+			ncr, ncsize := utf8.DecodeRune(t.input[t.pos.Index:])
+			t.pos.AdvanceRune(ncr, ncsize)
+		default:
+			t.pos.AdvanceRune(cr, csize)
+		}
+	}
+	return errors.UnterminatedStringError(t.toSQLPosition(openPos), t.src)
 }
 
 // compoundKeywordStarts is a set of keywords that can start compound keywords
@@ -1287,7 +1794,7 @@ func quotedRune(r rune, strict bool) rune {
 // quote or invalid UTF-8 is returned as a substring of the input (#548).
 // Anything else, including every error, is handled by
 // readQuotedIdentifierSlow from the same position.
-func (t *Tokenizer) readQuotedIdentifier() (models.Token, error) {
+func (t *Tokenizer) readQuotedIdentifier(out *models.Token) error {
 	// Get and normalize opening quote
 	r, size := utf8.DecodeRune(t.input[t.pos.Index:])
 	quote := normalizeQuote(r)
@@ -1301,14 +1808,15 @@ func (t *Tokenizer) readQuotedIdentifier() (models.Token, error) {
 		word := t.newWord(v)
 		word.QuoteStyle = quote
 		// Double-quoted strings are identifiers in SQL
-		return models.Token{
+		return setToken(out, models.Token{
 			Type:  models.TokenTypeDoubleQuotedString,
 			Word:  word,
 			Value: v,
 			Quote: quote,
-		}, nil
+		})
 	}
-	return t.readQuotedIdentifierSlow(startPos, r)
+	tok, err := t.readQuotedIdentifierSlow(startPos, r)
+	return storeToken(out, tok, err)
 }
 
 // scanQuotedIdentFast scans a quoted identifier's content from t.pos on a
@@ -1425,7 +1933,7 @@ func (t *Tokenizer) readQuotedIdentifierSlow(startPos Position, opener rune) (mo
 // An identifier with no doubled backtick is returned as a substring of the
 // input (#548); otherwise, and on every error, readBacktickIdentifierSlow
 // runs from the same position.
-func (t *Tokenizer) readBacktickIdentifier() (models.Token, error) {
+func (t *Tokenizer) readBacktickIdentifier(out *models.Token) error {
 	startPos := t.pos.Clone()
 
 	// Skip opening backtick
@@ -1434,12 +1942,13 @@ func (t *Tokenizer) readBacktickIdentifier() (models.Token, error) {
 
 	if v, p, ok := t.scanBacktickFast(); ok {
 		t.pos = p
-		return models.Token{
+		return setToken(out, models.Token{
 			Type:  models.TokenTypeIdentifier, // Backtick identifiers are identifiers
 			Value: v,
-		}, nil
+		})
 	}
-	return t.readBacktickIdentifierSlow(startPos)
+	tok, err := t.readBacktickIdentifierSlow(startPos)
+	return storeToken(out, tok, err)
 }
 
 // scanBacktickFast scans a backtick identifier's content byte by byte on a
@@ -1512,7 +2021,7 @@ func (t *Tokenizer) readBacktickIdentifierSlow(startPos Position) (models.Token,
 		t.pos.Index++
 	}
 
-	return models.Token{}, errors.UnterminatedStringError(
+	return models.Token{}, errors.UnterminatedBacktickError(
 		t.toSQLPosition(startPos),
 		t.src,
 	)
@@ -1524,7 +2033,7 @@ func (t *Tokenizer) readBacktickIdentifierSlow(startPos Position) (models.Token,
 // rewritten Unicode quote or invalid UTF-8 is returned as a substring of the
 // input (#548). Anything else, including every error, is handled by
 // readQuotedStringSlow from the same position.
-func (t *Tokenizer) readQuotedString(quote rune) (models.Token, error) {
+func (t *Tokenizer) readQuotedString(out *models.Token, quote rune) error {
 	// Store start position for error reporting
 	startPos := t.pos
 
@@ -1535,7 +2044,7 @@ func (t *Tokenizer) readQuotedString(quote rune) (models.Token, error) {
 		next1, _ := utf8.DecodeRune(t.input[t.pos.Index+1:])
 		next2, _ := utf8.DecodeRune(t.input[t.pos.Index+2:])
 		if next1 == quote && next2 == quote {
-			return t.readTripleQuotedString(quote)
+			return t.readTripleQuotedString(out, quote)
 		}
 	}
 
@@ -1549,13 +2058,14 @@ func (t *Tokenizer) readQuotedString(quote rune) (models.Token, error) {
 
 	if v, p, ok := t.scanQuotedStringFast(quote, originalQuote == quote); ok {
 		t.pos = p
-		return models.Token{
-			Type:  quotedStringType(originalQuote),
+		return setToken(out, models.Token{
+			Type:  t.quotedStringTokenType(originalQuote),
 			Value: v,
 			Quote: originalQuote,
-		}, nil
+		})
 	}
-	return t.readQuotedStringSlow(startPos, originalQuote, quote)
+	tok, err := t.readQuotedStringSlow(startPos, originalQuote, quote)
+	return storeToken(out, tok, err)
 }
 
 // quotedStringType picks the token type of a quoted string literal from its
@@ -1657,7 +2167,7 @@ func (t *Tokenizer) readQuotedStringSlow(startPos Position, originalQuote, quote
 			t.pos.Column++
 
 			return models.Token{
-				Type:  quotedStringType(originalQuote),
+				Type:  t.quotedStringTokenType(originalQuote),
 				Value: buf.String(),
 				Quote: originalQuote,
 			}, nil
@@ -1720,21 +2230,22 @@ func (t *Tokenizer) readQuotedStringSlow(startPos Position, originalQuote, quote
 // Content without invalid UTF-8 is returned as a substring of the input
 // (#548); otherwise, and on every error, readTripleQuotedStringSlow runs from
 // the same position.
-func (t *Tokenizer) readTripleQuotedString(quote rune) (models.Token, error) {
+func (t *Tokenizer) readTripleQuotedString(out *models.Token, quote rune) error {
 	// Store start position for error reporting
 	startPos := t.pos
 
 	// Skip opening triple quotes
-	for i := 0; i < 3; i++ {
+	for range 3 {
 		r, size := utf8.DecodeRune(t.input[t.pos.Index:])
 		t.pos.AdvanceRune(r, size)
 	}
 
 	if v, p, ok := t.scanTripleQuotedFast(quote); ok {
 		t.pos = p
-		return tripleQuotedToken(quote, v), nil
+		return storeToken(out, tripleQuotedToken(quote, v), nil)
 	}
-	return t.readTripleQuotedStringSlow(startPos, quote)
+	tok, err := t.readTripleQuotedStringSlow(startPos, quote)
+	return storeToken(out, tok, err)
 }
 
 // tripleQuotedToken builds the token for a triple-quoted string.
@@ -1779,6 +2290,10 @@ func (t *Tokenizer) scanTripleQuotedFast(quote rune) (string, Position, bool) {
 		if r == utf8.RuneError && size == 1 {
 			return "", p, false
 		}
+		if r == '\\' && t.backslashEscapes() && !t.legacyBigQuery {
+			// An escape (\n, \', \\) is decoded by the slow reader.
+			return "", p, false
+		}
 		p.Index += size
 		if r == '\n' {
 			p.Line++
@@ -1813,6 +2328,16 @@ func (t *Tokenizer) readTripleQuotedStringSlow(startPos Position, quote rune) (m
 
 		// Handle regular characters
 		r, size := utf8.DecodeRune(t.input[t.pos.Index:])
+		if r == '\\' && t.backslashEscapes() && !t.legacyBigQuery {
+			if err := t.handleEscapeSequence(buf); err != nil {
+				return models.Token{}, errors.InvalidSyntaxError(
+					fmt.Sprintf("invalid escape sequence: %v", err),
+					t.getCurrentPosition(),
+					t.src,
+				)
+			}
+			continue
+		}
 		if r == '\n' {
 			buf.WriteRune(r)
 			t.pos.Index += size
@@ -1832,113 +2357,181 @@ func (t *Tokenizer) readTripleQuotedStringSlow(startPos Position, quote rune) (m
 	)
 }
 
-// readNumber reads an integer/float
-func (t *Tokenizer) readNumber(buf []byte) (models.Token, error) {
-	var start int
-	if buf == nil {
-		start = t.pos.Index
-	} else {
-		start = t.pos.Index - len(buf)
+// readNumber reads a dialect-specific numeric literal without decoding its spelling.
+func (t *Tokenizer) readNumber(out *models.Token, buf []byte) error {
+	start := t.pos.Index - len(buf)
+	separators := t.dialect == keywords.DialectPostgreSQL || t.dialect == keywords.DialectSQLite || t.dialect == keywords.DialectClickHouse
+	mysql := t.dialect == keywords.DialectMySQL || t.dialect == keywords.DialectMariaDB
+	if t.input[t.pos.Index] == '0' && t.pos.Index+1 < len(t.input) {
+		base := byte(0)
+		switch t.input[t.pos.Index+1] {
+		case 'x', 'X':
+			// 0x hex literals are accepted in every dialect, as before
+			// per-dialect lexing (SQL Server binary, MySQL/SQLite/
+			// ClickHouse/PostgreSQL 16 hex, BigQuery hex integers).
+			base = 16
+		case 'b', 'B':
+			if t.dialect == keywords.DialectPostgreSQL || t.dialect == keywords.DialectClickHouse || mysql {
+				base = 2
+			}
+		case 'o', 'O':
+			if t.dialect == keywords.DialectPostgreSQL {
+				base = 8
+			}
+		}
+		if base != 0 {
+			t.pos.Index += 2
+			t.pos.Column += 2
+			digits := t.pos.Index
+			// PostgreSQL also permits one separator immediately after a base prefix.
+			if t.dialect == keywords.DialectPostgreSQL && t.pos.Index+1 < len(t.input) &&
+				t.input[t.pos.Index] == '_' && numericDigit(t.input[t.pos.Index+1], base) {
+				t.pos.Index++
+				t.pos.Column++
+			}
+			t.readNumericDigits(base, separators)
+			if digits == t.pos.Index {
+				if mysql {
+					t.scanIdentifierTail()
+					return setToken(out, models.Token{Type: models.TokenTypeIdentifier, Value: t.src[start:t.pos.Index]})
+				}
+				return t.invalidNumeric(out, start)
+			}
+			return t.finishNumber(out, start, mysql)
+		}
 	}
-
-	// Hexadecimal literal: 0x1F (MySQL, MariaDB, SQLite, ClickHouse,
-	// PostgreSQL 16+). Only when a hex digit follows the prefix, so "0x" alone
-	// stays the number 0 followed by a word.
-	if t.input[t.pos.Index] == '0' && t.pos.Index+2 < len(t.input) &&
-		(t.input[t.pos.Index+1] == 'x' || t.input[t.pos.Index+1] == 'X') &&
-		isHexDigit(t.input[t.pos.Index+2]) {
-		t.pos.Index += 2
-		t.pos.Column += 2
-		for t.pos.Index < len(t.input) && isHexDigit(t.input[t.pos.Index]) {
+	t.readNumericDigits(10, separators)
+	if t.pos.Index < len(t.input) && t.input[t.pos.Index] == '.' {
+		next := t.pos.Index + 1
+		if next < len(t.input) && (t.input[next] == '.' || (nextIsWordStart(t.input[next:]) && !t.exponentAt(next))) {
+			return t.finishNumber(out, start, mysql)
+		}
+		t.pos.Index++
+		t.pos.Column++
+		t.readNumericDigits(10, separators)
+	}
+	if (t.dialect == keywords.DialectOracle || t.dialect == keywords.DialectGeneric) && t.storageUnitFollows(start) {
+		return setToken(out, models.Token{Type: models.TokenTypeNumber, Value: t.src[start:t.pos.Index]})
+	}
+	if t.pos.Index < len(t.input) && (t.input[t.pos.Index] == 'e' || t.input[t.pos.Index] == 'E') {
+		if mysql && !t.exponentAt(t.pos.Index) && !strings.Contains(t.src[start:t.pos.Index], ".") {
+			return t.finishNumber(out, start, true)
+		}
+		t.pos.Index++
+		t.pos.Column++
+		if t.pos.Index < len(t.input) && (t.input[t.pos.Index] == '+' || t.input[t.pos.Index] == '-') {
 			t.pos.Index++
 			t.pos.Column++
 		}
-		return models.Token{Type: models.TokenTypeNumber, Value: t.src[start:t.pos.Index]}, nil
+		digits := t.pos.Index
+		t.readNumericDigits(10, separators)
+		if digits == t.pos.Index {
+			return t.invalidNumeric(out, start)
+		}
 	}
+	// Oracle BINARY_DOUBLE / BINARY_FLOAT literals: 1d, 1.5f, 1e5D.
+	if t.dialect == keywords.DialectOracle && t.pos.Index < len(t.input) &&
+		strings.IndexByte("dDfF", t.input[t.pos.Index]) >= 0 && !t.identCharAt(t.pos.Index+1) {
+		t.pos.Index++
+		t.pos.Column++
+	}
+	return t.finishNumber(out, start, mysql)
+}
 
-	// Read integer part
+// storageUnitFollows reports whether the integer just read is an Oracle
+// storage size such as 100M, 8K or 2G: one K/M/G/T/P/E unit letter that is
+// not itself followed by a name character (nor, for E, an exponent sign).
+// Oracle accepts these wherever a size is expected (SIZE, MAXSIZE, RESIZE,
+// BLOCKSIZE, QUOTA, PRIVATE_SGA, ALTER SYSTEM SET ...); the generic dialect
+// keeps accepting them too. The number and unit stay separate tokens so
+// statement rendering retains its existing spelling and spacing.
+func (t *Tokenizer) storageUnitFollows(start int) bool {
+	i := t.pos.Index
+	if i >= len(t.input) || strings.IndexByte("kKmMgGtTpPeE", t.input[i]) < 0 || t.identCharAt(i+1) {
+		return false
+	}
+	if (t.input[i] == 'e' || t.input[i] == 'E') && i+1 < len(t.input) && (t.input[i+1] == '+' || t.input[i+1] == '-') {
+		return false
+	}
+	for j := start; j < i; j++ {
+		if t.input[j] < '0' || t.input[j] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+// identCharAt reports whether the input at idx starts a name character.
+func (t *Tokenizer) identCharAt(idx int) bool {
+	if idx >= len(t.input) {
+		return false
+	}
+	r, _ := utf8.DecodeRune(t.input[idx:])
+	return isIdentifierChar(r)
+}
+
+// readNumericDigits permits a single separator only between valid digits.
+func (t *Tokenizer) readNumericDigits(base byte, separators bool) {
+	digit := false
 	for t.pos.Index < len(t.input) {
-		r, size := utf8.DecodeRune(t.input[t.pos.Index:])
-		if r < '0' || r > '9' {
+		c := t.input[t.pos.Index]
+		if numericDigit(c, base) {
+			digit = true
+		} else if separators && digit && c == '_' && t.pos.Index+1 < len(t.input) && numericDigit(t.input[t.pos.Index+1], base) {
+			digit = false
+		} else {
 			break
 		}
-		t.pos.AdvanceRune(r, size)
+		t.pos.Index++
+		t.pos.Column++
 	}
+}
 
-	if t.pos.Index >= len(t.input) {
-		return models.Token{
-			Type:  models.TokenTypeNumber,
-			Value: t.src[start:t.pos.Index],
-		}, nil
+func numericDigit(c, base byte) bool {
+	if c >= '0' && c <= '9' {
+		return c-'0' < base
 	}
+	return base == 16 && (c >= 'a' && c <= 'f' || c >= 'A' && c <= 'F')
+}
 
-	// Look for decimal point
-	r, size := utf8.DecodeRune(t.input[t.pos.Index:])
-	if r == '.' {
-		// "5." is a complete number (a trailing decimal point) unless the dot
-		// belongs to what follows: a second dot or a word ("1.foo", "1..2").
-		// An exponent after the dot ("1.e5") still belongs to the number.
-		if next := t.pos.Index + 1; next < len(t.input) &&
-			(t.input[next] == '.' || (nextIsWordStart(t.input[next:]) && !t.exponentAt(next))) {
-			return models.Token{
-				Type:  models.TokenTypeNumber,
-				Value: t.src[start:t.pos.Index],
-			}, nil
-		}
-		t.pos.AdvanceRune(r, size)
-
-		// Fractional digits are optional ("5.").
-		for t.pos.Index < len(t.input) {
-			r, size = utf8.DecodeRune(t.input[t.pos.Index:])
-			if r < '0' || r > '9' {
-				break
-			}
-			t.pos.AdvanceRune(r, size)
-		}
-	}
-
-	// Look for exponent
+func (t *Tokenizer) finishNumber(out *models.Token, start int, mysql bool) error {
 	if t.pos.Index < len(t.input) {
-		r, size = utf8.DecodeRune(t.input[t.pos.Index:])
-		if r == 'e' || r == 'E' {
-			t.pos.AdvanceRune(r, size)
-
-			// Optional sign
-			if t.pos.Index < len(t.input) {
-				r, size = utf8.DecodeRune(t.input[t.pos.Index:])
-				if r == '+' || r == '-' {
-					t.pos.AdvanceRune(r, size)
+		r, _ := utf8.DecodeRune(t.input[t.pos.Index:])
+		if isIdentifierChar(r) {
+			if mysql {
+				// MySQL names may begin with digits (1x, 1e5x), but a
+				// number with a fraction or signed exponent ends there and
+				// the name that follows is an alias: 1.5a is 1.5 AS a.
+				if strings.ContainsAny(t.src[start:t.pos.Index], ".+-") {
+					return setToken(out, models.Token{Type: models.TokenTypeNumber, Value: t.src[start:t.pos.Index]})
 				}
+				t.scanIdentifierTail()
+				return setToken(out, models.Token{Type: models.TokenTypeIdentifier, Value: t.src[start:t.pos.Index]})
 			}
-
-			// Must have at least one digit
-			if t.pos.Index >= len(t.input) {
-				value := t.src[start:t.pos.Index]
-				return models.Token{}, errors.InvalidNumberError(value+" (expected digit in exponent)", t.getCurrentPosition(), t.src)
+			// Oracle and SQL Server end a number at a keyword written
+			// against it (SELECT 1FROM dual, FETCH FIRST 5ROWS ONLY); the
+			// generic dialect keeps accepting that too.
+			if (t.dialect == keywords.DialectOracle || t.dialect == keywords.DialectSQLServer ||
+				t.dialect == keywords.DialectGeneric) && t.keywordAt() {
+				return setToken(out, models.Token{Type: models.TokenTypeNumber, Value: t.src[start:t.pos.Index]})
 			}
-
-			r, _ = utf8.DecodeRune(t.input[t.pos.Index:])
-			if r < '0' || r > '9' {
-				value := t.src[start:t.pos.Index]
-				return models.Token{}, errors.InvalidNumberError(value+" (expected digit in exponent)", t.getCurrentPosition(), t.src)
-			}
-
-			// Read exponent part
-			for t.pos.Index < len(t.input) {
-				r, size = utf8.DecodeRune(t.input[t.pos.Index:])
-				if r < '0' || r > '9' {
-					_ = size // Mark as intentionally unused
-					break
-				}
-				t.pos.AdvanceRune(r, size)
-			}
+			return t.invalidNumeric(out, start)
 		}
 	}
+	return setToken(out, models.Token{Type: models.TokenTypeNumber, Value: t.src[start:t.pos.Index]})
+}
 
-	return models.Token{
-		Type:  models.TokenTypeNumber,
-		Value: t.src[start:t.pos.Index],
-	}, nil
+// keywordAt reports whether the name starting at the cursor is a keyword.
+func (t *Tokenizer) keywordAt() bool {
+	save := t.pos
+	t.scanIdentifierTail()
+	word := t.src[save.Index:t.pos.Index]
+	t.pos = save
+	return IsKeyword(word) && isASCII(word)
+}
+
+func (t *Tokenizer) invalidNumeric(out *models.Token, start int) error {
+	return errors.InvalidNumberError(t.src[start:t.pos.Index]+" (trailing junk after numeric literal)", t.getCurrentPosition(), t.src)
 }
 
 // isHexDigit reports whether c is an ASCII hexadecimal digit.
@@ -1988,59 +2581,69 @@ func (t *Tokenizer) leadingDotNumber() bool {
 }
 
 // readPunctuation picks out punctuation or operator tokens
-func (t *Tokenizer) readPunctuation() (models.Token, error) {
+func (t *Tokenizer) readPunctuation(out *models.Token) error {
 	if t.pos.Index >= len(t.input) {
-		return models.Token{}, errors.IncompleteStatementError(t.getCurrentPosition(), t.src)
+		return errors.IncompleteStatementError(t.getCurrentPosition(), t.src)
 	}
 	r, size := utf8.DecodeRune(t.input[t.pos.Index:])
 	switch r {
 	case '(':
 		t.pos.AdvanceRune(r, size)
-		return models.Token{Type: models.TokenTypeLeftParen, Value: "("}, nil
+		return setToken(out, models.Token{Type: models.TokenTypeLeftParen, Value: "("})
 	case ')':
 		t.pos.AdvanceRune(r, size)
-		return models.Token{Type: models.TokenTypeRightParen, Value: ")"}, nil
+		return setToken(out, models.Token{Type: models.TokenTypeRightParen, Value: ")"})
 	case '[':
 		// SQL Server and SQLite: [identifier] is a quoted identifier
 		if t.dialect == keywords.DialectSQLServer || t.dialect == keywords.DialectSQLite {
 			t.pos.AdvanceRune(r, size) // Consume [
 			contentStart := t.pos.Index
+			escaped := false
 			for t.pos.Index < len(t.input) {
 				ch, chSize := utf8.DecodeRune(t.input[t.pos.Index:])
 				if ch == ']' {
+					if t.dialect == keywords.DialectSQLServer && t.pos.Index+1 < len(t.input) && t.input[t.pos.Index+1] == ']' {
+						escaped = true
+						t.pos.Index += 2
+						t.pos.Column += 2
+						continue
+					}
 					v := t.src[contentStart:t.pos.Index]
+					if escaped {
+						v = strings.ReplaceAll(v, "]]", "]")
+					}
 					t.pos.AdvanceRune(ch, chSize) // Consume ]
-					return models.Token{Type: models.TokenTypeIdentifier, Value: v, Quote: '['}, nil
+					return setToken(out, models.Token{Type: models.TokenTypeIdentifier, Value: v, Quote: '['})
 				}
 				t.pos.AdvanceRune(ch, chSize)
 			}
 			// Report the opening '[', the byte just before contentStart.
-			return models.Token{}, errors.InvalidSyntaxError(
+			return errors.InvalidSyntaxError(
 				"unterminated bracket identifier",
 				t.toSQLPosition(Position{Index: contentStart - 1}),
 				t.src,
 			)
 		}
 		t.pos.AdvanceRune(r, size)
-		return models.Token{Type: models.TokenTypeLBracket, Value: "["}, nil
+		return setToken(out, models.Token{Type: models.TokenTypeLBracket, Value: "["})
 	case ']':
 		t.pos.AdvanceRune(r, size)
-		return models.Token{Type: models.TokenTypeRBracket, Value: "]"}, nil
+		return setToken(out, models.Token{Type: models.TokenTypeRBracket, Value: "]"})
 	case ',':
 		t.pos.AdvanceRune(r, size)
-		return models.Token{Type: models.TokenTypeComma, Value: ","}, nil
+		return setToken(out, models.Token{Type: models.TokenTypeComma, Value: ","})
 	case ';':
 		t.pos.AdvanceRune(r, size)
-		return models.Token{Type: models.TokenTypeSemicolon, Value: ";"}, nil
+		return setToken(out, models.Token{Type: models.TokenTypeSemicolon, Value: ";"})
 	case '.':
 		if t.leadingDotNumber() {
-			return t.readNumber(nil)
+			return t.readNumber(out, nil)
 		}
 		t.pos.AdvanceRune(r, size)
-		return models.Token{Type: models.TokenTypeDot, Value: "."}, nil
+		return setToken(out, models.Token{Type: models.TokenTypeDot, Value: "."})
 	case '+':
 		t.pos.AdvanceRune(r, size)
-		return models.Token{Type: models.TokenTypePlus, Value: "+"}, nil
+		return setToken(out, models.Token{Type: models.TokenTypePlus, Value: "+"})
 	case '-':
 		t.pos.AdvanceRune(r, size)
 		if t.pos.Index < len(t.input) {
@@ -2052,35 +2655,35 @@ func (t *Tokenizer) readPunctuation() (models.Token, error) {
 					thirdR, thirdSize := utf8.DecodeRune(t.input[t.pos.Index:])
 					if thirdR == '>' {
 						t.pos.AdvanceRune(thirdR, thirdSize)
-						return models.Token{Type: models.TokenTypeLongArrow, Value: "->>"}, nil
+						return setToken(out, models.Token{Type: models.TokenTypeLongArrow, Value: "->>"})
 					}
 				}
-				return models.Token{Type: models.TokenTypeArrow, Value: "->"}, nil
+				return setToken(out, models.Token{Type: models.TokenTypeArrow, Value: "->"})
 			}
 			// "--" line comments are handled by nextToken.
 		}
-		return models.Token{Type: models.TokenTypeMinus, Value: "-"}, nil
+		return setToken(out, models.Token{Type: models.TokenTypeMinus, Value: "-"})
 	case '*':
 		t.pos.AdvanceRune(r, size)
-		return models.Token{Type: models.TokenTypeMul, Value: "*"}, nil
+		return setToken(out, models.Token{Type: models.TokenTypeMul, Value: "*"})
 	case '/':
 		// "/*" block comments are handled by nextToken.
 		t.pos.AdvanceRune(r, size)
-		return models.Token{Type: models.TokenTypeDiv, Value: "/"}, nil
+		return setToken(out, models.Token{Type: models.TokenTypeDiv, Value: "/"})
 	case '=':
 		t.pos.AdvanceRune(r, size)
 		if t.pos.Index < len(t.input) {
 			nxtR, nxtSize := utf8.DecodeRune(t.input[t.pos.Index:])
 			if nxtR == '>' {
 				t.pos.AdvanceRune(nxtR, nxtSize)
-				return models.Token{Type: models.TokenTypeRArrow, Value: "=>"}, nil
+				return setToken(out, models.Token{Type: models.TokenTypeRArrow, Value: "=>"})
 			}
 			if nxtR == '=' {
 				t.pos.AdvanceRune(nxtR, nxtSize)
-				return models.Token{Type: models.TokenTypeDoubleEq, Value: "=="}, nil
+				return setToken(out, models.Token{Type: models.TokenTypeDoubleEq, Value: "=="})
 			}
 		}
-		return models.Token{Type: models.TokenTypeEq, Value: "="}, nil
+		return setToken(out, models.Token{Type: models.TokenTypeEq, Value: "="})
 	case '<':
 		t.pos.AdvanceRune(r, size)
 		if t.pos.Index < len(t.input) {
@@ -2092,66 +2695,105 @@ func (t *Tokenizer) readPunctuation() (models.Token, error) {
 				if t.pos.Index < len(t.input) && t.input[t.pos.Index] == '>' {
 					t.pos.Index++
 					t.pos.Column++
-					return models.Token{Type: models.TokenTypeSpaceship, Value: "<=>"}, nil
+					return setToken(out, models.Token{Type: models.TokenTypeSpaceship, Value: "<=>"})
 				}
-				return models.Token{Type: models.TokenTypeLtEq, Value: "<="}, nil
+				return setToken(out, models.Token{Type: models.TokenTypeLtEq, Value: "<="})
 			} else if nxtR == '<' {
 				t.pos.AdvanceRune(nxtR, nxtSize)
-				return models.Token{Type: models.TokenTypeShiftLeft, Value: "<<"}, nil
+				// <<= is the PostgreSQL "is contained within or equals"
+				// network operator.
+				if t.dialect == keywords.DialectPostgreSQL && !t.legacyLexing && t.pos.Index < len(t.input) && t.input[t.pos.Index] == '=' {
+					t.pos.Index++
+					t.pos.Column++
+					return setToken(out, models.Token{Type: models.TokenTypeCustomBinaryOperator, Value: "<<="})
+				}
+				return setToken(out, models.Token{Type: models.TokenTypeShiftLeft, Value: "<<"})
+			} else if nxtR == '#' && t.dialect == keywords.DialectPostgreSQL && !t.legacyLexing &&
+				t.pos.Index+1 < len(t.input) && t.input[t.pos.Index+1] == '>' {
+				// <#> is the pgvector negative inner product operator.
+				t.pos.Index += 2
+				t.pos.Column += 2
+				return setToken(out, models.Token{Type: models.TokenTypeCustomBinaryOperator, Value: "<#>"})
 			} else if nxtR == '-' && t.pos.Index+1 < len(t.input) && t.input[t.pos.Index+1] == '>' {
 				// <-> is the distance operator (PostgreSQL pg_trgm, PostGIS,
 				// pgvector).
 				t.pos.Index += 2
 				t.pos.Column += 2
-				return models.Token{Type: models.TokenTypeCustomBinaryOperator, Value: "<->"}, nil
+				return setToken(out, models.Token{Type: models.TokenTypeCustomBinaryOperator, Value: "<->"})
 			} else if nxtR == '>' {
 				t.pos.AdvanceRune(nxtR, nxtSize)
-				return models.Token{Type: models.TokenTypeNeq, Value: "<>"}, nil
+				return setToken(out, models.Token{Type: models.TokenTypeNeq, Value: "<>"})
 			} else if nxtR == '@' {
 				// <@ is the "is contained by" JSON operator
 				t.pos.AdvanceRune(nxtR, nxtSize)
-				return models.Token{Type: models.TokenTypeArrowAt, Value: "<@"}, nil
+				return setToken(out, models.Token{Type: models.TokenTypeArrowAt, Value: "<@"})
 			}
 		}
-		return models.Token{Type: models.TokenTypeLt, Value: "<"}, nil
+		return setToken(out, models.Token{Type: models.TokenTypeLt, Value: "<"})
 	case '>':
 		t.pos.AdvanceRune(r, size)
 		if t.pos.Index < len(t.input) {
 			nxtR, nxtSize := utf8.DecodeRune(t.input[t.pos.Index:])
 			if nxtR == '=' {
 				t.pos.AdvanceRune(nxtR, nxtSize)
-				return models.Token{Type: models.TokenTypeGtEq, Value: ">="}, nil
+				return setToken(out, models.Token{Type: models.TokenTypeGtEq, Value: ">="})
 			}
 			if nxtR == '>' {
 				t.pos.AdvanceRune(nxtR, nxtSize)
-				return models.Token{Type: models.TokenTypeShiftRight, Value: ">>"}, nil
+				// >>= is the PostgreSQL "contains or equals" network operator.
+				if t.dialect == keywords.DialectPostgreSQL && !t.legacyLexing && t.pos.Index < len(t.input) && t.input[t.pos.Index] == '=' {
+					t.pos.Index++
+					t.pos.Column++
+					return setToken(out, models.Token{Type: models.TokenTypeCustomBinaryOperator, Value: ">>="})
+				}
+				return setToken(out, models.Token{Type: models.TokenTypeShiftRight, Value: ">>"})
 			}
 		}
-		return models.Token{Type: models.TokenTypeGt, Value: ">"}, nil
+		return setToken(out, models.Token{Type: models.TokenTypeGt, Value: ">"})
 	case '!':
 		t.pos.AdvanceRune(r, size)
 		if t.pos.Index < len(t.input) {
 			nxtR, nxtSize := utf8.DecodeRune(t.input[t.pos.Index:])
 			if nxtR == '=' {
 				t.pos.AdvanceRune(nxtR, nxtSize)
-				return models.Token{Type: models.TokenTypeNeq, Value: "!="}, nil
+				return setToken(out, models.Token{Type: models.TokenTypeNeq, Value: "!="})
+			}
+			// T-SQL "not less than" and "not greater than" are >= and <=.
+			if t.dialect == keywords.DialectSQLServer && !t.legacyLexing && (nxtR == '<' || nxtR == '>') {
+				t.pos.AdvanceRune(nxtR, nxtSize)
+				if nxtR == '<' {
+					return setToken(out, models.Token{Type: models.TokenTypeGtEq, Value: ">="})
+				}
+				return setToken(out, models.Token{Type: models.TokenTypeLtEq, Value: "<="})
 			}
 			// Check for PostgreSQL regex operators !~ and !~*
 			if nxtR == '~' {
 				t.pos.AdvanceRune(nxtR, nxtSize)
+				// !~~ and !~~* are the PostgreSQL NOT LIKE and NOT ILIKE
+				// operators.
+				if t.dialect == keywords.DialectPostgreSQL && !t.legacyLexing && t.pos.Index < len(t.input) && t.input[t.pos.Index] == '~' {
+					t.pos.Index++
+					t.pos.Column++
+					if t.pos.Index < len(t.input) && t.input[t.pos.Index] == '*' {
+						t.pos.Index++
+						t.pos.Column++
+						return setToken(out, models.Token{Type: models.TokenTypeCustomBinaryOperator, Value: "!~~*"})
+					}
+					return setToken(out, models.Token{Type: models.TokenTypeCustomBinaryOperator, Value: "!~~"})
+				}
 				// Check for !~* (case-insensitive regex non-match)
 				if t.pos.Index < len(t.input) {
 					thirdR, thirdSize := utf8.DecodeRune(t.input[t.pos.Index:])
 					if thirdR == '*' {
 						t.pos.AdvanceRune(thirdR, thirdSize)
-						return models.Token{Type: models.TokenTypeExclamationMarkTildeAsterisk, Value: "!~*"}, nil
+						return setToken(out, models.Token{Type: models.TokenTypeExclamationMarkTildeAsterisk, Value: "!~*"})
 					}
 				}
 				// Just !~ (case-sensitive regex non-match)
-				return models.Token{Type: models.TokenTypeExclamationMarkTilde, Value: "!~"}, nil
+				return setToken(out, models.Token{Type: models.TokenTypeExclamationMarkTilde, Value: "!~"})
 			}
 		}
-		return models.Token{Type: models.TokenTypeExclamationMark, Value: "!"}, nil
+		return setToken(out, models.Token{Type: models.TokenTypeExclamationMark, Value: "!"})
 	case ':':
 		bindStart := t.pos.Index
 		t.pos.AdvanceRune(r, size)
@@ -2159,11 +2801,11 @@ func (t *Tokenizer) readPunctuation() (models.Token, error) {
 			nxtR, nxtSize := utf8.DecodeRune(t.input[t.pos.Index:])
 			if nxtR == ':' {
 				t.pos.AdvanceRune(nxtR, nxtSize)
-				return models.Token{Type: models.TokenTypeDoubleColon, Value: "::"}, nil
+				return setToken(out, models.Token{Type: models.TokenTypeDoubleColon, Value: "::"})
 			}
 			if nxtR == '=' {
 				t.pos.AdvanceRune(nxtR, nxtSize)
-				return models.Token{Type: models.TokenTypeAssignment, Value: ":="}, nil
+				return setToken(out, models.Token{Type: models.TokenTypeAssignment, Value: ":="})
 			}
 			// Oracle bind variables: positional :1, :2 and named :name (#520).
 			// Gated to Oracle and SQLite (named :name and @name parameters)
@@ -2178,31 +2820,50 @@ func (t *Tokenizer) readPunctuation() (models.Token, error) {
 						}
 						t.pos.AdvanceRune(rune(c), 1)
 					}
-					return models.Token{Type: models.TokenTypePlaceholder, Value: t.src[bindStart:t.pos.Index]}, nil
+					t.sqliteVariableTail(true)
+					return setToken(out, models.Token{Type: models.TokenTypePlaceholder, Value: t.src[bindStart:t.pos.Index]})
 				}
 				if isIdentifierStart(nxtR) {
 					t.pos.AdvanceRune(nxtR, nxtSize)
 					t.scanIdentifierTail()
-					return models.Token{Type: models.TokenTypePlaceholder, Value: t.src[bindStart:t.pos.Index]}, nil
+					t.sqliteVariableTail(false)
+					return setToken(out, models.Token{Type: models.TokenTypePlaceholder, Value: t.src[bindStart:t.pos.Index]})
+				}
+				// Oracle quoted bind name :"My Bind".
+				if nxtR == '"' && t.dialect == keywords.DialectOracle && !t.legacyLexing && !t.atFollowsNameChar(bindStart) {
+					openPos := t.pos
+					t.pos.AdvanceRune(nxtR, nxtSize)
+					for t.pos.Index < len(t.input) {
+						cr, csize := utf8.DecodeRune(t.input[t.pos.Index:])
+						t.pos.AdvanceRune(cr, csize)
+						if cr == '"' {
+							if t.pos.Index < len(t.input) && t.input[t.pos.Index] == '"' {
+								t.pos.AdvanceRune('"', 1) // doubled quote
+								continue
+							}
+							return setToken(out, models.Token{Type: models.TokenTypePlaceholder, Value: t.src[bindStart:t.pos.Index]})
+						}
+					}
+					return errors.UnterminatedStringError(t.toSQLPosition(openPos), t.src)
 				}
 			}
 		}
-		return models.Token{Type: models.TokenTypeColon, Value: ":"}, nil
+		return setToken(out, models.Token{Type: models.TokenTypeColon, Value: ":"})
 	case '%':
 		t.pos.AdvanceRune(r, size)
-		return models.Token{Type: models.TokenTypeMod, Value: "%"}, nil
+		return setToken(out, models.Token{Type: models.TokenTypeMod, Value: "%"})
 	case '|':
 		t.pos.AdvanceRune(r, size)
 		if t.pos.Index < len(t.input) {
 			nxtR, nxtSize := utf8.DecodeRune(t.input[t.pos.Index:])
 			if nxtR == '|' {
 				t.pos.AdvanceRune(nxtR, nxtSize)
-				return models.Token{Type: models.TokenTypeStringConcat, Value: "||"}, nil
+				return setToken(out, models.Token{Type: models.TokenTypeStringConcat, Value: "||"})
 			}
 		}
-		return models.Token{Type: models.TokenTypePipe, Value: "|"}, nil
+		return setToken(out, models.Token{Type: models.TokenTypePipe, Value: "|"})
 	case '\'':
-		return t.readQuotedString('\'')
+		return t.readQuotedString(out, '\'')
 	case '&':
 		t.pos.AdvanceRune(r, size)
 		// Check for && (array overlap operator)
@@ -2210,21 +2871,29 @@ func (t *Tokenizer) readPunctuation() (models.Token, error) {
 			nextR, nextSize := utf8.DecodeRune(t.input[t.pos.Index:])
 			if nextR == '&' {
 				t.pos.AdvanceRune(nextR, nextSize)
-				return models.Token{Type: models.TokenTypeOverlap, Value: "&&"}, nil
+				return setToken(out, models.Token{Type: models.TokenTypeOverlap, Value: "&&"})
 			}
 		}
 		// Just a standalone & symbol
-		return models.Token{Type: models.TokenTypeAmpersand, Value: "&"}, nil
+		return setToken(out, models.Token{Type: models.TokenTypeAmpersand, Value: "&"})
 	case '@':
+		atStart := t.pos.Index
 		t.pos.AdvanceRune(r, size)
 		// Check for PostgreSQL array operators and parameter syntax
 		if t.pos.Index < len(t.input) {
 			nextR, nextSize := utf8.DecodeRune(t.input[t.pos.Index:])
 
+			// @? is the PostgreSQL jsonpath existence operator. Elsewhere '?'
+			// is a placeholder, so the pair is not an operator there.
+			if nextR == '?' && t.dialect == keywords.DialectPostgreSQL && !t.legacyLexing {
+				t.pos.AdvanceRune(nextR, nextSize)
+				return setToken(out, models.Token{Type: models.TokenTypeCustomBinaryOperator, Value: "@?"})
+			}
+
 			// Check for @> (contains operator)
 			if nextR == '>' {
 				t.pos.AdvanceRune(nextR, nextSize)
-				return models.Token{Type: models.TokenTypeAtArrow, Value: "@>"}, nil
+				return setToken(out, models.Token{Type: models.TokenTypeAtArrow, Value: "@>"})
 			}
 
 			// Check for @@ (full text search operator or SQL Server global variable)
@@ -2234,34 +2903,75 @@ func (t *Tokenizer) readPunctuation() (models.Token, error) {
 				if t.dialect == keywords.DialectSQLServer && t.pos.Index < len(t.input) {
 					peekR, _ := utf8.DecodeRune(t.input[t.pos.Index:])
 					if isIdentifierStart(peekR) {
-						identToken, err := t.readIdentifier()
-						if err != nil {
-							return models.Token{}, err
+						if t.scanAtName() {
+							return setToken(out, models.Token{
+								Type:  models.TokenTypeIdentifier,
+								Value: t.src[atStart:t.pos.Index],
+							})
 						}
-						return models.Token{
+						if err := t.readIdentifier(out); err != nil {
+							return err
+						}
+						return setToken(out, models.Token{
 							Type:  models.TokenTypeIdentifier,
-							Value: "@@" + identToken.Value,
-						}, nil
+							Value: "@@" + out.Value,
+						})
 					}
 				}
-				return models.Token{Type: models.TokenTypeAtAt, Value: "@@"}, nil
+				return setToken(out, models.Token{Type: models.TokenTypeAtAt, Value: "@@"})
+			}
+
+			// MySQL and MariaDB user variables may be quoted (@`my var`,
+			// @'name', @"name") and their unquoted names may contain dots
+			// (@a.b is one variable).
+			// A '@' that touches the name or quoted string before it is the
+			// separator of an account name ('app'@'host', app@localhost.com),
+			// not the start of a variable.
+			mysqlFamily := !t.legacyLexing && (t.dialect == keywords.DialectMySQL || t.dialect == keywords.DialectMariaDB) &&
+				!t.atFollowsNameChar(atStart)
+			if mysqlFamily && (nextR == '`' || nextR == '\'' || nextR == '"') {
+				return t.readQuotedUserVariable(out, atStart, nextR)
+			}
+
+			// SQLite reads @ and the name characters after it as one
+			// parameter, a name of digits (@1) and a Tcl-style suffix
+			// (@a::b, @a(1)) included.
+			if t.dialect == keywords.DialectSQLite && !t.legacyLexing && (isIdentifierStart(nextR) || nextR >= '0' && nextR <= '9' || t.sqliteScopedName()) {
+				t.scanIdentifierTail()
+				t.sqliteVariableTail(false)
+				return setToken(out, models.Token{Type: models.TokenTypePlaceholder, Value: t.src[atStart:t.pos.Index]})
 			}
 
 			// Check for parameter syntax (@variable)
 			if isIdentifierStart(nextR) {
-				// This is a parameter like @variable, read the identifier part
-				identToken, err := t.readIdentifier()
-				if err != nil {
-					return models.Token{}, err
+				if t.scanAtName() {
+					if mysqlFamily {
+						t.scanDottedVariableTail()
+					}
+					return setToken(out, models.Token{
+						Type:  models.TokenTypePlaceholder,
+						Value: t.src[atStart:t.pos.Index],
+					})
 				}
-				return models.Token{
+				// This is a parameter like @variable, read the identifier part
+				if err := t.readIdentifier(out); err != nil {
+					return err
+				}
+				if mysqlFamily && t.pos.Index < len(t.input) && t.input[t.pos.Index] == '.' {
+					t.scanDottedVariableTail()
+					return setToken(out, models.Token{
+						Type:  models.TokenTypePlaceholder,
+						Value: t.src[atStart:t.pos.Index],
+					})
+				}
+				return setToken(out, models.Token{
 					Type:  models.TokenTypePlaceholder,
-					Value: "@" + identToken.Value,
-				}, nil
+					Value: "@" + out.Value,
+				})
 			}
 		}
 		// Just a standalone @ symbol
-		return models.Token{Type: models.TokenTypeAtSign, Value: "@"}, nil
+		return setToken(out, models.Token{Type: models.TokenTypeAtSign, Value: "@"})
 	case '#':
 		// SQL Server dialect: #temp and ##global temp table identifiers
 		if t.dialect == keywords.DialectSQLServer {
@@ -2285,14 +2995,14 @@ func (t *Tokenizer) readPunctuation() (models.Token, error) {
 						}
 						t.pos.AdvanceRune(cr, cs)
 					}
-					return models.Token{
+					return setToken(out, models.Token{
 						Type:  models.TokenTypeIdentifier,
 						Value: t.src[start:t.pos.Index],
-					}, nil
+					})
 				}
 			}
 			// Not followed by identifier - fall through to standalone #
-			return models.Token{Type: models.TokenTypeSharp, Value: t.src[start:t.pos.Index]}, nil
+			return setToken(out, models.Token{Type: models.TokenTypeSharp, Value: t.src[start:t.pos.Index]})
 		}
 		t.pos.AdvanceRune(r, size)
 		// Check for PostgreSQL JSON operators
@@ -2307,20 +3017,20 @@ func (t *Tokenizer) readPunctuation() (models.Token, error) {
 					thirdR, thirdSize := utf8.DecodeRune(t.input[t.pos.Index:])
 					if thirdR == '>' {
 						t.pos.AdvanceRune(thirdR, thirdSize)
-						return models.Token{Type: models.TokenTypeHashLongArrow, Value: "#>>"}, nil
+						return setToken(out, models.Token{Type: models.TokenTypeHashLongArrow, Value: "#>>"})
 					}
 				}
-				return models.Token{Type: models.TokenTypeHashArrow, Value: "#>"}, nil
+				return setToken(out, models.Token{Type: models.TokenTypeHashArrow, Value: "#>"})
 			}
 
 			// Check for #- (delete at JSON path)
 			if nextR == '-' {
 				t.pos.AdvanceRune(nextR, nextSize)
-				return models.Token{Type: models.TokenTypeHashMinus, Value: "#-"}, nil
+				return setToken(out, models.Token{Type: models.TokenTypeHashMinus, Value: "#-"})
 			}
 		}
 		// Just a standalone # symbol
-		return models.Token{Type: models.TokenTypeSharp, Value: "#"}, nil
+		return setToken(out, models.Token{Type: models.TokenTypeSharp, Value: "#"})
 	case '?':
 		qStart := t.pos.Index
 		t.pos.AdvanceRune(r, size)
@@ -2330,16 +3040,17 @@ func (t *Tokenizer) readPunctuation() (models.Token, error) {
 		// operator lookahead below.
 		if t.dialect == keywords.DialectMySQL ||
 			t.dialect == keywords.DialectMariaDB ||
-			t.dialect == keywords.DialectSQLite {
+			t.dialect == keywords.DialectSQLite ||
+			t.bigQueryLexing() {
 			// SQLite also numbers its parameters: ?1, ?2.
 			if t.dialect == keywords.DialectSQLite {
 				for t.pos.Index < len(t.input) && t.input[t.pos.Index] >= '0' && t.input[t.pos.Index] <= '9' {
 					t.pos.Index++
 					t.pos.Column++
 				}
-				return models.Token{Type: models.TokenTypePlaceholder, Value: t.src[qStart:t.pos.Index]}, nil
+				return setToken(out, models.Token{Type: models.TokenTypePlaceholder, Value: t.src[qStart:t.pos.Index]})
 			}
-			return models.Token{Type: models.TokenTypePlaceholder, Value: "?"}, nil
+			return setToken(out, models.Token{Type: models.TokenTypePlaceholder, Value: "?"})
 		}
 		// Check for PostgreSQL JSON operators
 		if t.pos.Index < len(t.input) {
@@ -2348,17 +3059,17 @@ func (t *Tokenizer) readPunctuation() (models.Token, error) {
 			// Check for ?| (any key exists)
 			if nextR == '|' {
 				t.pos.AdvanceRune(nextR, nextSize)
-				return models.Token{Type: models.TokenTypeQuestionPipe, Value: "?|"}, nil
+				return setToken(out, models.Token{Type: models.TokenTypeQuestionPipe, Value: "?|"})
 			}
 
 			// Check for ?& (all keys exist)
 			if nextR == '&' {
 				t.pos.AdvanceRune(nextR, nextSize)
-				return models.Token{Type: models.TokenTypeQuestionAnd, Value: "?&"}, nil
+				return setToken(out, models.Token{Type: models.TokenTypeQuestionAnd, Value: "?&"})
 			}
 		}
 		// Just a standalone ? symbol (used for single key existence check)
-		return models.Token{Type: models.TokenTypeQuestion, Value: "?"}, nil
+		return setToken(out, models.Token{Type: models.TokenTypeQuestion, Value: "?"})
 	case '$':
 		// Handle PostgreSQL positional parameters ($1, $2, etc.)
 		t.pos.AdvanceRune(r, size)
@@ -2375,9 +3086,17 @@ func (t *Tokenizer) readPunctuation() (models.Token, error) {
 					}
 					t.pos.AdvanceRune(digitR, digitSize)
 				}
+				t.sqliteVariableTail(true)
 				// The '$' is the single byte just before start.
-				return models.Token{Type: models.TokenTypePlaceholder, Value: t.src[start-1 : t.pos.Index]}, nil
+				return setToken(out, models.Token{Type: models.TokenTypePlaceholder, Value: t.src[start-1 : t.pos.Index]})
 			}
+		}
+		// SQLite Tcl-style $::name (a name in the global namespace) is one
+		// parameter.
+		if t.sqliteScopedName() {
+			dollar := t.pos.Index - 1
+			t.sqliteVariableTail(false)
+			return setToken(out, models.Token{Type: models.TokenTypePlaceholder, Value: t.src[dollar:t.pos.Index]})
 		}
 		// PostgreSQL dollar-quoted strings: $$...$$ or $tag$...$tag$
 		// Check if this starts a dollar-quoted string
@@ -2403,7 +3122,10 @@ func (t *Tokenizer) readPunctuation() (models.Token, error) {
 				// variables, SQL Server $action). Emit it as one placeholder
 				// token that keeps the name, like @name and Oracle :name.
 				if t.pos.Index >= len(t.input) || t.input[t.pos.Index] != '$' {
-					return models.Token{Type: models.TokenTypePlaceholder, Value: t.src[tagStart-1 : t.pos.Index]}, nil
+					if t.pos.Index > tagStart {
+						t.sqliteVariableTail(false)
+					}
+					return setToken(out, models.Token{Type: models.TokenTypePlaceholder, Value: t.src[tagStart-1 : t.pos.Index]})
 				}
 				// The opening tag "$tag$" runs from the '$' just before
 				// tagStart through the '$' at t.pos.Index.
@@ -2423,7 +3145,7 @@ func (t *Tokenizer) readPunctuation() (models.Token, error) {
 								t.pos.AdvanceRune(cr, cs)
 								i += cs
 							}
-							return models.Token{Type: models.TokenTypeDollarQuotedString, Value: content}, nil
+							return setToken(out, models.Token{Type: models.TokenTypeDollarQuotedString, Value: content})
 						}
 					}
 					cr, cs := utf8.DecodeRune(t.input[t.pos.Index:])
@@ -2431,23 +3153,29 @@ func (t *Tokenizer) readPunctuation() (models.Token, error) {
 				}
 				// Unterminated dollar-quoted string: report the opening
 				// tag's leading '$', the byte just before tagStart.
-				return models.Token{}, errors.UnterminatedStringError(
+				return errors.UnterminatedStringError(
 					t.toSQLPosition(Position{Index: tagStart - 1}),
 					t.src,
 				)
 			}
 		}
 		// Standalone $ - treat as placeholder
-		return models.Token{Type: models.TokenTypePlaceholder, Value: "$"}, nil
+		return setToken(out, models.Token{Type: models.TokenTypePlaceholder, Value: "$"})
 	case '^':
 		t.pos.AdvanceRune(r, size)
 		// ^@ is the PostgreSQL starts-with operator.
 		if t.pos.Index < len(t.input) && t.input[t.pos.Index] == '@' {
 			t.pos.Index++
 			t.pos.Column++
-			return models.Token{Type: models.TokenTypeCaretAt, Value: "^@"}, nil
+			return setToken(out, models.Token{Type: models.TokenTypeCaretAt, Value: "^@"})
 		}
-		return models.Token{Type: models.TokenTypeCaret, Value: "^"}, nil
+		// ^= is Oracle's spelling of !=.
+		if t.dialect == keywords.DialectOracle && !t.legacyLexing && t.pos.Index < len(t.input) && t.input[t.pos.Index] == '=' {
+			t.pos.Index++
+			t.pos.Column++
+			return setToken(out, models.Token{Type: models.TokenTypeNeq, Value: "!="})
+		}
+		return setToken(out, models.Token{Type: models.TokenTypeCaret, Value: "^"})
 	case '{':
 		if t.dialect == keywords.DialectClickHouse {
 			if end := t.clickHouseParamEnd(); end > 0 {
@@ -2456,14 +3184,14 @@ func (t *Tokenizer) readPunctuation() (models.Token, error) {
 					cr, cs := utf8.DecodeRune(t.input[t.pos.Index:])
 					t.pos.AdvanceRune(cr, cs)
 				}
-				return models.Token{Type: models.TokenTypePlaceholder, Value: t.src[start:end]}, nil
+				return setToken(out, models.Token{Type: models.TokenTypePlaceholder, Value: t.src[start:end]})
 			}
 		}
 		t.pos.AdvanceRune(r, size)
-		return models.Token{Type: models.TokenTypeLBrace, Value: "{"}, nil
+		return setToken(out, models.Token{Type: models.TokenTypeLBrace, Value: "{"})
 	case '}':
 		t.pos.AdvanceRune(r, size)
-		return models.Token{Type: models.TokenTypeRBrace, Value: "}"}, nil
+		return setToken(out, models.Token{Type: models.TokenTypeRBrace, Value: "}"})
 	case '~':
 		// Handle PostgreSQL regex operators ~ and ~*
 		t.pos.AdvanceRune(r, size)
@@ -2472,18 +3200,18 @@ func (t *Tokenizer) readPunctuation() (models.Token, error) {
 			nextR, nextSize := utf8.DecodeRune(t.input[t.pos.Index:])
 			if nextR == '*' {
 				t.pos.AdvanceRune(nextR, nextSize)
-				return models.Token{Type: models.TokenTypeTildeAsterisk, Value: "~*"}, nil
+				return setToken(out, models.Token{Type: models.TokenTypeTildeAsterisk, Value: "~*"})
 			}
 		}
 		// Just ~ (case-sensitive regex match)
-		return models.Token{Type: models.TokenTypeTilde, Value: "~"}, nil
+		return setToken(out, models.Token{Type: models.TokenTypeTilde, Value: "~"})
 	}
 
 	if isIdentifierStart(r) {
-		return t.readIdentifier()
+		return t.readIdentifier(out)
 	}
 
-	return models.Token{}, errors.UnexpectedCharError(r, t.getCurrentPosition(), t.src)
+	return errors.UnexpectedCharError(r, t.getCurrentPosition(), t.src)
 }
 
 // lineIndexAt returns the index into t.lineStarts of the line containing the
@@ -2572,37 +3300,109 @@ func isIdentifierChar(r rune) bool {
 	return isUnicodeIdentifierPart(r)
 }
 
+// sqliteVariableTail extends a SQLite parameter ($name, :name, @name, $1,
+// :1) the way SQLite's tokenizer reads it, under the SQLite dialect only:
+//   - after digits (digits is true), further name characters, so :1a is one
+//     parameter;
+//   - the Tcl-style suffix: any number of "::" followed by name characters
+//     ($ns::name is one parameter; SQLite has no :: cast) and a final
+//     "(...)" holding no white space ($a(1)).
+//
+// A "(" without a ")" before white space is left to the caller, as before:
+// SQLite rejects that token.
+func (t *Tokenizer) sqliteVariableTail(digits bool) {
+	if t.dialect != keywords.DialectSQLite || t.legacyLexing {
+		return
+	}
+	if digits {
+		t.scanIdentifierTail()
+	}
+	in := t.input
+	for t.pos.Index < len(in) {
+		switch c := in[t.pos.Index]; {
+		case c == ':' && t.pos.Index+1 < len(in) && in[t.pos.Index+1] == ':':
+			t.pos.Index += 2
+			t.pos.Column += 2
+			t.scanIdentifierTail()
+		case c == '(':
+			j := t.pos.Index + 1
+			for j < len(in) && in[j] != ')' && !isSQLiteSpace(in[j]) {
+				j++
+			}
+			if j < len(in) && in[j] == ')' {
+				for t.pos.Index <= j {
+					r, size := utf8.DecodeRune(in[t.pos.Index:])
+					t.pos.AdvanceRune(r, size)
+				}
+			}
+			return
+		default:
+			return
+		}
+	}
+}
+
+// sqliteScopedName reports whether the input at the cursor is "::" and a
+// name character, under the SQLite dialect: SQLite reads $::name and
+// @::name as one parameter (a Tcl name in the global namespace).
+func (t *Tokenizer) sqliteScopedName() bool {
+	if t.dialect != keywords.DialectSQLite || t.legacyLexing {
+		return false
+	}
+	in, i := t.input, t.pos.Index
+	if i+2 >= len(in) || in[i] != ':' || in[i+1] != ':' {
+		return false
+	}
+	r, _ := utf8.DecodeRune(in[i+2:])
+	return isIdentifierChar(r)
+}
+
+// isSQLiteSpace reports SQLite's white space bytes (sqlite3Isspace).
+func isSQLiteSpace(c byte) bool {
+	return c == ' ' || c >= '\t' && c <= '\r'
+}
+
 // scanIdentifierTail advances the cursor over identifier-part characters.
 //
-// ASCII bytes are classified directly from the input without decoding. For
-// them, Index++/Column++ is exactly equivalent to Position.AdvanceRune because
-// no ASCII identifier byte is '\n' (so Line and LastNL never change). Multi-byte
-// runes fall back to utf8.DecodeRune. Do not reuse this for any character class
-// that can contain a newline.
+// ASCII bytes are classified directly from the input without decoding, with
+// the cursor in a local; Index and Column are stored once per ASCII run.
+// Moving Column with Index is exactly equivalent to Position.AdvanceRune for
+// them because no ASCII identifier byte is '\n' (so Line and LastNL never
+// change). Multi-byte runes fall back to utf8.DecodeRune and AdvanceRune. Do
+// not reuse this for any character class that can contain a newline.
 func (t *Tokenizer) scanIdentifierTail() {
-	for t.pos.Index < len(t.input) {
-		if c := t.input[t.pos.Index]; c < utf8.RuneSelf {
+	in := t.input
+	i := t.pos.Index
+	for {
+		start := i
+		for i < len(in) {
+			c := in[i]
+			if c >= utf8.RuneSelf {
+				break
+			}
 			if !asciiIdentPart[c] {
 				// '$' continues a name (Oracle v$session, Snowflake
 				// SYSTEM$TYPEOF, PostgreSQL a$b) and so does '#' in Oracle (a#).
 				// Neither can start one; scanIdentifierTail is only called
-				// after the first character.
-				if c == '$' || (c == '#' && t.dialect == keywords.DialectOracle) {
-					t.pos.Index++
-					t.pos.Column++
-					continue
+				// after the first character, or on a first character the
+				// caller has already checked with isIdentifierStart.
+				if c != '$' && (c != '#' || t.dialect != keywords.DialectOracle) {
+					break
 				}
-				return
 			}
-			t.pos.Index++
-			t.pos.Column++
-			continue
+			i++
 		}
-		r, size := utf8.DecodeRune(t.input[t.pos.Index:])
+		t.pos.Index = i
+		t.pos.Column += i - start
+		if i >= len(in) || in[i] < utf8.RuneSelf {
+			return
+		}
+		r, size := utf8.DecodeRune(in[i:])
 		if !isIdentifierChar(r) {
 			return
 		}
 		t.pos.AdvanceRune(r, size)
+		i = t.pos.Index
 	}
 }
 
@@ -2631,4 +3431,20 @@ func (t *Tokenizer) hasCodeBeforeOnLine(idx int) bool {
 		}
 	}
 	return t.inlCode
+}
+
+// locSlow is the out-of-window path of the inlined location lookup: it uses
+// toSQLPosition and then caches the located line as the new window.
+func (t *Tokenizer) locSlow(idx int) models.Location {
+	loc := t.toSQLPosition(Position{Index: idx})
+	li := t.posCacheLine
+	if li < len(t.lineStarts) {
+		t.curLi, t.curLS = li, t.lineStarts[li]
+		if li+1 < len(t.lineStarts) {
+			t.nextLS = t.lineStarts[li+1]
+		} else {
+			t.nextLS = len(t.input) + 1
+		}
+	}
+	return loc
 }

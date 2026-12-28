@@ -21,6 +21,7 @@ import (
 	"log"
 	"net/http"
 	"regexp"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -29,6 +30,7 @@ import (
 	mcpserver "github.com/mark3labs/mcp-go/server"
 	"github.com/mark3labs/mcp-go/util"
 
+	"github.com/ajitpratap0/GoSQLX/internal/mcphttp"
 	"github.com/ajitpratap0/GoSQLX/pkg/gosqlx"
 	sqlkeywords "github.com/ajitpratap0/GoSQLX/pkg/sql/keywords"
 )
@@ -51,18 +53,23 @@ type Server struct {
 }
 
 // serverInstructions is returned in the initialize result so the client
-// model knows when to reach for each tool.
-const serverInstructions = `GoSQLX parses, validates, formats, lints, and security-scans SQL locally. ` +
+// model knows when to reach for each tool. The dialect sentence is built from
+// keywords.DialectNames and DialectAliases, so it cannot drift from the enum.
+var serverInstructions = `GoSQLX parses, validates, formats, lints, and security-scans SQL locally. ` +
 	`All tools are read-only, deterministic, and never connect to a database or execute SQL.
 
 Pick the narrowest tool for the request:
-- analyze_sql: one-shot review of a query (validity, statement types, tables/columns/functions, security findings, lint violations, formatted SQL). Prefer it when the user asks to "review", "check", or "analyze" SQL; hosts that support MCP Apps render it as an interactive report.
-- validate_sql: is the SQL syntactically valid, optionally for a specific dialect (postgresql, mysql, mariadb, sqlserver, oracle, sqlite, snowflake, clickhouse).
+- analyze_sql: one-shot review of a query (validity, statement types, tables/columns/functions, security findings, lint verdict and violations, formatted SQL). Prefer it when the user asks to "review", "check", or "analyze" SQL; hosts that support MCP Apps render it as an interactive report.
+- validate_sql: is the SQL syntactically valid; unchecked_statements lists procedural code accepted as text without a full syntax check.
 - format_sql: pretty-print SQL, one clause per line. Options: uppercase_keywords=true upper-cases all keywords, but not data type names (default false: clause keywords upper-case, other keywords such as like may keep their input case); indent_size=0 puts each statement on one line, larger values only indent nested blocks such as CREATE TABLE columns; add_semicolon appends ";".
 - parse_sql: statement count and AST statement types.
 - extract_metadata: tables, columns, and functions referenced.
 - security_scan: SQL-injection pattern detection (tautologies, UNION-based, stacked queries, comment bypass, ...), with severities.
-- lint_sql: style rules L001-L010 (whitespace, indentation, line length, alignment, keyword case, comma placement, aliasing).
+- lint_sql: the default core profile checks style (L001-L010). Set profile to "full" for all 30 rules including safety, performance and naming. analyze_sql always uses core. The passed field follows the gosqlx lint verdict, and parse_error reports syntax errors.
+
+Every tool except security_scan takes an optional dialect: ` + strings.Join(sqlkeywords.DialectNames(), ", ") +
+	`. Names are case-insensitive, and aliases are accepted (` + strings.Join(sqlkeywords.DialectAliases(), ", ") +
+	`). Pass the dialect when the target database is known; SQL Server T-SQL (TOP, BEGIN TRY ... END CATCH) needs sqlserver. Without it the generic parser is used.
 
 Pass the SQL text exactly as the user wrote it. Results are JSON; summarise them for the user rather than repeating them verbatim.`
 
@@ -249,10 +256,13 @@ func (s *Server) Start(ctx context.Context) error {
 		Handler:           s.Handler(),
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       120 * time.Second,
+		// See mcphttp.MaxHeaderValueCount; over-limit requests get 431.
+		MaxHeaderValueCount: mcphttp.MaxHeaderValueCount,
 	}
 
 	stopped := make(chan struct{})  // ListenAndServe has returned
 	shutDown := make(chan struct{}) // both servers are shut down
+	// #nosec G118 -- shutdown must outlive the cancelled ctx, so it deliberately uses a fresh context
 	go func() {
 		defer close(shutDown)
 		select {
@@ -298,10 +308,31 @@ func newTool(name, title, description string, meta *mcp.Meta, opts ...mcp.ToolOp
 	return mcp.NewTool(name, all...)
 }
 
-// supportedDialects lists the dialect values accepted by validate_sql. It is
-// derived from keywords.DialectNames, the single source of truth, and each
+// supportedDialects lists the dialect values accepted by validate_sql and parse_sql.
+// It is derived from keywords.DialectNames, the single source of truth, and each
 // one is accepted by gosqlx.ParseWithDialect.
 var supportedDialects = sqlkeywords.DialectNames()
+
+// dialectEnum is the JSON-schema enum of every dialect argument: the canonical
+// names plus the aliases the resolver accepts, so a client that enforces the
+// advertised enum can still send mssql, tsql or pg.
+var dialectEnum = func() []string {
+	aliases := sqlkeywords.DialectAliases()
+	sort.Strings(aliases)
+	return append(append([]string{}, supportedDialects...), aliases...)
+}()
+
+// dialectDescription is the description of every dialect argument. The enum
+// lists the lower-case spellings; the server also accepts any casing of them.
+func dialectDescription(extra string) string {
+	d := "SQL dialect: " + strings.Join(supportedDialects, ", ") +
+		". Names are case-insensitive and aliases are accepted (" +
+		strings.Join(sqlkeywords.DialectAliases(), ", ") + "); the enum lists the lower-case spellings."
+	if extra != "" {
+		d += " " + extra
+	}
+	return d
+}
 
 // registerTools adds all 7 GoSQLX tools with their JSON Schema definitions.
 func (s *Server) registerTools() {
@@ -310,15 +341,17 @@ func (s *Server) registerTools() {
 	s.mcpSrv.AddTool(
 		newTool("validate_sql", "Validate SQL",
 			"Use this when the user wants to know whether a SQL statement is syntactically valid, "+
-				"optionally for a specific dialect. Returns {valid: bool, error?: string, dialect?: string}.",
+				"optionally for a specific dialect. Returns {valid: bool, error?: string, dialect?: string, "+
+				"statement_count?: number, unchecked_statements?: {count, statements}}; unchecked_statements lists "+
+				"procedural code kept as verbatim text, whose syntax was not fully checked.",
 			toolMeta(cfg, "Validating SQL…", "Validated SQL", false),
 			mcp.WithString("sql",
 				mcp.Required(),
 				mcp.Description("The SQL string to validate"),
 			),
 			mcp.WithString("dialect",
-				mcp.Description("SQL dialect: "+strings.Join(supportedDialects, ", ")),
-				mcp.Enum(supportedDialects...),
+				mcp.Description(dialectDescription("Default: generic parsing")),
+				mcp.Enum(dialectEnum...),
 			),
 		),
 		handleValidateSQL,
@@ -327,7 +360,8 @@ func (s *Server) registerTools() {
 	s.mcpSrv.AddTool(
 		newTool("format_sql", "Format SQL",
 			"Use this when the user wants SQL pretty-printed or reformatted: one clause per line, "+
-				"optional upper-case keywords and trailing semicolon. Comments are not kept. "+
+				"optional upper-case keywords and trailing semicolon. Comments are preserved; "+
+				"unplaceable optimizer hints are refused. "+
 				"Returns {formatted_sql, options}.",
 			toolMeta(cfg, "Formatting SQL…", "Formatted SQL", false),
 			mcp.WithString("sql",
@@ -346,6 +380,10 @@ func (s *Server) registerTools() {
 			mcp.WithBoolean("add_semicolon",
 				mcp.Description("Append a trailing semicolon (default: false)"),
 			),
+			mcp.WithString("dialect",
+				mcp.Description(dialectDescription("Default: generic parsing (use sqlserver to format T-SQL blocks)")),
+				mcp.Enum(dialectEnum...),
+			),
 		),
 		handleFormatSQL,
 	)
@@ -353,11 +391,16 @@ func (s *Server) registerTools() {
 	s.mcpSrv.AddTool(
 		newTool("parse_sql", "Parse SQL",
 			"Use this when the user wants to know how SQL parses: returns an AST summary with "+
-				"the statement count and the type of each statement.",
+				"the statement count and the type of each statement, optionally for a specific dialect. "+
+				"GO batch separators are excluded from the count.",
 			toolMeta(cfg, "Parsing SQL…", "Parsed SQL", false),
 			mcp.WithString("sql",
 				mcp.Required(),
 				mcp.Description("The SQL string to parse"),
+			),
+			mcp.WithString("dialect",
+				mcp.Description(dialectDescription("Default: generic parsing")),
+				mcp.Enum(dialectEnum...),
 			),
 		),
 		handleParseSQL,
@@ -371,6 +414,10 @@ func (s *Server) registerTools() {
 			mcp.WithString("sql",
 				mcp.Required(),
 				mcp.Description("The SQL string to analyze"),
+			),
+			mcp.WithString("dialect",
+				mcp.Description(dialectDescription("Default: generic parsing")),
+				mcp.Enum(dialectEnum...),
 			),
 		),
 		handleExtractMetadata,
@@ -391,15 +438,27 @@ func (s *Server) registerTools() {
 
 	s.mcpSrv.AddTool(
 		newTool("lint_sql", "Lint SQL",
-			"Use this when the user wants SQL style feedback. Applies the same 10 rules as `gosqlx lint`: "+
+			"Use this for SQL lint feedback. The default core profile applies the same 10 rules as `gosqlx lint`: "+
 				"L001 trailing whitespace, L002 mixed indentation, L003 consecutive blank lines, "+
 				"L004 indentation depth, L005 line length (>100), L006 column alignment, L007 keyword case (upper), "+
 				"L008 comma placement (trailing), L009 aliasing consistency, L010 redundant whitespace. "+
-				"Returns {violation_count, violations}.",
+				"The full profile adds safety, performance and naming checks (L011-L030). "+
+				"Returns {violation_count, violations, error_count, warning_count, info_count, passed} and parse_error when the SQL does not parse. "+
+				"passed follows the `gosqlx lint` exit code: false for a parse error or an error-severity violation; warnings and info do not fail "+
+				"(the CLI fails warnings only with --fail-on-warn).",
 			toolMeta(cfg, "Linting SQL…", "Linted SQL", false),
 			mcp.WithString("sql",
 				mcp.Required(),
 				mcp.Description("The SQL string to lint"),
+			),
+			mcp.WithString("dialect",
+				mcp.Description(dialectDescription("Default: generic parsing")),
+				mcp.Enum(dialectEnum...),
+			),
+			mcp.WithString("profile",
+				mcp.Description("Choose core for style rules L001-L010 or full for all rules L001-L030."),
+				mcp.Enum("core", "full"),
+				mcp.DefaultString("core"),
 			),
 		),
 		handleLintSQL,
@@ -414,6 +473,10 @@ func (s *Server) registerTools() {
 			mcp.WithString("sql",
 				mcp.Required(),
 				mcp.Description("The SQL string to analyze"),
+			),
+			mcp.WithString("dialect",
+				mcp.Description(dialectDescription("Default: generic parsing")),
+				mcp.Enum(dialectEnum...),
 			),
 		),
 		handleAnalyzeSQL,

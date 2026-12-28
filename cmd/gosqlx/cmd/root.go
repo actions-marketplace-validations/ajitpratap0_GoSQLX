@@ -23,6 +23,7 @@ import (
 	"github.com/ajitpratap0/GoSQLX/cmd/gosqlx/internal/cmdutil"
 	"github.com/ajitpratap0/GoSQLX/cmd/gosqlx/internal/lspcmd"
 	"github.com/ajitpratap0/GoSQLX/cmd/gosqlx/internal/optimizecmd"
+	"github.com/ajitpratap0/GoSQLX/cmd/gosqlx/internal/output"
 	"github.com/ajitpratap0/GoSQLX/pkg/gosqlx"
 )
 
@@ -30,6 +31,45 @@ import (
 //
 // This version tracks feature releases and compatibility.
 // Format: MAJOR.MINOR.PATCH (Semantic Versioning 2.0.0)
+//
+// Version 1.20.0 includes:
+//   - SQL Server IF, WHILE, DECLARE, SET @v, PRINT, RETURN, THROW, RAISERROR, WAITFOR and EXEC parse to typed nodes
+//   - Quoted names that contain a dot (s."a.b") keep their quotes in every statement
+//   - Faster tokenizing, parsing, linting, formatting, security scans and LSP completion; PGO builds of the CLI and MCP server
+//   - Go 1.27.5 minimum
+//
+// Version 1.19.0 includes:
+//   - Go 1.27 minimum; release binaries, MCP image, wheels and WASM playground built with Go 1.27.5
+//   - SQL Server BEGIN...END and BEGIN TRY...END CATCH parse to typed BlockStatement and TryCatchStatement
+//   - T-SQL procedural AST types, ast.StatementKind and AST.HasOpaqueTSQL
+//   - Playground AST JSON v1 as the default; MCP HTTP header-value limit (64)
+//   - Typed COPY INTO, CREATE TASK, CREATE TRIGGER, materialized view log and ALTER ... COMPILE nodes
+//   - One lint verdict on every surface; lint exits alike for files, inline SQL and stdin
+//   - Opt-in fingerprint folding of bind parameters and signed numbers (v3)
+//
+// Version 1.18.2 includes:
+//   - SQL Server cursor OPEN/FETCH/CLOSE/DEALLOCATE, BREAK/CONTINUE, GOTO and labels parse
+//   - MCP container image and pygosqlx wheels built with Go 1.26.12 security fixes
+//
+// Version 1.18.1 includes:
+//   - Tokenizer, parser and AST pools aligned to their own cache lines
+//   - MCP server published as a multi-arch image on ghcr.io/ajitpratap0/gosqlx-mcp
+//   - New project mark across the website, README, VS Code extension and Claude plugin
+//
+// Version 1.18.0 includes:
+//   - Performance overhaul: allocation-light tokenizer, parser, AST, linter and scanner; single-pass dialect detection
+//   - Query fingerprint v2 (token-stream normal form, "v2:" prefix); ModeLegacy reproduces v1.17 fingerprints
+//   - Parser fixes: INSERT target aliases, FOR UPDATE before LIMIT, CREATE OR REPLACE FUNCTION without a dialect
+//   - Table functions in FROM and the <-> operator in the dialect-free parser
+//   - Pool statistics are counted only while metrics are enabled
+//
+// Version 1.17.0 includes:
+//   - Real-world dialect corpus: 2,813 statements across 8 dialects checked for parse, format and round trip
+//   - Dialect-faithful formatting: Oracle / lines, U& identifiers, T-SQL GO comments, lower-case keywords
+//   - Transpiler fixes: SQL Server set-operation LIMIT to OFFSET/FETCH, nested operator rewrites
+//   - ScanSQL hardening against comment, quoting and dollar-quote bypasses; analyze and lint report its findings
+//   - LSP hardening: spec textDocumentSync key, malformed-message and didChange safety, -32601 for unknown methods
+//   - A GO line inside a SQL Server statement is now a parse error
 //
 // Version 1.16.0 includes:
 //   - SQL syntax highlighting (pkg/highlight) for API, CLI (gosqlx highlight), LSP, WASM and playground
@@ -142,7 +182,7 @@ Key features:
 • High-performance formatting with intelligent indentation
 • AST structure inspection and analysis
 • Security vulnerability detection
-• Multi-dialect SQL support (PostgreSQL, MySQL, MariaDB, SQL Server, Oracle, SQLite, Snowflake, ClickHouse)
+• Multi-dialect SQL support (generic, PostgreSQL, MySQL, MariaDB, SQL Server, Oracle, SQLite, Snowflake, BigQuery, Redshift, ClickHouse)
 • Batch processing with directory/glob patterns
 • CI/CD integration with proper exit codes
 
@@ -208,6 +248,7 @@ func init() {
 	// A plain `go build` reports the library's gosqlx.Version, so the CLI and
 	// the library (and the LSP, which reports gosqlx.Version) cannot drift.
 	rootCmd.Version = Version
+	output.ParserVersion = Version
 
 	// Errors are returned to main, which prints each one exactly once, so
 	// cobra must not print them as well. Usage is printed for flag and
@@ -216,6 +257,9 @@ func init() {
 	rootCmd.SilenceErrors = true
 	rootCmd.PersistentPreRun = func(cmd *cobra.Command, _ []string) {
 		cmd.SilenceUsage = true
+		// Warnings about .gosqlx.yml (unknown keys) go to this command's
+		// stderr, once per file per invocation.
+		startConfigWarnings(cmd)
 	}
 
 	// Global flags available to all subcommands

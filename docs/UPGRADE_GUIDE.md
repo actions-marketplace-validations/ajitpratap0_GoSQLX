@@ -364,6 +364,7 @@ Token type constants have been reorganized to prevent collisions.
 **Action**: Review any code that directly references token type constants.
 
 **Example**:
+<!-- old API -->
 ```go
 // May need adjustment if you directly compare token types
 if token.Type == token.SELECT { ... }
@@ -430,7 +431,7 @@ A: Ensure you're using `defer` with all pool returns. See pool usage examples in
 A: This is unlikely - verify you're testing similar workloads. Contact us if issue persists.
 
 **Q: Compatibility issues with Go version**
-A: GoSQLX requires Go 1.26+. Update your Go version if needed.
+A: GoSQLX requires Go 1.27+. Update your Go version if needed.
 
 ---
 

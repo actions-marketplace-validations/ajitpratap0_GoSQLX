@@ -27,7 +27,7 @@ import (
 
 // stmtShapes describes each statement as its type name without the package
 // prefix and "Statement" suffix; a UtilityStatement adds its Kind:
-// [Set Select Utility(IF)].
+// [If While Utility(DENY)]. Typed conditionals retain their concrete names.
 func stmtShapes(tree *ast.AST) []string {
 	out := make([]string, len(tree.Statements))
 	for i, s := range tree.Statements {
@@ -57,23 +57,23 @@ func TestParser_ScriptsWithoutSemicolons(t *testing.T) {
 		{"set around select", keywords.DialectSQLServer,
 			"SET NOCOUNT ON\nSELECT 1\nSET NOCOUNT OFF", "[Set Select Set]"},
 		{"print after select", keywords.DialectSQLServer,
-			"SELECT a FROM t\nPRINT 'done'", "[Select Utility(PRINT)]"},
+			"SELECT a FROM t\nPRINT 'done'", "[Select Print]"},
 		{"print after where", keywords.DialectSQLServer,
-			"SELECT a FROM t WHERE x = 1 PRINT 'done'", "[Select Utility(PRINT)]"},
+			"SELECT a FROM t WHERE x = 1 PRINT 'done'", "[Select Print]"},
 		{"set variable after insert", keywords.DialectSQLServer,
-			"INSERT INTO t (a) VALUES (1)\nSET @x = 2", "[Insert Set]"},
+			"INSERT INTO t (a) VALUES (1)\nSET @x = 2", "[Insert SetVariable]"},
 		{"commit after delete", keywords.DialectSQLServer,
 			"DELETE FROM t WHERE a = 1\nCOMMIT TRANSACTION", "[Delete Transaction]"},
 		{"exec after select", keywords.DialectSQLServer,
-			"SELECT 1\nEXEC dbo.p 1", "[Select Utility(EXEC)]"},
+			"SELECT 1\nEXEC dbo.p 1", "[Select Exec]"},
 		{"declare after update from", keywords.DialectSQLServer,
-			"UPDATE t SET a = 1 FROM t JOIN u ON u.id = t.id\nDECLARE @x INT", "[Update Utility(DECLARE)]"},
+			"UPDATE t SET a = 1 FROM t JOIN u ON u.id = t.id\nDECLARE @x INT", "[Update Declare]"},
 		{"cte query then select", keywords.DialectSQLServer,
 			"WITH c AS (SELECT 1 AS a) SELECT a FROM c\nSELECT 2", "[Select Select]"},
 		{"begin tran inside script", keywords.DialectSQLServer,
 			"SELECT 1\nBEGIN TRAN\nSELECT 2\nCOMMIT", "[Select Transaction Select Transaction]"},
 		{"go separates batches", keywords.DialectSQLServer,
-			"SELECT 1\nGO\nSELECT 2\nGO 3\nPRINT 'x'", "[Select BatchSeparator Select BatchSeparator Utility(PRINT)]"},
+			"SELECT 1\nGO\nSELECT 2\nGO 3\nPRINT 'x'", "[Select BatchSeparator Select BatchSeparator Print]"},
 		{"go after a utility statement", keywords.DialectSQLServer,
 			"USE db\nGO\nSET NOCOUNT ON\nGO", "[Use BatchSeparator Set BatchSeparator]"},
 		{"deny then select", keywords.DialectSQLServer,
@@ -87,7 +87,7 @@ func TestParser_ScriptsWithoutSemicolons(t *testing.T) {
 		// (b) Table variables.
 		{"table variable dml", keywords.DialectSQLServer,
 			"DECLARE @t TABLE (id INT)\nINSERT INTO @t (id) VALUES (1)\nUPDATE @t SET id = 2\nDELETE FROM @t WHERE id = 2\nSELECT * FROM @t",
-			"[Utility(DECLARE) Insert Update Delete Select]"},
+			"[Declare Insert Update Delete Select]"},
 		{"table variable alias and join", keywords.DialectSQLServer,
 			"SELECT * FROM @t AS x JOIN dbo.u ON u.id = x.id JOIN @v v ON v.id = x.id", "[Select]"},
 		{"table variable merge target", keywords.DialectSQLServer,
@@ -110,28 +110,28 @@ func TestParser_ScriptsWithoutSemicolons(t *testing.T) {
 		// IF / WHILE bodies.
 		{"if without block then create", keywords.DialectSQLServer,
 			"IF OBJECT_ID(N'dbo.t') IS NOT NULL DROP TABLE dbo.t\nCREATE TABLE dbo.t (a INT)",
-			"[Utility(IF) CreateTable]"},
+			"[If CreateTable]"},
 		{"if else then select", keywords.DialectSQLServer,
-			"IF @x = 1\n  SELECT 1\nELSE\n  SELECT 2\nSELECT 3", "[Utility(IF) Select]"},
+			"IF @x = 1\n  SELECT 1\nELSE\n  SELECT 2\nSELECT 3", "[If Select]"},
 		{"if semicolon else", keywords.DialectSQLServer,
-			"IF @x = 1 PRINT 'a'; ELSE PRINT 'b'; SELECT 3", "[Utility(IF) Select]"},
+			"IF @x = 1 PRINT 'a'; ELSE PRINT 'b'; SELECT 3", "[If Select]"},
 		{"if blocks then select", keywords.DialectSQLServer,
-			"IF @x = 1 BEGIN SELECT 1 END ELSE BEGIN SELECT 2 END\nSELECT 3", "[Utility(IF) Select]"},
+			"IF @x = 1 BEGIN SELECT 1 END ELSE BEGIN SELECT 2 END\nSELECT 3", "[If Select]"},
 		{"if rollback else commit", keywords.DialectSQLServer,
 			"BEGIN TRAN\nUPDATE t SET a = 1\nIF @@ERROR <> 0 ROLLBACK ELSE COMMIT",
-			"[Transaction Update Utility(IF)]"},
+			"[Transaction Update If]"},
 		{"nested if", keywords.DialectSQLServer,
-			"IF @a = 1 IF @b = 1 PRINT 'ab' ELSE PRINT 'a'\nSELECT 1", "[Utility(IF) Select]"},
+			"IF @a = 1 IF @b = 1 PRINT 'ab' ELSE PRINT 'a'\nSELECT 1", "[If Select]"},
 		{"if exists subquery body", keywords.DialectSQLServer,
 			"IF NOT EXISTS (SELECT 1 FROM t WHERE a = 1) INSERT INTO t (a) VALUES (1)\nSELECT 1",
-			"[Utility(IF) Select]"},
+			"[If Select]"},
 		{"while block then print", keywords.DialectSQLServer,
-			"WHILE @i < 10 BEGIN SET @i = @i + 1 END\nPRINT @i", "[Utility(WHILE) Utility(PRINT)]"},
+			"WHILE @i < 10 BEGIN SET @i = @i + 1 END\nPRINT @i", "[While Print]"},
 		{"while single statement", keywords.DialectSQLServer,
-			"WHILE @i < 10 SET @i = @i + 1\nSELECT @i", "[Utility(WHILE) Select]"},
+			"WHILE @i < 10 SET @i = @i + 1\nSELECT @i", "[While Select]"},
 		{"try catch block then select", keywords.DialectSQLServer,
 			"BEGIN TRY\n  SELECT 1\nEND TRY\nBEGIN CATCH\n  THROW\nEND CATCH\nSELECT 2",
-			"[Utility(BEGIN) Select]"},
+			"[TryCatch Select]"},
 
 		// Other dialects: transaction statements on their own line.
 		{"pg update then commit", keywords.DialectPostgreSQL,
@@ -210,10 +210,9 @@ func TestParser_TSQLConditionalText(t *testing.T) {
 			"IF OBJECT_ID(N'x') IS NOT NULL DROP TABLE x"},
 		{"IF @a = 1 PRINT 'a'; ELSE PRINT 'b'; SELECT 1", "IF @a = 1 PRINT 'a'; ELSE PRINT 'b'"},
 		{"WHILE @i < 3 SET @i = @i + 1\nSELECT 1", "WHILE @i < 3 SET @i = @i + 1"},
-		// A body the parser reads differently from SQL Server keeps the
-		// verbatim scan to the next ';'.
+		// An alias in the body stays within the conditional's source text.
 		{"IF @a = 1 SELECT 1 garbage; SELECT 2", "IF @a = 1 SELECT 1 garbage"},
-		// A condition that never reaches a statement keyword likewise.
+		// GOTO is a body statement and remains inside the conditional.
 		{"IF @a = 1 GOTO done", "IF @a = 1 GOTO done"},
 	}
 	for _, tc := range tests {
@@ -222,12 +221,9 @@ func TestParser_TSQLConditionalText(t *testing.T) {
 			if err != nil {
 				t.Fatalf("parse: %v", err)
 			}
-			u, ok := tree.Statements[0].(*ast.UtilityStatement)
-			if !ok {
-				t.Fatalf("statement 0 is %T, want *ast.UtilityStatement", tree.Statements[0])
-			}
-			if u.Text != tc.want {
-				t.Errorf("text = %q, want %q", u.Text, tc.want)
+			defer ast.ReleaseAST(tree)
+			if got := utilSourceText(t, tree.Statements[0]); got != tc.want {
+				t.Errorf("text = %q, want %q", got, tc.want)
 			}
 		})
 	}
@@ -244,16 +240,16 @@ func TestParser_RoutineBodiesAreOneStatement(t *testing.T) {
 	}{
 		{"sqlite trigger", keywords.DialectSQLite,
 			"CREATE TRIGGER trg AFTER INSERT ON t BEGIN UPDATE u SET n = n + 1; END;\nSELECT 1;",
-			"[Utility(CREATE TRIGGER) Select]"},
+			"[CreateTrigger Select]"},
 		{"sqlite trigger with case and two statements", keywords.DialectSQLite,
 			"CREATE TRIGGER trg AFTER UPDATE ON t FOR EACH ROW WHEN NEW.a > 0 BEGIN UPDATE u SET n = CASE WHEN NEW.a > 1 THEN 1 ELSE 0 END; INSERT INTO log VALUES (NEW.a); END",
-			"[Utility(CREATE TRIGGER)]"},
+			"[CreateTrigger]"},
 		{"mysql procedure", keywords.DialectMySQL,
 			"CREATE PROCEDURE p() BEGIN IF x > 0 THEN SELECT 1; ELSEIF x < 0 THEN SELECT 2; END IF; WHILE x > 0 DO SET x = x - 1; END WHILE; END;\nSELECT 1;",
 			"[Utility(CREATE PROCEDURE) Select]"},
 		{"mysql trigger", keywords.DialectMySQL,
 			"CREATE TRIGGER trg BEFORE INSERT ON t FOR EACH ROW BEGIN SET NEW.a = 1; END",
-			"[Utility(CREATE TRIGGER)]"},
+			"[CreateTrigger]"},
 		{"mysql function", keywords.DialectMySQL,
 			"CREATE FUNCTION f(x INT) RETURNS INT DETERMINISTIC BEGIN DECLARE y INT; SET y = x + 1; RETURN y; END",
 			"[Utility(CREATE FUNCTION)]"},
@@ -265,7 +261,7 @@ func TestParser_RoutineBodiesAreOneStatement(t *testing.T) {
 			"[Utility(CREATE PROCEDURE)]"},
 		{"tsql procedure runs to go", keywords.DialectSQLServer,
 			"CREATE PROCEDURE p AS SELECT 1\nSELECT 2\nGO\nEXEC p",
-			"[Utility(CREATE PROCEDURE) BatchSeparator Utility(EXEC)]"},
+			"[Utility(CREATE PROCEDURE) BatchSeparator Exec]"},
 		{"oracle anonymous block", keywords.DialectOracle,
 			"BEGIN NULL; END;\nSELECT 1 FROM dual;", "[Utility(BEGIN) Select]"},
 		{"oracle block with commit", keywords.DialectOracle,
@@ -281,7 +277,7 @@ func TestParser_RoutineBodiesAreOneStatement(t *testing.T) {
 			"[Utility(CREATE PROCEDURE) Select]"},
 		{"oracle trigger", keywords.DialectOracle,
 			"CREATE OR REPLACE TRIGGER trg BEFORE INSERT ON t FOR EACH ROW BEGIN :NEW.id := s.NEXTVAL; END;",
-			"[Utility(CREATE TRIGGER)]"},
+			"[CreateTrigger]"},
 		{"oracle package body", keywords.DialectOracle,
 			"CREATE OR REPLACE PACKAGE BODY pkg AS PROCEDURE p IS BEGIN NULL; END p; END pkg;\nSELECT 1 FROM dual;",
 			"[Utility(CREATE PACKAGE BODY) Select]"},
@@ -394,7 +390,7 @@ func TestParser_UnclosedBlocksBoundedWork(t *testing.T) {
 			if n := len(tree.Statements); n != 2000 {
 				t.Errorf("statements = %d, want 2000", n)
 			}
-			if limit := 8 * len(p.tokens); p.openBlockWork > limit {
+			if limit := 8 * len(p.tokens); int(p.openBlockWork) > limit {
 				t.Errorf("wasted block-scan work = %d tokens, want at most %d", p.openBlockWork, limit)
 			}
 		})

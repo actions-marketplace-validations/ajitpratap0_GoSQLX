@@ -47,12 +47,27 @@ func releaseDMLTargetFields(d *DMLTargetFields, mode releaseMode) {
 	for _, e := range d.ReturningInto {
 		releaseExpression(e, mode)
 	}
+	if d.History != nil {
+		for _, partition := range d.History.Partitions {
+			releaseExpression(partition, mode)
+		}
+	}
+	if d.PortionOf != nil {
+		releaseExpression(d.PortionOf.From, mode)
+		releaseExpression(d.PortionOf.To, mode)
+	}
 	*d = DMLTargetFields{}
 }
 
 // releaseInsertDialectFields releases the expressions reachable from the
 // INSERT dialect fields and zeroes them.
 func releaseInsertDialectFields(d *InsertDialectFields, mode releaseMode) {
+	if d.Exec != nil {
+		releaseStatement(d.Exec, mode)
+	}
+	if d.Top != nil {
+		releaseExpression(d.Top.Count, mode)
+	}
 	if d.OutputInto != nil {
 		for _, e := range d.OutputInto.Columns {
 			releaseExpression(e, mode)
@@ -83,6 +98,9 @@ func releaseInsertDialectFields(d *InsertDialectFields, mode releaseMode) {
 	}
 	if d.LogErrors != nil {
 		releaseExpression(d.LogErrors.Tag, mode)
+	}
+	for _, partition := range d.Partitions {
+		releaseExpression(partition, mode)
 	}
 	*d = InsertDialectFields{}
 }

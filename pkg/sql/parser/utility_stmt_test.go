@@ -45,6 +45,30 @@ func utilSQLOf(t *testing.T, s ast.Statement) string {
 	return sq.SQL()
 }
 
+// utilSourceText returns retained source rather than typed canonical SQL.
+func utilSourceText(t *testing.T, s ast.Statement) string {
+	t.Helper()
+	switch stmt := s.(type) {
+	case *ast.UtilityStatement:
+		return stmt.Text
+	case *ast.IfStatement:
+		return stmt.Text
+	case *ast.WhileStatement:
+		return stmt.Text
+	case *ast.DeclareStatement:
+		return stmt.Text
+	case *ast.PrintStatement:
+		return stmt.Text
+	case *ast.ThrowStatement:
+		return stmt.Text
+	case *ast.ExecStatement:
+		return stmt.Text
+	default:
+		t.Fatalf("%T has no utility or conditional source text", s)
+		return ""
+	}
+}
+
 // Transaction control parses into TransactionStatement in every dialect that
 // has it, keeps the statement text and records the savepoint.
 func TestParser_TransactionStatement(t *testing.T) {
@@ -166,6 +190,13 @@ func TestParser_SetStatement(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(string(tt.dialect)+"/"+tt.sql, func(t *testing.T) {
 			stmt := utilParseOne(t, tt.dialect, tt.sql)
+			if tt.dialect == keywords.DialectSQLServer && tt.name == "@i" {
+				v, ok := stmt.(*ast.SetVariableStatement)
+				if !ok || v.Variable != tt.name || v.Text != tt.sql || v.SQL() != tt.sql {
+					t.Fatalf("assignment = %#v", stmt)
+				}
+				return
+			}
 			set, ok := stmt.(*ast.SetStatement)
 			if !ok {
 				t.Fatalf("got %T, want *ast.SetStatement", stmt)
@@ -301,7 +332,6 @@ func TestParser_UtilityStatementVerbatim(t *testing.T) {
 		{keywords.DialectMySQL, "SHOW GRANTS FOR 'app'@'%'", "SHOW", ""},
 		{keywords.DialectSnowflake, "SHOW TABLES IN SCHEMA analytics.public", "SHOW", ""},
 		{keywords.DialectSnowflake, "GRANT SELECT ON FUTURE TABLES IN SCHEMA analytics.public TO ROLE analyst", "GRANT", ""},
-		{keywords.DialectSnowflake, "COPY INTO raw_events FROM @my_stage/events/ FILE_FORMAT = (TYPE = 'JSON')", "COPY", ""},
 		{keywords.DialectSnowflake, "PUT file:///tmp/data.csv @my_stage AUTO_COMPRESS = TRUE", "PUT", ""},
 		{keywords.DialectSnowflake, "LIST @my_stage", "LIST", ""},
 		{keywords.DialectSnowflake, "EXECUTE IMMEDIATE 'SELECT 1'", "EXECUTE", ""},
@@ -334,24 +364,32 @@ func TestParser_UtilityStatementVerbatim(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(string(tt.dialect)+"/"+tt.sql, func(t *testing.T) {
 			stmt := utilParseOne(t, tt.dialect, tt.sql)
-			u, ok := stmt.(*ast.UtilityStatement)
-			if !ok {
+			typed := map[string]string{"IF": "*ast.IfStatement", "DECLARE": "*ast.DeclareStatement", "EXEC": "*ast.ExecStatement", "PRINT": "*ast.PrintStatement", "THROW": "*ast.ThrowStatement"}
+			if want := typed[tt.kind]; tt.dialect == keywords.DialectSQLServer && want != "" {
+				if fmt.Sprintf("%T", stmt) != want {
+					t.Fatalf("got %T, want %s", stmt, want)
+				}
+			} else if _, ok := stmt.(*ast.UtilityStatement); !ok {
 				t.Fatalf("got %T, want *ast.UtilityStatement", stmt)
 			}
-			if u.Kind != tt.kind {
-				t.Errorf("Kind = %q, want %q", u.Kind, tt.kind)
+			if got := ast.StatementKind(stmt); got != tt.kind {
+				t.Errorf("Kind = %q, want %q", got, tt.kind)
 			}
 			want := tt.want
 			if want == "" {
 				want = tt.sql
 			}
-			if got := u.SQL(); got != want {
-				t.Errorf("SQL() = %q, want %q", got, want)
+			if got := utilSourceText(t, stmt); got != want {
+				t.Errorf("source text = %q, want %q", got, want)
 			}
 			// The rendering re-parses to the same statement.
-			again := utilParseOne(t, tt.dialect, u.SQL())
-			if got := utilSQLOf(t, again); got != want {
-				t.Errorf("re-parsed SQL() = %q, want %q", got, want)
+			rendered := utilSQLOf(t, stmt)
+			if _, opaque := stmt.(*ast.UtilityStatement); opaque && rendered != want {
+				t.Errorf("SQL() = %q, want %q", rendered, want)
+			}
+			again := utilParseOne(t, tt.dialect, rendered)
+			if got := utilSQLOf(t, again); got != rendered {
+				t.Errorf("re-parsed SQL() = %q, want %q", got, rendered)
 			}
 		})
 	}

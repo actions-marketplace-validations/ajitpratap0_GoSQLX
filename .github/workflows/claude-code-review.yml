@@ -11,13 +11,14 @@ permissions:
 jobs:
   claude-review:
     # Fork PRs get a read-only GITHUB_TOKEN and no secrets, so the action fails
-    # with 403 when posting its comment. Dependabot PRs likewise run without
-    # repository secrets (no CLAUDE_CODE_OAUTH_TOKEN). Skip both; maintainers
-    # review them by hand or request a review with an @claude comment.
+    # with 403 when posting its comment. Bot-authored PRs (Dependabot, ImgBot, ...)
+    # are rejected by the action unless listed in allowed_bots, and Dependabot runs
+    # without repository secrets. Skip both; maintainers review them by hand or
+    # request a review with an @claude comment.
     if: >-
       github.event_name == 'workflow_dispatch' ||
       (github.event.pull_request.head.repo.full_name == github.repository &&
-       github.event.pull_request.user.login != 'dependabot[bot]')
+       github.event.pull_request.user.type != 'Bot')
 
     runs-on: ubuntu-latest
     permissions:
@@ -28,13 +29,13 @@ jobs:
     
     steps:
       - name: Checkout repository
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 1
 
       - name: Run Claude Code Review
         id: claude-review
-        uses: anthropics/claude-code-action@1d6de8cb0c237e7c15e9e1bdf973826ebae490cc # v1.0.248
+        uses: anthropics/claude-code-action@bbf0250c9672175517039bce8e01e0ec1dfc7b23 # v1.0.298
         with:
           claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
           github_token: ${{ secrets.GITHUB_TOKEN }}

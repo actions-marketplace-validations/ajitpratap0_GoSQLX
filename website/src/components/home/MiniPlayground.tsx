@@ -34,29 +34,12 @@ function formatDuration(us: number): string {
 }
 
 /**
- * Drops null, false, empty-string, empty-array and empty-object fields so the
- * Tree tab shows the shape of the query rather than every unset struct field.
- * Returns undefined when the value itself is empty.
+ * AST JSON v1 already omits zero-valued fields, and every value it emits is
+ * meaningful (an empty string literal, a false flag set through an interface),
+ * so the Tree tab shows the document as is.
  */
-function pruneTree(value: unknown): unknown {
-  if (value === null || value === false || value === '' || value === undefined) return undefined;
-  if (Array.isArray(value)) {
-    const items = value.map(pruneTree).filter((v) => v !== undefined);
-    return items.length > 0 ? items : undefined;
-  }
-  if (typeof value === 'object') {
-    const out: Record<string, unknown> = {};
-    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
-      const pruned = pruneTree(v);
-      if (pruned !== undefined) out[k] = pruned;
-    }
-    return Object.keys(out).length > 0 ? out : undefined;
-  }
-  return value;
-}
-
 function treeText(ast: unknown): string {
-  return JSON.stringify(pruneTree(ast) ?? {}, null, 2);
+  return JSON.stringify(ast ?? {}, null, 2);
 }
 
 const STATEMENT_KEYWORDS = [
@@ -87,24 +70,23 @@ interface DemoResult {
   statement: string | null;
 }
 
-function runDemo(api: GoSQLXApi, sql: string, dialect: string, tab: TabId): DemoResult {
+async function runDemo(api: GoSQLXApi, sql: string, dialect: string, tab: TabId): Promise<DemoResult> {
   let ast: unknown;
-  const start = performance.now();
+  let parseUs: number;
   try {
-    ast = api.parse(sql, dialect);
+    ({ result: ast, us: parseUs } = await api.parseTimed(sql, dialect));
   } catch (e: unknown) {
     return { output: '', error: e instanceof Error ? e.message : String(e), parseUs: null, statement: null };
   }
-  const parseUs = (performance.now() - start) * 1000;
   const statement = statementLabel(sql, ast);
   try {
     if (tab === 'tree') return { output: treeText(ast), error: null, parseUs, statement };
     if (tab === 'format') {
-      const f = api.format(sql, dialect);
+      const f = await api.format(sql, dialect);
       const text = typeof f === 'string' ? f : (f as { result?: string }).result ?? '';
       return { output: text, error: null, parseUs, statement };
     }
-    const lint = api.lint(sql, dialect) as LintData;
+    const lint = (await api.lint(sql, dialect)) as LintData;
     if (lint?.error) return { output: '', error: lint.error, parseUs, statement };
     const violations = lint?.violations ?? [];
     const output = violations.length === 0
@@ -139,9 +121,12 @@ export function MiniPlayground() {
   const [elapsed, setElapsed] = useState<number | null>(null);
   const [statement, setStatement] = useState<string | null>(SAMPLE_STATEMENT);
   const debounceRef = useRef<ReturnType<typeof setTimeout>>(null);
+  // Only the latest request's result is shown; earlier ones may finish later.
+  const requestRef = useRef(0);
 
   const parse = useCallback(
-    (query: string, dial: string, tab: TabId) => {
+    async (query: string, dial: string, tab: TabId) => {
+      const request = ++requestRef.current;
       if (!api || !query.trim()) {
         setOutput('');
         setParseError(null);
@@ -149,7 +134,8 @@ export function MiniPlayground() {
         setStatement(null);
         return;
       }
-      const res = runDemo(api, query, dial, tab);
+      const res = await runDemo(api, query, dial, tab);
+      if (request !== requestRef.current) return;
       setElapsed(res.parseUs);
       setStatement(res.statement);
       setParseError(res.error);
@@ -160,12 +146,12 @@ export function MiniPlayground() {
 
   // Parse on ready
   useEffect(() => {
-    if (ready && api) parse(sql, dialect, activeTab);
+    if (ready && api) void parse(sql, dialect, activeTab);
   }, [ready, api]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // Re-parse on tab/dialect change (immediate)
   useEffect(() => {
-    if (ready && api) parse(sql, dialect, activeTab);
+    if (ready && api) void parse(sql, dialect, activeTab);
   }, [dialect, activeTab]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // Debounced parse on SQL change
@@ -175,7 +161,7 @@ export function MiniPlayground() {
       setSql(value);
       if (debounceRef.current) clearTimeout(debounceRef.current);
       debounceRef.current = setTimeout(() => {
-        parse(value, dialect, activeTab);
+        void parse(value, dialect, activeTab);
       }, 50);
     },
     [parse, dialect, activeTab],

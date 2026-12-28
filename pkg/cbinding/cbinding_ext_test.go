@@ -25,11 +25,9 @@ import (
 	"github.com/ajitpratap0/GoSQLX/pkg/sql/keywords"
 )
 
-func strPtr(s string) *string { return &s }
-
-func decodeMap(t *testing.T, raw string) map[string]interface{} {
+func decodeMap(t *testing.T, raw string) map[string]any {
 	t.Helper()
-	var m map[string]interface{}
+	var m map[string]any
 	if err := json.Unmarshal([]byte(raw), &m); err != nil {
 		t.Fatalf("result is not a JSON object: %v\n%s", err, raw)
 	}
@@ -37,13 +35,13 @@ func decodeMap(t *testing.T, raw string) map[string]interface{} {
 }
 
 // errorOf returns the error message of a decoded result, or "" when none.
-func errorOf(m map[string]interface{}) string {
+func errorOf(m map[string]any) string {
 	s, _ := m["error"].(string)
 	return s
 }
 
 // succeeded reports whether a decoded result of export e describes success.
-func succeeded(e export, m map[string]interface{}) bool {
+func succeeded(e export, m map[string]any) bool {
 	switch e {
 	case exportParse, exportFormat:
 		ok, _ := m["success"].(bool)
@@ -61,12 +59,12 @@ func succeeded(e export, m map[string]interface{}) bool {
 func TestDialectVariants_MatchLegacyWithoutDialect(t *testing.T) {
 	inputs := []*string{
 		nil,
-		strPtr(""),
-		strPtr("   "),
-		strPtr("SELECT id, UPPER(name) FROM public.users u WHERE u.id = 1"),
-		strPtr("INSERT INTO t (a) VALUES (1); DELETE FROM t WHERE a = 2"),
-		strPtr("SELECT * FROM"),
-		strPtr("SELEC 1"),
+		new(""),
+		new("   "),
+		new("SELECT id, UPPER(name) FROM public.users u WHERE u.id = 1"),
+		new("INSERT INTO t (a) VALUES (1); DELETE FROM t WHERE a = 2"),
+		new("SELECT * FROM"),
+		new("SELEC 1"),
 	}
 	for _, e := range allExports {
 		for _, in := range inputs {
@@ -79,7 +77,7 @@ func TestDialectVariants_MatchLegacyWithoutDialect(t *testing.T) {
 				if got := callDialectRaw(e, in, nil); got != legacy {
 					t.Errorf("NULL dialect differs from legacy export:\n got: %s\nwant: %s", got, legacy)
 				}
-				if got := callDialectRaw(e, in, strPtr("")); got != legacy {
+				if got := callDialectRaw(e, in, new("")); got != legacy {
 					t.Errorf("empty dialect differs from legacy export:\n got: %s\nwant: %s", got, legacy)
 				}
 				if strings.Contains(legacy, "error_code") {
@@ -95,7 +93,7 @@ func TestDialectVariants_EveryDialectParsesPortableSQL(t *testing.T) {
 	for _, d := range keywords.DialectNames() {
 		for _, e := range allExports {
 			t.Run(d+"/"+e.String(), func(t *testing.T) {
-				m := decodeMap(t, callDialectRaw(e, strPtr(sql), strPtr(d)))
+				m := decodeMap(t, callDialectRaw(e, new(sql), new(d)))
 				if !succeeded(e, m) {
 					t.Fatalf("dialect %s rejected portable SQL: %v", d, m)
 				}
@@ -107,7 +105,7 @@ func TestDialectVariants_EveryDialectParsesPortableSQL(t *testing.T) {
 func TestDialectVariants_DialectChangesParsing(t *testing.T) {
 	// SQL Server TOP and bracketed identifiers need the sqlserver dialect.
 	const sql = "SELECT TOP 5 [id] FROM [dbo].[users]"
-	m := decodeMap(t, callDialectRaw(exportParse, strPtr(sql), strPtr("sqlserver")))
+	m := decodeMap(t, callDialectRaw(exportParse, new(sql), new("sqlserver")))
 	if ok, _ := m["success"].(bool); !ok {
 		t.Fatalf("sqlserver parse failed: %v", m)
 	}
@@ -115,18 +113,18 @@ func TestDialectVariants_DialectChangesParsing(t *testing.T) {
 		t.Errorf("statement_count = %v, want 1", m["statement_count"])
 	}
 
-	tables := decodeMap(t, callDialectRaw(exportExtractTables, strPtr(sql), strPtr("sqlserver")))
-	list, _ := tables["tables"].([]interface{})
+	tables := decodeMap(t, callDialectRaw(exportExtractTables, new(sql), new("sqlserver")))
+	list, _ := tables["tables"].([]any)
 	if len(list) != 1 || !strings.Contains(fmt.Sprint(list[0]), "users") {
 		t.Errorf("sqlserver tables = %v, want [users]", tables["tables"])
 	}
 
-	v := decodeMap(t, callDialectRaw(exportValidate, strPtr(sql), strPtr("sqlserver")))
+	v := decodeMap(t, callDialectRaw(exportValidate, new(sql), new("sqlserver")))
 	if ok, _ := v["valid"].(bool); !ok {
 		t.Errorf("sqlserver validate = %v, want valid", v)
 	}
 
-	f := decodeMap(t, callDialectRaw(exportFormat, strPtr(sql), strPtr("sqlserver")))
+	f := decodeMap(t, callDialectRaw(exportFormat, new(sql), new("sqlserver")))
 	if ok, _ := f["success"].(bool); !ok {
 		t.Fatalf("sqlserver format failed: %v", f)
 	}
@@ -144,8 +142,8 @@ func TestFormatDialect_GenericMatchesLegacy(t *testing.T) {
 		"WITH c AS (SELECT a FROM t) SELECT a, COUNT(*) FROM c GROUP BY a HAVING COUNT(*) > 1",
 		"insert into t (a, b) values (1, 'x'); update t set a = 2 where b = 'x'",
 	} {
-		legacy := callLegacyRaw(exportFormat, strPtr(sql))
-		if got := callDialectRaw(exportFormat, strPtr(sql), strPtr("generic")); got != legacy {
+		legacy := callLegacyRaw(exportFormat, new(sql))
+		if got := callDialectRaw(exportFormat, new(sql), new("generic")); got != legacy {
 			t.Errorf("generic format differs from gosqlx_format for %q:\n got: %s\nwant: %s", sql, got, legacy)
 		}
 	}
@@ -153,9 +151,9 @@ func TestFormatDialect_GenericMatchesLegacy(t *testing.T) {
 
 func TestDialectVariants_UnknownDialect(t *testing.T) {
 	for _, e := range allExports {
-		for _, d := range []string{"fakesql", "MySQL", " postgresql"} {
+		for _, d := range []string{"fakesql", "my-sql", "postgresql;", "my sql"} {
 			t.Run(e.String()+"/"+d, func(t *testing.T) {
-				m := decodeMap(t, callDialectRaw(e, strPtr("SELECT 1"), strPtr(d)))
+				m := decodeMap(t, callDialectRaw(e, new("SELECT 1"), new(d)))
 				if succeeded(e, m) {
 					t.Fatalf("unknown dialect %q accepted: %v", d, m)
 				}
@@ -173,8 +171,16 @@ func TestDialectVariants_UnknownDialect(t *testing.T) {
 
 func TestDialectVariants_EmptyAndInvalidInput(t *testing.T) {
 	for _, e := range allExports {
-		for _, in := range []*string{nil, strPtr(""), strPtr("SELECT * FROM")} {
-			m := decodeMap(t, callDialectRaw(e, in, strPtr("postgresql")))
+		for _, in := range []*string{nil, new(""), new("SELECT * FROM")} {
+			m := decodeMap(t, callDialectRaw(e, in, new("postgresql")))
+			if in == nil || *in == "" {
+				// Input with no statements is valid with zero statements on
+				// every export, as in `gosqlx validate`.
+				if !succeeded(e, m) {
+					t.Errorf("%s rejected empty input: %v", e, m)
+				}
+				continue
+			}
 			if succeeded(e, m) {
 				t.Errorf("%s accepted empty/invalid input %v: %v", e, in, m)
 			}
@@ -188,8 +194,76 @@ func TestDialectVariants_EmptyAndInvalidInput(t *testing.T) {
 	}
 }
 
+// Input with no statements is valid, exactly as `gosqlx validate` reports it.
+func TestValidateNoStatementsIsValid(t *testing.T) {
+	inputs := []string{"", " \t\r\n", "\uFEFF", "-- c", "/* c */", "-- a\n/* b */\n", "  -- c\n", ";", " ; ;"}
+	for _, sql := range inputs {
+		for _, dialect := range []string{"", "postgresql", "sqlserver", "mysql"} {
+			m := decodeMap(t, callDialectRaw(exportValidate, new(sql), new(dialect)))
+			if ok, _ := m["valid"].(bool); !ok {
+				t.Errorf("validate(%q, %q) = %v, want valid", sql, dialect, m)
+			}
+		}
+		if v := validateSQL(sql); !v.Valid {
+			t.Errorf("gosqlx_validate(%q) = %+v, want valid", sql, v)
+		}
+	}
+}
+
+// Parse reports input with no statements as a success with zero statements.
+func TestParseNoStatementsIsSuccess(t *testing.T) {
+	for _, sql := range []string{"", "-- c", ";", " \n"} {
+		r := parseSQL(sql)
+		if !r.Success || r.StmtCount != 0 || len(r.StmtTypes) != 0 {
+			t.Errorf("gosqlx_parse(%q) = %+v, want success with 0 statements", sql, r)
+		}
+	}
+}
+
+// Dialect names are matched case-insensitively; unknown names are an error.
+func TestDialectNamesAreCaseInsensitive(t *testing.T) {
+	for _, name := range []string{"SQLServer", "PostgreSQL"} {
+		if err := dialectError(name); err != nil {
+			t.Errorf("dialectError(%q) = %v", name, err)
+		}
+	}
+	if err := dialectError("nosuchdb"); err == nil {
+		t.Error("unknown dialect accepted")
+	}
+}
+
+func TestValidateDialectBlankInputStructuredErrors(t *testing.T) {
+	cases := []struct {
+		name, sql, code, cause string
+	}{
+		{name: "vertical tab", sql: "\v", code: "E2004", cause: "E1001"},
+		{name: "form feed", sql: "\f", code: "E2004", cause: "E1001"},
+		{name: "no-break space", sql: "\u00a0", code: "E2004", cause: "E1001"},
+		{name: "em space", sql: "\u2003", code: "E2004", cause: "E1001"},
+		{name: "next line", sql: "\u0085", code: "E2004", cause: "E1001"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			m := decodeMap(t, callDialectRaw(exportValidate, new(tc.sql), new("postgresql")))
+			if ok, _ := m["valid"].(bool); ok {
+				t.Fatalf("blank input was accepted: %v", m)
+			}
+			msg := errorOf(m)
+			if !strings.Contains(msg, tc.code) {
+				t.Errorf("error %q does not include %s", msg, tc.code)
+			}
+			if tc.cause != "" && !strings.Contains(msg, tc.cause) {
+				t.Errorf("error %q does not include nested cause %s", msg, tc.cause)
+			}
+			if strings.Contains(msg, "empty input") {
+				t.Errorf("error %q retained the legacy empty-input text", msg)
+			}
+		})
+	}
+}
+
 func TestDialectVariants_ParseErrorPosition(t *testing.T) {
-	m := decodeMap(t, callDialectRaw(exportParse, strPtr("SELECT *\nFROM users WHERE"), strPtr("mysql")))
+	m := decodeMap(t, callDialectRaw(exportParse, new("SELECT *\nFROM users WHERE"), new("mysql")))
 	if ok, _ := m["success"].(bool); ok {
 		t.Fatalf("expected failure: %v", m)
 	}
@@ -245,7 +319,7 @@ func TestLint_DefaultRuleSet(t *testing.T) {
 }
 
 func TestLint_CleanSQLAndEmptyOptions(t *testing.T) {
-	for _, opts := range []*string{nil, strPtr(""), strPtr("  "), strPtr("{}"), strPtr(`{"dialect": ""}`)} {
+	for _, opts := range []*string{nil, new(""), new("  "), new("{}"), new(`{"dialect": ""}`)} {
 		r := decodeLint(t, lintRaw("SELECT id FROM users", opts))
 		if !r.Success || r.ViolationCount != 0 || r.Violations == nil {
 			t.Errorf("options %v: want success with empty violations array, got %+v", opts, r)
@@ -279,14 +353,14 @@ func TestLint_MaxLineLength(t *testing.T) {
 	if r := decodeLint(t, lintRaw(sql, nil)); hasRule(r, "L005") {
 		t.Errorf("default limit 100 should not flag a %d-char line: %+v", len(sql), r.Violations)
 	}
-	r := decodeLint(t, lintRaw(sql, strPtr(`{"max_line_length": 40}`)))
+	r := decodeLint(t, lintRaw(sql, new(`{"max_line_length": 40}`)))
 	if !r.Success || !hasRule(r, "L005") {
 		t.Errorf("max_line_length 40 should flag L005: %+v", r)
 	}
 }
 
 func TestLint_Dialect(t *testing.T) {
-	r := decodeLint(t, lintRaw("SELECT TOP 5 [id] FROM [users]", strPtr(`{"dialect":"sqlserver"}`)))
+	r := decodeLint(t, lintRaw("SELECT TOP 5 [id] FROM [users]", new(`{"dialect":"sqlserver"}`)))
 	if !r.Success {
 		t.Fatalf("sqlserver lint failed: %+v", r)
 	}
@@ -310,7 +384,7 @@ func TestLint_ErrorPaths(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			raw := lintRaw("SELECT 1", strPtr(tc.opts))
+			raw := lintRaw("SELECT 1", new(tc.opts))
 			r := decodeLint(t, raw)
 			if r.Success {
 				t.Fatalf("expected failure, got %s", raw)
@@ -342,7 +416,7 @@ func decodeScan(t *testing.T, raw string) SecurityScanResult {
 }
 
 func TestSecurityScan_DetectsInjection(t *testing.T) {
-	r := decodeScan(t, securityScanRaw(strPtr("SELECT * FROM users WHERE id = 1 OR 1=1 --")))
+	r := decodeScan(t, securityScanRaw(new("SELECT * FROM users WHERE id = 1 OR 1=1 --")))
 	if !r.Success || r.IsClean || r.TotalCount == 0 || len(r.Findings) != r.TotalCount {
 		t.Fatalf("expected findings, got %+v", r)
 	}
@@ -360,7 +434,7 @@ func TestSecurityScan_DetectsInjection(t *testing.T) {
 }
 
 func TestSecurityScan_CleanAndEmpty(t *testing.T) {
-	for _, in := range []*string{nil, strPtr(""), strPtr("SELECT id FROM users WHERE id = $1")} {
+	for _, in := range []*string{nil, new(""), new("SELECT id FROM users WHERE id = $1")} {
 		raw := securityScanRaw(in)
 		r := decodeScan(t, raw)
 		if !r.Success || !r.IsClean || r.TotalCount != 0 || r.HasCritical || r.HasHigh {
@@ -374,7 +448,7 @@ func TestSecurityScan_CleanAndEmpty(t *testing.T) {
 
 func TestSecurityScan_UnparseablePayload(t *testing.T) {
 	// The scan is text based, so payloads that do not parse are still scanned.
-	r := decodeScan(t, securityScanRaw(strPtr("'; DROP TABLE users; --")))
+	r := decodeScan(t, securityScanRaw(new("'; DROP TABLE users; --")))
 	if r.IsClean {
 		t.Errorf("stacked-query payload should not be clean: %+v", r)
 	}
@@ -395,8 +469,8 @@ func decodeTranspile(t *testing.T, raw string) TranspileResult {
 
 func TestTranspile_MySQLToPostgres(t *testing.T) {
 	r := decodeTranspile(t, transpileRaw(
-		strPtr("CREATE TABLE t (id INT AUTO_INCREMENT PRIMARY KEY)"),
-		strPtr("mysql"), strPtr("postgresql")))
+		new("CREATE TABLE t (id INT AUTO_INCREMENT PRIMARY KEY)"),
+		new("mysql"), new("postgresql")))
 	if !r.Success {
 		t.Fatalf("transpile failed: %+v", r)
 	}
@@ -406,7 +480,7 @@ func TestTranspile_MySQLToPostgres(t *testing.T) {
 }
 
 func TestTranspile_PassthroughPair(t *testing.T) {
-	r := decodeTranspile(t, transpileRaw(strPtr("SELECT a FROM t"), strPtr("generic"), strPtr("snowflake")))
+	r := decodeTranspile(t, transpileRaw(new("SELECT a FROM t"), new("generic"), new("snowflake")))
 	if !r.Success || !strings.Contains(strings.ToUpper(r.SQL), "SELECT") {
 		t.Errorf("passthrough transpile failed: %+v", r)
 	}
@@ -418,13 +492,13 @@ func TestTranspile_ErrorPaths(t *testing.T) {
 		sql, from, to *string
 		code          string
 	}{
-		{"null from", strPtr("SELECT 1"), nil, strPtr("mysql"), "E4002"},
-		{"empty to", strPtr("SELECT 1"), strPtr("mysql"), strPtr(""), "E4002"},
-		{"unknown from", strPtr("SELECT 1"), strPtr("fakesql"), strPtr("mysql"), "E4002"},
-		{"unknown to", strPtr("SELECT 1"), strPtr("mysql"), strPtr("postgres"), "E4002"},
-		{"invalid sql", strPtr("SELECT * FROM"), strPtr("mysql"), strPtr("postgresql"), ""},
-		{"empty sql", strPtr(""), strPtr("mysql"), strPtr("postgresql"), ""},
-		{"null sql", nil, strPtr("mysql"), strPtr("postgresql"), ""},
+		{"null from", new("SELECT 1"), nil, new("mysql"), "E4002"},
+		{"empty to", new("SELECT 1"), new("mysql"), new(""), "E4002"},
+		{"unknown from", new("SELECT 1"), new("fakesql"), new("mysql"), "E4002"},
+		{"unknown to", new("SELECT 1"), new("mysql"), new("fakesql"), "E4002"},
+		{"invalid sql", new("SELECT * FROM"), new("mysql"), new("postgresql"), ""},
+		// Empty and NULL sql are input with no statements: see
+		// TestTranspile_EmptyInputIsEmptyOutput.
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -473,24 +547,24 @@ func TestNewExports_Concurrent(t *testing.T) {
 	dialects := keywords.DialectNames()
 	var wg sync.WaitGroup
 	errs := make(chan string, workers)
-	for w := 0; w < workers; w++ {
+	for w := range workers {
 		wg.Add(1)
 		go func(w int) {
 			defer wg.Done()
 			d := dialects[w%len(dialects)]
-			for i := 0; i < iterations; i++ {
+			for range iterations {
 				for _, e := range allExports {
-					if raw := callDialectRaw(e, strPtr("SELECT a FROM t WHERE b = 1"), strPtr(d)); !json.Valid([]byte(raw)) {
+					if raw := callDialectRaw(e, new("SELECT a FROM t WHERE b = 1"), new(d)); !json.Valid([]byte(raw)) {
 						errs <- fmt.Sprintf("%s/%s: invalid JSON %s", e, d, raw)
 						return
 					}
 				}
-				if raw := lintRaw("select a from t", strPtr(`{"dialect":"`+d+`"}`)); !json.Valid([]byte(raw)) {
+				if raw := lintRaw("select a from t", new(`{"dialect":"`+d+`"}`)); !json.Valid([]byte(raw)) {
 					errs <- "lint: invalid JSON " + raw
 					return
 				}
-				_ = securityScanRaw(strPtr("SELECT * FROM t WHERE 1=1 OR 'a'='a'"))
-				_ = transpileRaw(strPtr("SELECT a FROM t"), strPtr("mysql"), strPtr(d))
+				_ = securityScanRaw(new("SELECT * FROM t WHERE 1=1 OR 'a'='a'"))
+				_ = transpileRaw(new("SELECT a FROM t"), new("mysql"), new(d))
 				_ = dialectsRaw()
 			}
 		}(w)
@@ -499,5 +573,18 @@ func TestNewExports_Concurrent(t *testing.T) {
 	close(errs)
 	for e := range errs {
 		t.Error(e)
+	}
+}
+
+// Formatting input with no statements returns it untouched, so comments and
+// MySQL executable comments are never dropped.
+func TestFormatNoStatementsKeepsInput(t *testing.T) {
+	for _, sql := range []string{"-- keep me", "/* a */", "/*! SET x=1 */", "/*+ hint */", ""} {
+		for _, dialect := range []string{"", "mysql"} {
+			r := formatResultFor(sql, dialect)
+			if !r.Success || r.Formatted != sql {
+				t.Errorf("format(%q, %q) = %+v, want input unchanged", sql, dialect, r)
+			}
+		}
 	}
 }

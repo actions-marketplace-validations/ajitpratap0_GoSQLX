@@ -1,7 +1,7 @@
 {
   "name": "gosqlx",
   "displayName": "GoSQLX",
-  "version": "1.16.0",
+  "version": "1.20.0",
   "description": "SQL validation, formatting, linting, injection scanning and analysis for Claude Code, powered by the GoSQLX parser (multi-dialect).",
   "author": {
     "name": "Ajit Pratap Singh",
@@ -11,6 +11,8 @@
   "repository": "https://github.com/ajitpratap0/GoSQLX",
   "documentationUrl": "https://github.com/ajitpratap0/GoSQLX/blob/main/plugins/gosqlx/README.md",
   "supportUrl": "https://github.com/ajitpratap0/GoSQLX/issues",
+  "privacyPolicyUrl": "https://gosqlx.dev/privacy/",
   "license": "Apache-2.0",
+  "icon": "./.claude-plugin/icon.png",
   "keywords": ["sql", "parser", "linter", "formatter", "sql-injection", "postgresql", "mysql", "snowflake", "mcp"]
 }

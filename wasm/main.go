@@ -17,11 +17,12 @@
 package main
 
 import (
-	"encoding/json"
+	"fmt"
+	"math"
+	"strconv"
 	"syscall/js"
 
-	"github.com/ajitpratap0/GoSQLX/pkg/formatter"
-	"github.com/ajitpratap0/GoSQLX/pkg/gosqlx"
+	"github.com/ajitpratap0/GoSQLX/internal/astjson"
 	"github.com/ajitpratap0/GoSQLX/wasm/internal/bridge"
 )
 
@@ -34,65 +35,115 @@ func dialectArg(args []js.Value) string {
 	return ""
 }
 
-func parse(_ js.Value, args []js.Value) any {
+// sqlArg returns the SQL text from the first JS argument. It reports ok=false
+// with a JSON error result when the argument is missing or is not a JS string:
+// js.Value.String() would otherwise coerce numbers, null and objects into text
+// such as "<number: 5>" and parse that.
+func sqlArg(args []js.Value) (sql, errResult string, ok bool) {
 	if len(args) == 0 {
-		return jsonError("no SQL provided")
+		return "", jsonError("no SQL provided"), false
 	}
-	astObj, err := bridge.Parse(args[0].String(), dialectArg(args))
-	if err != nil {
-		return jsonError(err.Error())
+	if args[0].Type() != js.TypeString {
+		return "", jsonError("SQL must be a string"), false
 	}
-	b, err := json.MarshalIndent(astObj, "", "  ")
-	if err != nil {
-		return jsonError(err.Error())
-	}
-	return string(b)
+	return args[0].String(), "", true
 }
 
-func format(_ js.Value, args []js.Value) any {
-	if len(args) == 0 {
-		return jsonError("no SQL provided")
+// versionArg reads an optional integral AST JSON version as a number or numeric
+// string. Missing, null and undefined arguments use the current AST version.
+func versionArg(args []js.Value) (int, error) {
+	if len(args) < 3 || args[2].IsUndefined() || args[2].IsNull() {
+		return astjson.Version, nil
 	}
-	sql := args[0].String()
-	// dialect is accepted but formatter currently uses generic formatting
+	switch args[2].Type() {
+	case js.TypeNumber:
+		v := args[2].Float()
+		if !math.IsNaN(v) && !math.IsInf(v, 0) && math.Trunc(v) == v && v >= float64(math.MinInt) && v < -float64(math.MinInt) {
+			return int(v), nil
+		}
+	case js.TypeString:
+		v, err := strconv.Atoi(args[2].String())
+		if err == nil {
+			return v, nil
+		}
+	}
+	return 0, fmt.Errorf("AST JSON version must be a number or numeric string")
+}
 
-	result, err := formatter.FormatString(sql)
+// parse accepts SQL, an optional dialect and an optional AST JSON version.
+// Omitted versions use the current AST JSON schema.
+func parse(_ js.Value, args []js.Value) any {
+	sql, errResult, ok := sqlArg(args)
+	if !ok {
+		return errResult
+	}
+	version, err := versionArg(args)
 	if err != nil {
 		return jsonError(err.Error())
 	}
-	return result
+	out, err := bridge.ParseJSON(sql, dialectArg(args), version)
+	if err != nil {
+		return jsonError(err.Error())
+	}
+	return out
+}
+
+// format formats the SQL for the selected dialect, keeping comments and
+// optimizer hints. Unknown or omitted dialects use generic rules, as do parse,
+// lint, analyze and highlight. It returns {"result": "..."} on success or
+// {"result": "", "error": "..."} on failure (bridge.TextResponse).
+func format(_ js.Value, args []js.Value) any {
+	sql, errResult, ok := sqlArg(args)
+	if !ok {
+		return errResult
+	}
+	return bridge.TextJSON(bridge.Format(sql, dialectArg(args)))
+}
+
+// transpile rewrites the SQL from the dialect in the second argument to the
+// one in the third. It returns the same envelope as format. Unlike the other
+// dialect-aware exports, an unknown source or target dialect returns an error
+// containing unsupported source|target dialect "x". An empty string means generic.
+func transpile(_ js.Value, args []js.Value) any {
+	if len(args) < 3 {
+		return jsonError("transpile needs SQL, a source dialect and a target dialect")
+	}
+	for _, a := range args[:3] {
+		if a.Type() != js.TypeString {
+			return jsonError("transpile arguments must be strings")
+		}
+	}
+	return bridge.TextJSON(bridge.Transpile(args[0].String(), args[1].String(), args[2].String()))
 }
 
 // lint runs the full built-in rule set (L001-L030, the same rules as
 // gosqlx.Lint) and reports a parse error when the SQL does not parse.
 func lint(_ js.Value, args []js.Value) any {
-	if len(args) == 0 {
-		return jsonError("no SQL provided")
+	sql, errResult, ok := sqlArg(args)
+	if !ok {
+		return errResult
 	}
-	return jsonResult(bridge.Lint(args[0].String(), dialectArg(args)))
+	return bridge.LintJSON(bridge.Lint(sql, dialectArg(args)))
 }
 
+// validate checks SQL syntax using the optional dialect argument.
 func validate(_ js.Value, args []js.Value) any {
-	if len(args) == 0 {
-		return jsonError("no SQL provided")
+	sql, errResult, ok := sqlArg(args)
+	if !ok {
+		return errResult
 	}
-	sql := args[0].String()
-	// dialect is accepted for API consistency
-
-	err := gosqlx.Validate(sql)
-	if err != nil {
-		return jsonResult(map[string]any{"valid": false, "error": err.Error()})
-	}
-	return jsonResult(map[string]any{"valid": true})
+	unchecked, err := bridge.ValidateWithUnchecked(sql, dialectArg(args))
+	return bridge.ValidateResultJSON(err, unchecked)
 }
 
 // analyze runs the security scanner and the optimization advisor. SQL that
 // fails to parse yields only a parse_error and is never scored.
 func analyze(_ js.Value, args []js.Value) any {
-	if len(args) == 0 {
-		return jsonError("no SQL provided")
+	sql, errResult, ok := sqlArg(args)
+	if !ok {
+		return errResult
 	}
-	return jsonResult(bridge.Analyze(args[0].String(), dialectArg(args)))
+	return bridge.AnalyzeJSON(bridge.Analyze(sql, dialectArg(args)))
 }
 
 // highlight classifies the SQL for syntax highlighting. It returns
@@ -101,25 +152,15 @@ func analyze(_ js.Value, args []js.Value) any {
 // string indices), not bytes. Invalid SQL is still highlighted; the text from
 // the first lexical error on is one "error" span.
 func highlight(_ js.Value, args []js.Value) any {
-	if len(args) == 0 {
-		return jsonError("no SQL provided")
+	sql, errResult, ok := sqlArg(args)
+	if !ok {
+		return errResult
 	}
-	// Compact JSON: this runs on every edit and a span is five lines indented.
-	b, err := json.Marshal(bridge.Highlight(args[0].String(), dialectArg(args)))
-	if err != nil {
-		return jsonError(err.Error())
-	}
-	return string(b)
+	return bridge.HighlightJSON(bridge.Highlight(sql, dialectArg(args)))
 }
 
 func jsonError(msg string) string {
-	b, _ := json.Marshal(map[string]any{"error": msg})
-	return string(b)
-}
-
-func jsonResult(v any) string {
-	b, _ := json.MarshalIndent(v, "", "  ")
-	return string(b)
+	return bridge.ErrorJSON(msg)
 }
 
 func main() {
@@ -129,6 +170,7 @@ func main() {
 	js.Global().Set("gosqlxValidate", js.FuncOf(validate))
 	js.Global().Set("gosqlxAnalyze", js.FuncOf(analyze))
 	js.Global().Set("gosqlxHighlight", js.FuncOf(highlight))
+	js.Global().Set("gosqlxTranspile", js.FuncOf(transpile))
 
 	// Keep the Go program running
 	select {}

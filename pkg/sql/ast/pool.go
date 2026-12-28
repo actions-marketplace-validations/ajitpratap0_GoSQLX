@@ -24,15 +24,17 @@ import (
 	"sync"
 	"sync/atomic"
 
-	"github.com/ajitpratap0/GoSQLX/pkg/metrics"
+	"github.com/ajitpratap0/GoSQLX/internal/alignedpool"
+	"github.com/ajitpratap0/GoSQLX/internal/poolstats"
 	"github.com/ajitpratap0/GoSQLX/pkg/models"
+	"github.com/ajitpratap0/GoSQLX/pkg/sql/internal/astrelease"
 )
 
 // poolLeakCount counts expressions that exceeded PutExpression's iterative
 // work-queue cap and were drained via the recursive fallback. Non-zero values
 // mean the AST is pathologically large (>MaxWorkQueueSize nodes in a single
 // cleanup) or the queue algorithm needs tuning. Exposed via PoolLeakCount().
-var poolLeakCount uint64
+var poolLeakCount atomic.Uint64
 
 // PoolLeakCount returns the number of times PutExpression's iterative cleanup
 // exceeded MaxWorkQueueSize and fell back to recursive drain. A non-zero
@@ -40,12 +42,12 @@ var poolLeakCount uint64
 // node — but it flags that the work-queue cap was hit. Used for diagnostics
 // and by leak tests.
 func PoolLeakCount() uint64 {
-	return atomic.LoadUint64(&poolLeakCount)
+	return poolLeakCount.Load()
 }
 
 // ResetPoolLeakCount zeroes the pool-leak counter. Test-only helper.
 func ResetPoolLeakCount() {
-	atomic.StoreUint64(&poolLeakCount, 0)
+	poolLeakCount.Store(0)
 }
 
 // Pool configuration constants control cleanup behavior to prevent resource exhaustion.
@@ -75,7 +77,7 @@ const (
 var (
 	// DDL statement pools
 	createTableStmtPool = sync.Pool{
-		New: func() interface{} {
+		New: func() any {
 			return &CreateTableStatement{
 				Columns:     make([]ColumnDef, 0, 4),
 				Constraints: make([]TableConstraint, 0, 2),
@@ -86,7 +88,7 @@ var (
 	}
 
 	alterTableStmtPool = sync.Pool{
-		New: func() interface{} {
+		New: func() any {
 			return &AlterTableStatement{
 				Actions: make([]AlterTableAction, 0, 2),
 			}
@@ -94,7 +96,7 @@ var (
 	}
 
 	createIndexStmtPool = sync.Pool{
-		New: func() interface{} {
+		New: func() any {
 			return &CreateIndexStatement{
 				Columns: make([]IndexColumn, 0, 4),
 			}
@@ -102,7 +104,7 @@ var (
 	}
 
 	mergeStmtPool = sync.Pool{
-		New: func() interface{} {
+		New: func() any {
 			return &MergeStatement{
 				WhenClauses: make([]*MergeWhenClause, 0, 2),
 				Output:      make([]Expression, 0, 2),
@@ -111,7 +113,7 @@ var (
 	}
 
 	createViewStmtPool = sync.Pool{
-		New: func() interface{} {
+		New: func() any {
 			return &CreateViewStatement{
 				Columns: make([]string, 0),
 			}
@@ -119,7 +121,7 @@ var (
 	}
 
 	createMaterializedViewStmtPool = sync.Pool{
-		New: func() interface{} {
+		New: func() any {
 			return &CreateMaterializedViewStatement{
 				Columns: make([]string, 0),
 			}
@@ -127,13 +129,13 @@ var (
 	}
 
 	refreshMaterializedViewStmtPool = sync.Pool{
-		New: func() interface{} {
+		New: func() any {
 			return &RefreshMaterializedViewStatement{}
 		},
 	}
 
 	dropStmtPool = sync.Pool{
-		New: func() interface{} {
+		New: func() any {
 			return &DropStatement{
 				Names: make([]string, 0, 2),
 			}
@@ -141,7 +143,7 @@ var (
 	}
 
 	truncateStmtPool = sync.Pool{
-		New: func() interface{} {
+		New: func() any {
 			return &TruncateStatement{
 				Tables: make([]string, 0, 2),
 			}
@@ -149,25 +151,25 @@ var (
 	}
 
 	showStmtPool = sync.Pool{
-		New: func() interface{} {
+		New: func() any {
 			return &ShowStatement{}
 		},
 	}
 
 	describeStmtPool = sync.Pool{
-		New: func() interface{} {
+		New: func() any {
 			return &DescribeStatement{}
 		},
 	}
 
 	unsupportedStmtPool = sync.Pool{
-		New: func() interface{} {
+		New: func() any {
 			return &UnsupportedStatement{}
 		},
 	}
 
 	replaceStmtPool = sync.Pool{
-		New: func() interface{} {
+		New: func() any {
 			return &ReplaceStatement{
 				Columns: make([]Expression, 0, 4),
 				Values:  make([][]Expression, 0, 4),
@@ -176,27 +178,26 @@ var (
 	}
 
 	alterStmtPool = sync.Pool{
-		New: func() interface{} {
+		New: func() any {
 			return &AlterStatement{}
 		},
 	}
 
 	// AST node pools
-	astPool = sync.Pool{
-		New: func() interface{} {
-			// One allocation holds the AST and backing arrays covering the
-			// parser's 1-2 statement estimate, so a fresh AST needs no further
-			// allocation; ReleaseAST keeps any grown capacity.
-			b := &astBlock{}
-			b.ast.Statements = b.stmts[:0]
-			b.ast.StatementStarts = b.starts[:0]
-			return &b.ast
-		},
-	}
+	astPool = alignedpool.New(func() any {
+		// One allocation holds the AST and backing arrays covering the
+		// parser's 1-2 statement estimate, so a fresh AST needs no further
+		// allocation; ReleaseAST keeps any grown capacity.
+		b := &astBlock{}
+		b.ast.Statements = b.stmts[:0]
+		b.ast.StatementStarts = b.starts[:0]
+		b.ast.StatementEnds = b.ends[:0]
+		return &b.ast
+	})
 
 	// Statement pools
 	selectStmtPool = sync.Pool{
-		New: func() interface{} {
+		New: func() any {
 			return &SelectStatement{
 				Columns: make([]Expression, 0, 4),
 				OrderBy: make([]OrderByExpression, 0, 1),
@@ -205,7 +206,7 @@ var (
 	}
 
 	insertStmtPool = sync.Pool{
-		New: func() interface{} {
+		New: func() any {
 			return &InsertStatement{
 				Columns: make([]Expression, 0, 4),
 				Values:  make([][]Expression, 0, 4),
@@ -214,7 +215,7 @@ var (
 	}
 
 	updateStmtPool = sync.Pool{
-		New: func() interface{} {
+		New: func() any {
 			return &UpdateStatement{
 				Assignments: make([]UpdateExpression, 0, 4),
 			}
@@ -222,40 +223,40 @@ var (
 	}
 
 	deleteStmtPool = sync.Pool{
-		New: func() interface{} {
+		New: func() any {
 			return &DeleteStatement{}
 		},
 	}
 
 	// Expression pools
 	identifierPool = sync.Pool{
-		New: func() interface{} {
+		New: func() any {
 			return &Identifier{}
 		},
 	}
 
 	binaryExprPool = sync.Pool{
-		New: func() interface{} {
+		New: func() any {
 			return &BinaryExpression{}
 		},
 	}
 
 	// Add a pool for LiteralValue to reduce allocations
 	literalValuePool = sync.Pool{
-		New: func() interface{} {
+		New: func() any {
 			return &LiteralValue{}
 		},
 	}
 
 	updateExprPool = sync.Pool{
-		New: func() interface{} {
+		New: func() any {
 			return &UpdateExpression{}
 		},
 	}
 
 	// Additional expression pools for common expression types
 	functionCallPool = sync.Pool{
-		New: func() interface{} {
+		New: func() any {
 			return &FunctionCall{
 				Arguments: make([]Expression, 0, 4),
 			}
@@ -263,7 +264,7 @@ var (
 	}
 
 	caseExprPool = sync.Pool{
-		New: func() interface{} {
+		New: func() any {
 			return &CaseExpression{
 				WhenClauses: make([]WhenClause, 0, 2),
 			}
@@ -271,13 +272,13 @@ var (
 	}
 
 	betweenExprPool = sync.Pool{
-		New: func() interface{} {
+		New: func() any {
 			return &BetweenExpression{}
 		},
 	}
 
 	inExprPool = sync.Pool{
-		New: func() interface{} {
+		New: func() any {
 			return &InExpression{
 				List: make([]Expression, 0, 4),
 			}
@@ -285,7 +286,7 @@ var (
 	}
 
 	tupleExprPool = sync.Pool{
-		New: func() interface{} {
+		New: func() any {
 			return &TupleExpression{
 				Expressions: make([]Expression, 0, 4),
 			}
@@ -293,7 +294,7 @@ var (
 	}
 
 	arrayConstructorPool = sync.Pool{
-		New: func() interface{} {
+		New: func() any {
 			return &ArrayConstructorExpression{
 				Elements: make([]Expression, 0, 4),
 			}
@@ -301,25 +302,25 @@ var (
 	}
 
 	subqueryExprPool = sync.Pool{
-		New: func() interface{} {
+		New: func() any {
 			return &SubqueryExpression{}
 		},
 	}
 
 	castExprPool = sync.Pool{
-		New: func() interface{} {
+		New: func() any {
 			return &CastExpression{}
 		},
 	}
 
 	intervalExprPool = sync.Pool{
-		New: func() interface{} {
+		New: func() any {
 			return &IntervalExpression{}
 		},
 	}
 
 	arraySubscriptExprPool = sync.Pool{
-		New: func() interface{} {
+		New: func() any {
 			return &ArraySubscriptExpression{
 				Indices: make([]Expression, 0, 2), // Most common: 1-2 dimensions
 			}
@@ -327,32 +328,32 @@ var (
 	}
 
 	arraySliceExprPool = sync.Pool{
-		New: func() interface{} {
+		New: func() any {
 			return &ArraySliceExpression{}
 		},
 	}
 
 	// Additional expression pools for complete coverage
 	existsExprPool = sync.Pool{
-		New: func() interface{} {
+		New: func() any {
 			return &ExistsExpression{}
 		},
 	}
 
 	anyExprPool = sync.Pool{
-		New: func() interface{} {
+		New: func() any {
 			return &AnyExpression{}
 		},
 	}
 
 	allExprPool = sync.Pool{
-		New: func() interface{} {
+		New: func() any {
 			return &AllExpression{}
 		},
 	}
 
 	listExprPool = sync.Pool{
-		New: func() interface{} {
+		New: func() any {
 			return &ListExpression{
 				Values: make([]Expression, 0, 4),
 			}
@@ -360,53 +361,53 @@ var (
 	}
 
 	unaryExprPool = sync.Pool{
-		New: func() interface{} {
+		New: func() any {
 			return &UnaryExpression{}
 		},
 	}
 
 	extractExprPool = sync.Pool{
-		New: func() interface{} {
+		New: func() any {
 			return &ExtractExpression{}
 		},
 	}
 
 	positionExprPool = sync.Pool{
-		New: func() interface{} {
+		New: func() any {
 			return &PositionExpression{}
 		},
 	}
 
 	substringExprPool = sync.Pool{
-		New: func() interface{} {
+		New: func() any {
 			return &SubstringExpression{}
 		},
 	}
 
 	aliasedExprPool = sync.Pool{
-		New: func() interface{} {
+		New: func() any {
 			return &AliasedExpression{}
 		},
 	}
 
 	// Slice pools
 	exprSlicePool = sync.Pool{
-		New: func() interface{} {
+		New: func() any {
 			s := make([]Expression, 0, 16) // Double capacity for better performance
 			return &s
 		},
 	}
 
 	createSequencePool = sync.Pool{
-		New: func() interface{} { return &CreateSequenceStatement{} },
+		New: func() any { return &CreateSequenceStatement{} },
 	}
 
 	dropSequencePool = sync.Pool{
-		New: func() interface{} { return &DropSequenceStatement{} },
+		New: func() any { return &DropSequenceStatement{} },
 	}
 
 	alterSequencePool = sync.Pool{
-		New: func() interface{} { return &AlterSequenceStatement{} },
+		New: func() any { return &AlterSequenceStatement{} },
 	}
 
 	// putExpressionWorkQueuePool recycles the iterative work-queue slice used
@@ -421,7 +422,7 @@ var (
 	// Callers must write the mutated slice header back to the pointer
 	// before Put so subsequent Get sees the grown capacity.
 	putExpressionWorkQueuePool = sync.Pool{
-		New: func() interface{} {
+		New: func() any {
 			s := make([]Expression, 0, 32)
 			return &s
 		},
@@ -440,6 +441,7 @@ type astBlock struct {
 	ast    AST
 	stmts  [2]Statement
 	starts [2]models.Location
+	ends   [2]models.Location
 }
 
 // maxPooledComments is the largest AST.Comments capacity ReleaseAST keeps
@@ -488,7 +490,7 @@ const maxPooledComments = 1024
 //
 // See also: ReleaseAST(), GetSelectStatement(), GetInsertStatement()
 func NewAST() *AST {
-	metrics.RecordNamedPoolGet("ast")
+	poolstats.AST.Get()
 	return astPool.Get().(*AST)
 }
 
@@ -497,6 +499,12 @@ func NewAST() *AST {
 // ReleaseAST cleans up and returns the AST to the pool, allowing it to be
 // reused in future NewAST() calls. This is critical for memory efficiency
 // and performance.
+//
+// Fast path: when the parser built the tree and drew no node from a pool, the
+// release walk is skipped (it would Put only heap-built nodes into pools the
+// parser never draws from); hand-built trees and parser trees with pooled
+// draws always take the walk. The flag is a parse-time snapshot: pooled nodes
+// spliced into the tree later only lose recycling to the GC.
 //
 // Cleanup Process:
 //  1. Walks every statement and Puts only these node types: TupleExpression,
@@ -552,15 +560,27 @@ func ReleaseAST(ast *AST) {
 		return
 	}
 
-	// Clean up all statements
-	for i := range ast.Statements {
-		releaseStatement(ast.Statements[i], releaseDrawn)
-		ast.Statements[i] = nil
+	if ast.noPooledDraws() {
+		// The parser built this tree and drew no pooled node into it, so the
+		// release walk would Put only heap-built nodes into pools the parser
+		// never draws from (e.g. DROP/CREATE VIEW). Drop the references only.
+		clear(ast.Statements)
+	} else {
+		// Clean up all statements
+		for i := range ast.Statements {
+			releaseStatement(ast.Statements[i], releaseDrawn)
+			ast.Statements[i] = nil
+		}
 	}
 
 	// Reset slice but keep capacity
 	ast.Statements = ast.Statements[:0]
 	ast.StatementStarts = ast.StatementStarts[:0]
+	ast.StatementEnds = ast.StatementEnds[:0]
+	ast.ExecuteSlash = nil
+	ast.ExecuteSlashPositions = nil
+	ast.UnicodeIdentifiers = nil
+	ast.resetTail()
 
 	// Reset comments but keep capacity; clear drops the Text strings so the
 	// pooled AST does not retain them (clear on nil is a no-op). A slice
@@ -573,7 +593,7 @@ func ReleaseAST(ast *AST) {
 	}
 
 	// Return to pool
-	metrics.RecordNamedPoolPut("ast")
+	poolstats.AST.Put()
 	astPool.Put(ast)
 }
 
@@ -607,6 +627,11 @@ func releaseStatement(stmt Statement, mode releaseMode) {
 		return
 	}
 	switch s := stmt.(type) {
+	case *BlockStatement, *TryCatchStatement, *IfStatement, *WhileStatement, *DeclareStatement, *SetVariableStatement, *PrintStatement, *ReturnStatement, *ThrowStatement, *RaiserrorStatement, *WaitForStatement, *ExecStatement, *CursorOpStatement, *BreakStatement, *ContinueStatement, *GotoStatement, *LabelStatement, *CreateRoutineStatement:
+		releaseTSQLNode(s, mode)
+	case *CopyIntoStatement, *CreateTriggerStatement, *CreateTaskStatement,
+		*MaterializedViewLogStatement, *AlterCompileStatement:
+		releaseTypedUtility(s, mode)
 	case *SelectStatement:
 		releaseSelectStatement(s, mode)
 	case *InsertStatement:
@@ -642,7 +667,7 @@ func releaseStatement(stmt Statement, mode releaseMode) {
 	case *ReplaceStatement:
 		releaseReplaceStatement(s, mode)
 	case *AlterStatement:
-		PutAlterStatement(s)
+		releaseAlterStatement(s, mode)
 	case *SetOperation:
 		// Not pooled itself; its operands are. Operand links are cleared,
 		// so a second visit releases nothing.
@@ -696,7 +721,9 @@ func PutCreateIndexStatement(stmt *CreateIndexStatement) {
 	stmt.Table = ""
 	stmt.Using = ""
 	stmt.NameQuote = 0
+	stmt.nameDots = 0
 	stmt.TableQuote = 0
+	stmt.tableDots = 0
 
 	createIndexStmtPool.Put(stmt)
 }
@@ -727,6 +754,7 @@ func PutCreateViewStatement(stmt *CreateViewStatement) {
 	stmt.WithOption = ""
 	resetViewExtras(&stmt.ViewExtras, releaseAll)
 	stmt.NameQuote = 0
+	stmt.nameDots = 0
 	stmt.ColumnQuotes = nil
 
 	createViewStmtPool.Put(stmt)
@@ -758,6 +786,7 @@ func PutCreateMaterializedViewStatement(stmt *CreateMaterializedViewStatement) {
 	stmt.OrReplace = false
 	resetViewExtras(&stmt.ViewExtras, releaseAll)
 	stmt.NameQuote = 0
+	stmt.nameDots = 0
 	stmt.ColumnQuotes = nil
 
 	createMaterializedViewStmtPool.Put(stmt)
@@ -775,6 +804,7 @@ func PutRefreshMaterializedViewStatement(stmt *RefreshMaterializedViewStatement)
 	}
 
 	stmt.Concurrently = false
+	stmt.NameQuote, stmt.nameDots = 0, 0
 	stmt.Name = ""
 	stmt.WithData = nil
 
@@ -794,12 +824,14 @@ func PutDropStatement(stmt *DropStatement) {
 		return
 	}
 
+	stmt.Pos = models.Location{}
 	stmt.ObjectType = ""
 	stmt.IfExists = false
 	stmt.Names = stmt.Names[:0]
 	stmt.CascadeType = ""
 	stmt.DropExtras = DropExtras{}
 	stmt.NameQuotes = nil
+	stmt.nameDots = nil
 
 	dropStmtPool.Put(stmt)
 }
@@ -817,12 +849,14 @@ func PutTruncateStatement(stmt *TruncateStatement) {
 		return
 	}
 
+	stmt.Pos = models.Location{}
 	stmt.Tables = stmt.Tables[:0]
 	stmt.RestartIdentity = false
 	stmt.ContinueIdentity = false
 	stmt.CascadeType = ""
 	stmt.Storage = ""
 	stmt.TableQuotes = nil
+	stmt.tableDots = nil
 
 	truncateStmtPool.Put(stmt)
 }
@@ -859,6 +893,7 @@ func PutDescribeStatement(stmt *DescribeStatement) {
 	stmt.TableName = ""
 	stmt.Keyword = ""
 	stmt.ObjectKind = ""
+	stmt.Filter = ""
 
 	describeStmtPool.Put(stmt)
 }
@@ -886,11 +921,23 @@ func GetAlterStatement() *AlterStatement {
 }
 
 // PutAlterStatement returns an AlterStatement to the pool.
-// It zeroes all fields; the Operation interface value is cleared but
-// its internal allocations are not recursively pooled (they use custom types).
+// It zeroes all fields and releases structured partition expressions.
 func PutAlterStatement(stmt *AlterStatement) {
+	releaseAlterStatement(stmt, releaseAll)
+}
+
+func releaseAlterStatement(stmt *AlterStatement, mode releaseMode) {
 	if stmt == nil {
 		return
+	}
+	if len(stmt.Operations) > 0 {
+		for _, operation := range stmt.Operations {
+			if op, ok := operation.(*AlterTableOperation); ok && op != nil {
+				releaseAlterPartitionFields(op, mode)
+			}
+		}
+	} else if op, ok := stmt.Operation.(*AlterTableOperation); ok && op != nil {
+		releaseAlterPartitionFields(op, mode)
 	}
 
 	stmt.Type = 0
@@ -900,11 +947,13 @@ func PutAlterStatement(stmt *AlterStatement) {
 	stmt.Only = false
 	stmt.Modifiers = nil
 	stmt.OnCluster = ""
+	stmt.Wait = ""
 	for i := range stmt.Operations {
 		stmt.Operations[i] = nil
 	}
 	stmt.Operations = stmt.Operations[:0]
 	stmt.NameQuote = 0
+	stmt.nameDots = 0
 
 	alterStmtPool.Put(stmt)
 }
@@ -941,4 +990,13 @@ func NewAlterSequenceStatement() *AlterSequenceStatement {
 func ReleaseAlterSequenceStatement(s *AlterSequenceStatement) {
 	*s = AlterSequenceStatement{} // zero all fields
 	alterSequencePool.Put(s)
+}
+
+func init() {
+	astrelease.MarkParserBuilt = func(tree any, pooledDraws int) {
+		if a, ok := tree.(*AST); ok && a != nil {
+			a.setNoPooledDraws(pooledDraws == 0)
+		}
+	}
+	astrelease.ReleaseDropped = releaseDroppedExpression
 }

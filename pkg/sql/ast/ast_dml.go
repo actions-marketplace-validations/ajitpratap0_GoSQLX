@@ -50,28 +50,54 @@ type DMLTargetFields struct {
 	Limit   Expression
 	// ReturningInto holds the Oracle RETURNING ... INTO :bind targets.
 	ReturningInto []Expression
+	// History holds the MariaDB DELETE HISTORY partition list and BEFORE
+	// SYSTEM_TIME unit; nil for every other statement.
+	History *DeleteHistoryOptions
+	// PortionOf is the MariaDB FOR PORTION OF period FROM x TO y clause of
+	// an UPDATE or DELETE; nil for every other statement.
+	PortionOf *ForPortionOf
 }
 
-// noDMLTargetFields is the read-only stand-in returned for a statement
-// without Extras. Nothing may write through it.
-var noDMLTargetFields DMLTargetFields
+// ForPortionOf is the MariaDB (10.4+) application-time period clause
+// FOR PORTION OF period FROM from TO to of UPDATE and DELETE. It follows
+// the target table name and precedes its alias.
+type ForPortionOf struct {
+	// Period is the application-time period name; PeriodQuote records its
+	// delimiters when they must be kept (see NameQuote).
+	Period      string
+	PeriodQuote NameQuote
+	// From and To are the bounds of the portion.
+	From, To Expression
+}
 
-// dmlExtras returns x, or a read-only empty DMLTargetFields when it is nil,
-// so renderers and walkers can read the fields without nil checks.
-func dmlExtras(x *DMLTargetFields) *DMLTargetFields {
+// DeleteHistoryOptions holds the optional parts of MariaDB's
+// DELETE HISTORY FROM t [PARTITION (p, ...)] [BEFORE SYSTEM_TIME [unit] point]
+// other than the point itself (DeleteStatement.BeforeSystemTime). It lives in
+// DMLTargetFields so the rarely used fields do not grow DeleteStatement.
+type DeleteHistoryOptions struct {
+	// Partitions are the PARTITION (...) names, in source order.
+	Partitions []*Identifier
+	// BeforeSystemTimeUnit is "TIMESTAMP" or "TRANSACTION" when written
+	// before the point, and "" otherwise.
+	BeforeSystemTimeUnit string
+}
+
+// dmlExtras returns a copy of x, or a zero value when it is nil, so renderers
+// and walkers can read the fields without nil checks.
+func dmlExtras(x *DMLTargetFields) DMLTargetFields {
 	if x != nil {
-		return x
+		return *x
 	}
-	return &noDMLTargetFields
+	return DMLTargetFields{}
 }
 
-// DialectExtras returns the optional dialect fields, or a read-only empty
-// value when absent. Call EnsureExtras before writing; never mutate this result.
-func (u *UpdateStatement) DialectExtras() *DMLTargetFields { return dmlExtras(u.Extras) }
+// DialectExtras returns a copy of the optional dialect fields, or a zero
+// value when absent. Use EnsureExtras to modify fields on this node.
+func (u *UpdateStatement) DialectExtras() DMLTargetFields { return dmlExtras(u.Extras) }
 
-// DialectExtras returns the optional dialect fields, or a read-only empty
-// value when absent. Call EnsureExtras before writing; never mutate this result.
-func (d *DeleteStatement) DialectExtras() *DMLTargetFields { return dmlExtras(d.Extras) }
+// DialectExtras returns a copy of the optional dialect fields, or a zero
+// value when absent. Use EnsureExtras to modify fields on this node.
+func (d *DeleteStatement) DialectExtras() DMLTargetFields { return dmlExtras(d.Extras) }
 
 // EnsureExtras returns u.Extras, allocating it first when it is nil. Use it
 // to set one of the DMLTargetFields.
@@ -95,7 +121,7 @@ func (d *DeleteStatement) EnsureExtras() *DMLTargetFields {
 func (d *DMLTargetFields) IsZero() bool {
 	return len(d.Modifiers) == 0 && d.Top == nil && !d.Only && len(d.Tables) == 0 &&
 		len(d.Joins) == 0 && len(d.Output) == 0 && d.OutputInto == nil &&
-		len(d.OrderBy) == 0 && d.Limit == nil && len(d.ReturningInto) == 0
+		len(d.OrderBy) == 0 && d.Limit == nil && len(d.ReturningInto) == 0 && d.History == nil && d.PortionOf == nil
 }
 
 // dmlTargetChildren appends the nodes of d to children.
@@ -120,6 +146,9 @@ func (d *DMLTargetFields) dmlTargetChildren(children []Node) []Node {
 		children = append(children, d.Limit)
 	}
 	children = append(children, nodifyExpressions(d.ReturningInto)...)
+	if d.PortionOf != nil {
+		children = append(children, nodifyExpressions([]Expression{d.PortionOf.From, d.PortionOf.To})...)
+	}
 	return children
 }
 
@@ -139,6 +168,10 @@ func (o OutputInto) Children() []Node     { return nodifyExpressions(o.Columns) 
 // InsertDialectFields holds the dialect-specific parts of INSERT. It is
 // held behind InsertStatement.Extras, allocated only for dialect clauses.
 type InsertDialectFields struct {
+	// Exec is the SQL Server INSERT ... EXEC source.
+	Exec *ExecStatement
+	// Top is the SQL Server TOP (expression) [PERCENT] row limit.
+	Top *TopClause
 	// Modifiers are the keywords between INSERT and INTO, upper-cased and in
 	// source order: MySQL IGNORE / LOW_PRIORITY / HIGH_PRIORITY / DELAYED,
 	// SQLite OR REPLACE / OR IGNORE / OR ABORT / OR FAIL / OR ROLLBACK,
@@ -169,9 +202,32 @@ type InsertDialectFields struct {
 	// TableNameQuote records the delimiters of TableName when they must be
 	// kept (see NameQuote).
 	TableNameQuote NameQuote
+	tableNameDots  NameDots
+	// TableAlias is the PostgreSQL target-table alias: INSERT INTO t AS u.
+	// The AS form is the only valid one; a bare alias without AS is not
+	// accepted by the parser.
+	TableAlias string
+	// TableAliasQuote records the delimiters of TableAlias when they must
+	// be kept (see NameQuote).
+	TableAliasQuote NameQuote
 	// LogErrors is the Oracle error logging clause LOG ERRORS [INTO table]
 	// [(tag)] [REJECT LIMIT n | UNLIMITED].
 	LogErrors *LogErrorsClause
+	// TableKeyword is the ClickHouse INSERT INTO TABLE t spelling.
+	TableKeyword bool
+	// TableAliasBare marks TableAlias as written without AS (Oracle
+	// INSERT INTO t x (...)); the other dialects accept only the AS form.
+	TableAliasBare bool
+	// Partitions is the MySQL / MariaDB PARTITION (p0, p1) list that
+	// follows the table name.
+	Partitions []*Identifier
+	// ValuesRow marks the MySQL VALUES ROW(...), ROW(...) row spelling.
+	ValuesRow bool
+	// InlineData is the data that follows a ClickHouse FORMAT name in the
+	// statement text, as written. Its first byte is the separator between
+	// the format name and the data: a space, or a line feed when the data
+	// started on a later line.
+	InlineData string
 }
 
 // LogErrorsClause is the Oracle DML error logging clause:
@@ -182,6 +238,7 @@ type LogErrorsClause struct {
 	// default error table is meant. IntoQuote records its delimiters.
 	Into      string
 	IntoQuote NameQuote
+	intoDots  NameDots
 	// Tag is the optional simple expression identifying the statement in the
 	// error table.
 	Tag Expression
@@ -202,7 +259,13 @@ func (l LogErrorsClause) Children() []Node {
 }
 
 // insertDialectChildren appends the nodes of d to children.
-func (d *InsertDialectFields) insertDialectChildren(children []Node) []Node {
+func (d InsertDialectFields) insertDialectChildren(children []Node) []Node {
+	if d.Exec != nil {
+		children = append(children, d.Exec)
+	}
+	if d.Top != nil {
+		children = append(children, d.Top)
+	}
 	if d.TableFunction != nil {
 		children = append(children, d.TableFunction)
 	}
@@ -220,6 +283,11 @@ func (d *InsertDialectFields) insertDialectChildren(children []Node) []Node {
 	}
 	if d.LogErrors != nil {
 		children = append(children, d.LogErrors)
+	}
+	for _, partition := range d.Partitions {
+		if partition != nil {
+			children = append(children, partition)
+		}
 	}
 	return children
 }
@@ -273,9 +341,11 @@ type MultiInsertBranch struct {
 // MultiInsertInto is one INTO table [(cols)] [VALUES (...)] clause of a
 // multi-table insert.
 type MultiInsertInto struct {
-	Table   string
-	Columns []Expression
-	Values  []Expression // nil when the clause has no VALUES list
+	Table      string
+	TableQuote NameQuote // Delimited parts of Table to keep
+	tableDots  NameDots
+	Columns    []Expression
+	Values     []Expression // nil when the clause has no VALUES list
 }
 
 // DefaultExpr is the DEFAULT keyword used as a value: INSERT ... VALUES

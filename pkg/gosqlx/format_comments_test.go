@@ -19,8 +19,8 @@ import (
 	"errors"
 	"strings"
 	"testing"
-	"time"
 
+	"github.com/ajitpratap0/GoSQLX/internal/scaletest"
 	"github.com/ajitpratap0/GoSQLX/pkg/formatter"
 	"github.com/ajitpratap0/GoSQLX/pkg/sql/keywords"
 )
@@ -41,7 +41,7 @@ func TestFormat_PreservesCommentsAndHints(t *testing.T) {
 		{"oracle full hint", "select /*+ FULL(t) */ a from t", compact, "SELECT /*+ FULL(t) */ a FROM t"},
 		{"leading comment", "-- report\nselect a from t", compact, "-- report\nSELECT a FROM t"},
 		{"comment between statements", "select 1; -- one\n-- two\nselect 2", compact, "SELECT 1; -- one\n-- two\nSELECT 2"},
-		{"inner comment moves up", "select a, /* new */ b from t", compact, "/* new */\nSELECT a, b FROM t"},
+		{"inner comment stays in place", "select a, /* new */ b from t", compact, "SELECT a, /* new */ b FROM t"},
 		{"no comments unchanged path", "select a from t", compact, "SELECT a FROM t"},
 	}
 	for _, tt := range tests {
@@ -198,7 +198,7 @@ func TestFormatWithDialect_CommentsFollowStatementStarts(t *testing.T) {
 	}{
 		{"sqlserver",
 			"-- A\nSELECT 1\nSELECT 2;\n-- B: the proc\nCREATE PROC p AS BEGIN SELECT 1; END;\n",
-			"-- A\nSELECT 1;\nSELECT 2;\n-- B: the proc\nCREATE PROC p AS BEGIN SELECT 1; END"},
+			"-- A\nSELECT 1\nSELECT 2;\n-- B: the proc\nCREATE PROC p AS BEGIN SELECT 1; END"},
 		{"mysql",
 			"-- Section one\nSELECT 1 FROM users;\n-- Section two: trigger\nCREATE TRIGGER t AFTER INSERT ON x FOR EACH ROW BEGIN SELECT 1; SELECT 2; END;\n-- Section three\nSELECT 3 FROM orders;\n",
 			"-- Section one\nSELECT 1 FROM users;\n-- Section two: trigger\nCREATE TRIGGER t AFTER INSERT ON x FOR EACH ROW BEGIN SELECT 1; SELECT 2; END;\n-- Section three\nSELECT 3 FROM orders"},
@@ -222,33 +222,35 @@ func TestFormatWithDialect_CommentsFollowStatementStarts(t *testing.T) {
 
 // TestFormat_CommentsScaleLinearly guards against quadratic optimizer-hint
 // placement and comment lookup (seconds and gigabytes before the fix). The
-// bounds are generous so that -race and slow CI machines pass.
+// ratio and B/op bounds sit between linear and quadratic growth, so -race and
+// slow CI machines pass.
 func TestFormat_CommentsScaleLinearly(t *testing.T) {
 	if testing.Short() {
-		t.Skip("timing test")
+		t.Skip("scaling test")
 	}
 	tests := []struct {
 		name string
-		sql  string
+		gen  func(n int) string // input with n repetitions
+		n    int                // repetitions in the small input; the large one has 4n
 	}{
-		{"hints", strings.Repeat("SELECT /*+ H */ 1 UNION ALL ", 3000) + "SELECT /*+ H */ 1"},
-		{"comments", strings.Repeat("SELECT 1; -- c\n", 40000)},
+		{"hints", func(n int) string { return strings.Repeat("SELECT /*+ H */ 1 UNION ALL ", n) + "SELECT /*+ H */ 1" }, 750},
+		{"comments", func(n int) string { return strings.Repeat("SELECT 1; -- c\n", n) }, 10000},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			start := time.Now()
-			out, err := Format(tc.sql, DefaultFormatOptions())
-			elapsed := time.Since(start)
+			small, large := tc.gen(tc.n), tc.gen(4*tc.n)
+			out, err := Format(large, DefaultFormatOptions())
 			if err != nil {
 				t.Fatal(err)
 			}
-			if strings.Count(out, "/*+ H */") != strings.Count(tc.sql, "/*+ H */") ||
-				strings.Count(out, "-- c") != strings.Count(tc.sql, "-- c") {
+			if strings.Count(out, "/*+ H */") != strings.Count(large, "/*+ H */") ||
+				strings.Count(out, "-- c") != strings.Count(large, "-- c") {
 				t.Fatal("comments lost")
 			}
-			if limit := 3 * time.Second; elapsed > limit {
-				t.Fatalf("took %v, want under %v", elapsed, limit)
-			}
+			runSmall := func() { _, _ = Format(small, DefaultFormatOptions()) }
+			runLarge := func() { _, _ = Format(large, DefaultFormatOptions()) }
+			scaletest.AssertLinearBytes(t, tc.name, 8, runSmall, runLarge)
+			scaletest.AssertLinearGrowth(t, tc.name, 10, runSmall, runLarge)
 		})
 	}
 }

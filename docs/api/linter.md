@@ -30,6 +30,8 @@ type Rule interface {
 }
 ```
 
+**Resource lifetime (since v1.18.0):** AST nodes, `Context.Nodes()`, token slices and `Word` pointers are borrowed only for the duration of `Check`; the linter releases the AST and recycles token storage once every rule has run. Copy strings such as `tok.Token.Value` and positions during `Check`, join goroutines before returning, and have `Fix` work from its SQL argument and the violations instead of references saved by `Check`.
+
 ### `Severity`
 ```go
 type Severity string
@@ -67,19 +69,61 @@ type Result struct {
 ### `FileResult`
 ```go
 type FileResult struct {
-    Filename   string
-    Violations []Violation
-    Error      error
+    Filename      string
+    Violations    []Violation
+    Error         error // File read or rule execution failure
+    TokenizeError error // SQL could not be tokenized
+    ParseError    error // Tokenized SQL could not be parsed
 }
 ```
 
 ## Functions
 
+### `(r FileResult) SyntaxError() error`
+Returns `TokenizeError` when present, otherwise `ParseError`; returns nil when
+the input tokenized and parsed. Empty, whitespace-only, comment-only and lone-`;` input
+is not a syntax error.
+
+`Error` reports a failed lint operation and may accompany partial violations.
+Syntax errors are recorded separately: applicable text and token rules still
+run and report violations. Check both operation and syntax errors when using
+linting as a validation gate.
+
+```go
+result := l.LintString(sql, "query.sql")
+if result.Error != nil {
+    log.Fatal(result.Error)
+}
+if err := result.SyntaxError(); err != nil {
+    log.Fatal(err)
+}
+```
+
+### `(r FileResult) Fails(failOnWarn bool) bool`
+The pass/fail rule of `gosqlx lint`, shared by the MCP `lint_sql` tool, the
+WASM playground and the C and Python bindings (their `passed` field is
+`!Fails(false)` over the rules each one runs). MCP, C, Python and the default
+CLI profile use L001-L010. The playground, `gosqlx.Lint` and the CLI's
+`--profile full` use L001-L030. The result fails when `Error` or `SyntaxError()` is set, when a
+violation has `SeverityError`, or, with `failOnWarn`, when one has
+`SeverityWarning`. `SeverityInfo` never fails.
+
+### `CountSeverities(violations []Violation) SeverityCounts`
+Counts violations by severity (`Errors`, `Warnings`, `Infos`).
+`SeverityCounts.Fails(failOnWarn)` applies the same rule to counts alone.
+
+```go
+result := l.LintString(sql, "query.sql")
+if result.Fails(false) {
+    os.Exit(1) // what `gosqlx lint` does
+}
+```
+
 ### `New(rules ...Rule) *Linter`
 Create linter with specified rules.
 
 ```go
-linter := linter.New(
+l := linter.New(
     whitespace.NewTrailingWhitespaceRule(),
     whitespace.NewMixedIndentationRule(),
     keywords.NewKeywordCaseRule(keywords.CaseUpper),
@@ -106,11 +150,11 @@ Lint a single SQL file.
 
 ```go
 // Pass the rules to run; use gosqlx.Lint to run all 30 built-in rules.
-linter := linter.New(
+l := linter.New(
     whitespace.NewTrailingWhitespaceRule(),
     whitespace.NewMixedIndentationRule(),
 )
-result := linter.LintFile("query.sql")
+result := l.LintFile("query.sql")
 
 for _, violation := range result.Violations {
     fmt.Println(linter.FormatViolation(violation))
@@ -121,14 +165,14 @@ for _, violation := range result.Violations {
 Lint SQL content provided as a string.
 
 ```go
-result := linter.LintString("SELECT * from users", "inline.sql")
+result := l.LintString("SELECT * from users", "inline.sql")
 ```
 
 ### `(l *Linter) LintFiles(filenames []string) Result`
 Lint multiple files.
 
 ```go
-result := linter.LintFiles([]string{"query1.sql", "query2.sql"})
+result := l.LintFiles([]string{"query1.sql", "query2.sql"})
 fmt.Printf("Total violations: %d\n", result.TotalViolations)
 ```
 
@@ -136,7 +180,7 @@ fmt.Printf("Total violations: %d\n", result.TotalViolations)
 Recursively lint all SQL files matching pattern in directory.
 
 ```go
-result := linter.LintDirectory("./sql", "*.sql")
+result := l.LintDirectory("./sql", "*.sql")
 ```
 
 ### `FormatViolation(v Violation) string`

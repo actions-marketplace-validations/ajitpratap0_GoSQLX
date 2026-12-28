@@ -20,16 +20,20 @@ package formatter
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 
+	"github.com/ajitpratap0/GoSQLX/pkg/models"
 	"github.com/ajitpratap0/GoSQLX/pkg/sql/ast"
+	"github.com/ajitpratap0/GoSQLX/pkg/sql/keywords"
 )
 
 // nodeFormatter holds state during a single rendering pass.
 type nodeFormatter struct {
-	opts  ast.FormatOptions
-	sb    *strings.Builder
-	depth int
+	opts           ast.FormatOptions
+	sb             *strings.Builder
+	depth          int
+	expressionCase *expressionCase
 }
 
 func newNodeFormatter(opts ast.FormatOptions) *nodeFormatter {
@@ -77,22 +81,95 @@ func (f *nodeFormatter) result() string {
 
 // ─── public rendering API ────────────────────────────────────────────────────
 
-// FormatAST renders a full *ast.AST with the given options.
+// FormatAST renders an AST. An unsupported target operator returns an empty
+// string; use FormatASTChecked to receive the diagnostic.
 func FormatAST(a *ast.AST, opts ast.FormatOptions) string {
+	out, _ := FormatASTChecked(a, opts)
+	return out
+}
+
+// FormatStatement renders a statement. If a target-dialect conversion is
+// unsupported, it returns an empty string and discards the error. Use
+// FormatStatementChecked whenever the result can carry a target dialect.
+// An Oracle PL/SQL unit (see RequiresTerminator) always ends with ";".
+func FormatStatement(s ast.Statement, opts ast.FormatOptions) string {
+	out, _ := FormatStatementChecked(s, opts)
+	return out
+}
+
+// EnsureStatementTerminator applies the full-AST termination rule to a rendered
+// statement. Batch separators and empty statements never receive a semicolon.
+func EnsureStatementTerminator(stmt ast.Statement, part string, addSemicolon bool) string {
+	_, isBatch := stmt.(*ast.BatchSeparator)
+	if addSemicolon && !isBatch && part != "" && !strings.HasSuffix(part, ";") {
+		return part + ";"
+	}
+	return part
+}
+
+// ExecuteSlashStatement appends an Oracle execute command without adding a
+// SQL statement terminator. PL/SQL units (see RequiresTerminator) retain the
+// ";" that ends them.
+func ExecuteSlashStatement(stmt ast.Statement, part string) string {
+	return terminateLast(stmt, part, string(keywords.DialectOracle)) + "\n/"
+}
+
+// FormatExpression renders an expression. If a target-dialect conversion is
+// unsupported, it returns an empty string and discards the error. Use
+// FormatExpressionChecked whenever the result can carry a target dialect.
+func FormatExpression(e ast.Expression, opts ast.FormatOptions) string {
+	out, _ := FormatExpressionChecked(e, opts)
+	return out
+}
+
+// formatASTTokens renders a full *ast.AST with the given options. In readable
+// output (clause newlines) a statement kept as written (UtilityStatement) is
+// laid out over its source lines when the tree's tokens are given; tokens may
+// be nil.
+func formatASTTokens(a *ast.AST, opts ast.FormatOptions, tokens []models.TokenWithSpan) string {
 	if a == nil {
 		return ""
 	}
+	var items []item
+	if opts.NewlinePerClause && len(tokens) > 0 && hasUtilityStatement(a) {
+		items = statementItems(a, tokens)
+	}
+	// A compact single statement needs neither the parts slice nor the join.
+	// Keep source-spelling restoration and termination on the shared path.
+	if len(a.Statements) == 1 && !opts.NewlinePerClause && len(a.Comments) == 0 &&
+		(len(a.ExecuteSlash) == 0 || !a.ExecuteSlash[0]) {
+		stmt := a.Statements[0]
+		part := RestoreUnicodeIdentifiers(a, 0, formatStatement(stmt, opts), opts.Dialect)
+		return terminateLast(stmt, EnsureStatementTerminator(stmt, part, opts.AddSemicolon), opts.Dialect)
+	}
 	parts := make([]string, 0, len(a.Statements))
 	hasBatch := false
-	for _, stmt := range a.Statements {
-		part := FormatStatement(stmt, opts)
+	for i, stmt := range a.Statements {
+		statementOpts := opts
+		if (i < len(a.ExecuteSlash) && a.ExecuteSlash[i]) || a.IsUnterminated(i) {
+			statementOpts.AddSemicolon = false
+		}
+		part := RestoreUnicodeIdentifiers(a, i, formatStatement(stmt, statementOpts), statementOpts.Dialect)
+		if items != nil {
+			part = layoutVerbatimStatement(a, items, i, part, tokens, statementOpts.Dialect)
+		}
 		// Renderers that keep a statement as written (UtilityStatement and
 		// the stmtSQL fallback) do not add the ";" themselves; without it the
 		// next statement would be read back as part of their text.
 		_, isBatch := stmt.(*ast.BatchSeparator)
 		hasBatch = hasBatch || isBatch
-		if opts.AddSemicolon && !isBatch && part != "" && !strings.HasSuffix(part, ";") {
-			part += ";"
+		if i < len(a.ExecuteSlash) && a.ExecuteSlash[i] {
+			part = ExecuteSlashStatement(stmt, part)
+			hasBatch = true // execute commands also separate statements without a semicolon
+		} else {
+			// No ";" where the source has none between two statements: in
+			// T-SQL one can change what the next words mean.
+			part = EnsureStatementTerminator(stmt, part, statementOpts.AddSemicolon)
+			if i == len(a.Statements)-1 || isBatchSeparator(a.Statements[i+1]) {
+				// The separator below terminates every other statement; the
+				// last one and the one before a GO line get none from it.
+				part = terminateLastIn(stmt, part, opts.Dialect, len(a.Statements) > 1)
+			}
 		}
 		parts = append(parts, part)
 	}
@@ -102,7 +179,7 @@ func FormatAST(a *ast.AST, opts ast.FormatOptions) string {
 		sep = "\n"
 	}
 	var result string
-	if !hasBatch {
+	if !hasBatch && !a.HasUnterminated() {
 		result = strings.Join(parts, sep)
 	} else {
 		var joined strings.Builder
@@ -110,7 +187,9 @@ func FormatAST(a *ast.AST, opts ast.FormatOptions) string {
 			if i > 0 {
 				_, prevBatch := a.Statements[i-1].(*ast.BatchSeparator)
 				_, curBatch := a.Statements[i].(*ast.BatchSeparator)
-				if prevBatch || curBatch {
+				if prevBatch || curBatch || (i-1 < len(a.ExecuteSlash) && a.ExecuteSlash[i-1]) ||
+					a.IsUnterminated(i-1) {
+					// No ";" where the source had none.
 					joined.WriteByte('\n')
 				} else {
 					joined.WriteString(sep)
@@ -149,7 +228,24 @@ func FormatAST(a *ast.AST, opts ast.FormatOptions) string {
 
 // FormatStatement renders a single AST statement with the given options.
 // Returns "" for nil.
-func FormatStatement(s ast.Statement, opts ast.FormatOptions) string {
+func formatStatement(s ast.Statement, opts ast.FormatOptions) string {
+	// SQL() has the same compact spelling for these statements. Indentation
+	// is irrelevant without clause newlines. Lowercase keywords, terminators,
+	// and target-dialect rewrites still require the visitor renderer.
+	if !opts.NewlinePerClause && !opts.AddSemicolon && opts.LineWidth == 0 &&
+		opts.Dialect == "" && (opts.KeywordCase == ast.KeywordPreserve || opts.KeywordCase == ast.KeywordUpper) {
+		switch s.(type) {
+		case *ast.SelectStatement, *ast.InsertStatement, *ast.UpdateStatement, *ast.DeleteStatement:
+			return stmtSQL(s)
+		}
+	}
+	// SetOperation deliberately remains on the visitor path: its SQL() method
+	// differs for nil operands.
+	return formatStatementSlow(s, opts)
+}
+
+// formatStatementSlow is the visitor renderer, retained as the compact-path oracle.
+func formatStatementSlow(s ast.Statement, opts ast.FormatOptions) string {
 	if s == nil {
 		return ""
 	}
@@ -198,6 +294,18 @@ func FormatStatement(s ast.Statement, opts ast.FormatOptions) string {
 		return renderExplain(v, opts)
 	case *ast.UnsupportedStatement:
 		return renderUnsupported(v, opts)
+	case *ast.BlockStatement, *ast.TryCatchStatement, *ast.IfStatement, *ast.WhileStatement:
+		return renderTSQLBlock(v, opts)
+	case *ast.CopyIntoStatement:
+		return renderStyled(v, opts)
+	case *ast.CreateTriggerStatement:
+		return renderStyled(v, opts)
+	case *ast.CreateTaskStatement:
+		return renderStyled(v, opts)
+	case *ast.MaterializedViewLogStatement:
+		return renderStyled(v, opts)
+	case *ast.AlterCompileStatement:
+		return renderStyled(v, opts)
 	default:
 		// Fallback to SQL() for unrecognized statement types
 		return stmtSQL(s)
@@ -206,9 +314,12 @@ func FormatStatement(s ast.Statement, opts ast.FormatOptions) string {
 
 // FormatExpression renders an AST expression with the given options.
 // Returns "" for nil.
-func FormatExpression(e ast.Expression, opts ast.FormatOptions) string {
+func formatExpression(e ast.Expression, opts ast.FormatOptions) string {
 	if e == nil {
 		return ""
+	}
+	if opts.KeywordCase == ast.KeywordLower {
+		return formatLowerExpression(e, opts)
 	}
 	switch v := e.(type) {
 	case *ast.CaseExpression:
@@ -222,6 +333,9 @@ func FormatExpression(e ast.Expression, opts ast.FormatOptions) string {
 	case *ast.SubqueryExpression:
 		return renderSubquery(v, opts)
 	default:
+		if opts.KeywordCase == ast.KeywordLower {
+			return newNodeFormatter(opts).exprSQL(e)
+		}
 		return exprSQL(e)
 	}
 }
@@ -236,7 +350,9 @@ func renderSelect(s *ast.SelectStatement, opts ast.FormatOptions) string {
 	// Dialect normalization: work on a shallow copy so the original AST is not mutated.
 	stmt := *s
 	s = &stmt
-	normalizeSelectForDialect(s, opts.Dialect)
+	if retargets(opts) {
+		normalizeSelectForDialect(s, opts.Dialect)
+	}
 
 	f := newNodeFormatter(opts)
 	sb := f.sb
@@ -244,7 +360,17 @@ func renderSelect(s *ast.SelectStatement, opts ast.FormatOptions) string {
 	// replaces the builder's 8-16-32-64-128 growth steps.
 	sb.Grow(128)
 
-	if s.With != nil {
+	x := selectExtras(s)
+	withFirst := x.WithBeforeParens && s.With != nil
+	if withFirst {
+		// WITH c AS (...) (SELECT ...)
+		sb.WriteString(renderWith(s.With, f))
+		sb.WriteString(f.clauseSep())
+	}
+	for i := x.OuterParens + x.Parens; i > 0; i-- {
+		sb.WriteByte('(')
+	}
+	if s.With != nil && !withFirst {
 		sb.WriteString(renderWith(s.With, f))
 		sb.WriteString(f.clauseSep())
 	}
@@ -255,17 +381,17 @@ func renderSelect(s *ast.SelectStatement, opts ast.FormatOptions) string {
 	if len(s.DistinctOnColumns) > 0 {
 		sb.WriteString(f.kw("DISTINCT ON"))
 		sb.WriteString(" (")
-		sb.WriteString(exprListSQL(s.DistinctOnColumns))
+		sb.WriteString(f.exprListSQL(s.DistinctOnColumns))
 		sb.WriteString(") ")
 	} else if s.Distinct {
-		sb.WriteString(f.kw("DISTINCT"))
+		sb.WriteString(f.kw(ast.DistinctKeyword(s)))
 		sb.WriteString(" ")
 	}
 
 	// MySQL select modifiers and TOP, between SELECT [DISTINCT] and columns.
 	writeSelectPrologue(sb, s, f)
 
-	sb.WriteString(exprListSQL(s.Columns))
+	sb.WriteString(selectColumnsForDialect(s.Columns, f))
 
 	if into := selectExtras(s).Into; into != nil && !into.Trailing {
 		sb.WriteString(" ")
@@ -280,13 +406,21 @@ func renderSelect(s *ast.SelectStatement, opts ast.FormatOptions) string {
 		for i := range s.From {
 			froms[i] = tableRefSQL(&s.From[i], f)
 		}
+		sb.WriteString(strings.Repeat("(", ast.JoinOpenParens(s.Joins)))
 		sb.WriteString(strings.Join(froms, ", "))
 	}
 
 	for _, j := range s.Joins {
-		j := j
-		sb.WriteString(f.clauseSep())
+		if !j.Comma {
+			sb.WriteString(f.clauseSep())
+		}
 		sb.WriteString(joinSQL(&j, f))
+	}
+
+	// ClickHouse writes SAMPLE with the table expression, before ARRAY JOIN.
+	if sample := ast.SampleExpressionSQL(s.Sample, f.kw); sample != "" {
+		sb.WriteString(f.clauseSep())
+		sb.WriteString(sample)
 	}
 
 	if s.ArrayJoin != nil {
@@ -294,23 +428,18 @@ func renderSelect(s *ast.SelectStatement, opts ast.FormatOptions) string {
 		sb.WriteString(arrayJoinSQL(s.ArrayJoin, f))
 	}
 
-	if s.Sample != nil {
-		sb.WriteString(f.clauseSep())
-		sb.WriteString(sampleSQL(s.Sample, f))
-	}
-
 	if s.PrewhereClause != nil {
 		sb.WriteString(f.clauseSep())
 		sb.WriteString(f.kw("PREWHERE"))
 		sb.WriteString(" ")
-		sb.WriteString(FormatExpression(s.PrewhereClause, opts))
+		sb.WriteString(formatExpression(s.PrewhereClause, opts))
 	}
 
 	if s.Where != nil {
 		sb.WriteString(f.clauseSep())
 		sb.WriteString(f.kw("WHERE"))
 		sb.WriteString(" ")
-		sb.WriteString(FormatExpression(s.Where, opts))
+		sb.WriteString(formatExpression(s.Where, opts))
 	}
 
 	if gb := groupBySQL(s, f); gb != "" {
@@ -322,7 +451,7 @@ func renderSelect(s *ast.SelectStatement, opts ast.FormatOptions) string {
 		sb.WriteString(f.clauseSep())
 		sb.WriteString(f.kw("HAVING"))
 		sb.WriteString(" ")
-		sb.WriteString(FormatExpression(s.Having, opts))
+		sb.WriteString(formatExpression(s.Having, opts))
 	}
 
 	// QUALIFY, START WITH, CONNECT BY
@@ -334,20 +463,25 @@ func renderSelect(s *ast.SelectStatement, opts ast.FormatOptions) string {
 		sb.WriteString(" ")
 		wins := make([]string, len(s.Windows))
 		for i := range s.Windows {
-			wins[i] = ast.QuoteNameWith(s.Windows[i].Name, f.nq(s.Windows[i].NameQuote)) + " AS (" + windowSpecSQL(&s.Windows[i]) + ")"
+			wins[i] = ast.QuoteNameWith(s.Windows[i].Name, f.nq(s.Windows[i].NameQuote)) + " " + f.kw("AS") + " (" + f.windowSpecSQL(&s.Windows[i]) + ")"
 		}
 		sb.WriteString(strings.Join(wins, ", "))
 	}
 
+	// (SELECT ...) ORDER BY x: the clauses below follow the parentheses.
+	for i := x.Parens; i > 0; i-- {
+		sb.WriteByte(')')
+	}
+
 	if len(s.OrderBy) > 0 {
 		sb.WriteString(f.clauseSep())
-		if s.DialectExtras().OrderSiblings {
+		if selectExtras(s).OrderSiblings {
 			sb.WriteString(f.kw("ORDER SIBLINGS BY"))
 		} else {
 			sb.WriteString(f.kw("ORDER BY"))
 		}
 		sb.WriteString(" ")
-		sb.WriteString(orderBySQL(s.OrderBy))
+		sb.WriteString(f.orderBySQL(s.OrderBy))
 	}
 	if interp := selectExtras(s).Interpolate; interp != nil {
 		sb.WriteString(interpolateSQL(interp, f))
@@ -366,11 +500,14 @@ func renderSelect(s *ast.SelectStatement, opts ast.FormatOptions) string {
 	}
 
 	if s.For != nil {
-		sb.WriteString(forSQL(s.For))
+		sb.WriteString(forSQL(s.For, f))
 	}
 
 	// FOR JSON/XML, SETTINGS, OPTION (...), FORMAT
 	writeSelectEpilogue(sb, s, f)
+	for i := x.OuterParens; i > 0; i-- {
+		sb.WriteByte(')')
+	}
 
 	if opts.AddSemicolon {
 		sb.WriteString(";")
@@ -391,7 +528,7 @@ func renderInsert(i *ast.InsertStatement, opts ast.FormatOptions) string {
 	if i == nil {
 		return ""
 	}
-	if i.DialectExtras().MultiTable != nil {
+	if insertExtras(i).MultiTable != nil {
 		// Oracle INSERT ALL / FIRST: rendered on one line by the AST.
 		if opts.AddSemicolon {
 			return i.SQL() + ";"
@@ -412,14 +549,14 @@ func renderInsert(i *ast.InsertStatement, opts ast.FormatOptions) string {
 	setForm := i.SetSyntax && i.Query == nil && len(i.Columns) > 0 &&
 		len(i.Values) == 1 && len(i.Values[0]) == len(i.Columns)
 
-	if len(i.Columns) > 0 && !setForm {
+	if (len(i.Columns) > 0 || i.EmptyColumnList) && !setForm {
 		sb.WriteString(" (")
 		sb.WriteString(ast.ColumnRefListSQL(i.Columns))
 		sb.WriteString(")")
 	}
 
 	if !setForm {
-		writeDMLOutput(sb, f, i.Output, i.DialectExtras().OutputInto)
+		writeDMLOutput(sb, f, i.Output, insertExtras(i).OutputInto)
 		writeInsertBeforeSource(sb, f, i)
 	}
 
@@ -429,23 +566,31 @@ func renderInsert(i *ast.InsertStatement, opts ast.FormatOptions) string {
 		sb.WriteString(" ")
 		sets := make([]string, len(i.Columns))
 		for k, col := range i.Columns {
-			sets[k] = ast.ColumnRefSQL(col) + " = " + exprSQL(i.Values[0][k])
+			sets[k] = ast.ColumnRefSQL(col) + " = " + f.exprSQL(i.Values[0][k])
 		}
 		sb.WriteString(strings.Join(sets, ", "))
+	} else if exec := insertExtras(i).Exec; exec != nil {
+		sb.WriteString(f.clauseSep())
+		sb.WriteString(f.kw(exec.Keyword))
+		sb.WriteString(strings.TrimPrefix(exec.SQL(), exec.Keyword))
 	} else if i.Query != nil {
 		sb.WriteString(f.clauseSep())
-		sb.WriteString(FormatStatement(i.Query, nestedOpts(opts)))
+		sb.WriteString(formatStatement(i.Query, nestedOpts(opts)))
 	} else if len(i.Values) > 0 {
 		sb.WriteString(f.clauseSep())
 		sb.WriteString(f.kw("VALUES"))
 		sb.WriteString(" ")
+		rowOpen := "("
+		if insertExtras(i).ValuesRow {
+			rowOpen = f.kw("ROW") + "("
+		}
 		rows := make([]string, len(i.Values))
 		for idx, row := range i.Values {
 			vals := make([]string, len(row))
 			for j, v := range row {
-				vals[j] = exprSQL(v)
+				vals[j] = f.exprSQL(v)
 			}
-			rows[idx] = "(" + strings.Join(vals, ", ") + ")"
+			rows[idx] = rowOpen + strings.Join(vals, ", ") + ")"
 		}
 		sb.WriteString(strings.Join(rows, ", "))
 	} else if i.DefaultValues {
@@ -455,7 +600,7 @@ func renderInsert(i *ast.InsertStatement, opts ast.FormatOptions) string {
 	writeInsertAfterSource(sb, f, i)
 
 	if i.OnConflict != nil {
-		sb.WriteString(onConflictSQL(i.OnConflict))
+		sb.WriteString(onConflictSQL(i.OnConflict, f))
 	}
 
 	if i.OnDuplicateKey != nil && len(i.OnDuplicateKey.Updates) > 0 {
@@ -464,7 +609,7 @@ func renderInsert(i *ast.InsertStatement, opts ast.FormatOptions) string {
 		sb.WriteString(" ")
 		upds := make([]string, len(i.OnDuplicateKey.Updates))
 		for k, u := range i.OnDuplicateKey.Updates {
-			upds[k] = ast.ColumnRefSQL(u.Column) + " = " + exprSQL(u.Value)
+			upds[k] = ast.ColumnRefSQL(u.Column) + " = " + f.exprSQL(u.Value)
 		}
 		sb.WriteString(strings.Join(upds, ", "))
 	}
@@ -490,12 +635,12 @@ func renderUpdate(u *ast.UpdateStatement, opts ast.FormatOptions) string {
 		sb.WriteString(f.clauseSep())
 	}
 
-	x := u.DialectExtras()
+	x := dmlExtras(u.Extras)
 	sb.WriteString(f.kw("UPDATE"))
 	sb.WriteString(" ")
 	writeDMLModifiers(sb, f, x.Modifiers)
 	writeDMLTop(sb, f, x.Top)
-	writeDMLTargets(sb, f, x, u.TableName, u.TableNameQuote, u.Alias, u.AliasQuote)
+	writeDMLTargets(sb, f, x, u.TableName, u.TableNameQuote, u.TableNameDots(), u.Alias, u.AliasQuote)
 	if len(u.From) == 0 {
 		writeDMLJoins(sb, f, x.Joins)
 	}
@@ -505,7 +650,7 @@ func renderUpdate(u *ast.UpdateStatement, opts ast.FormatOptions) string {
 	sb.WriteString(" ")
 	upds := make([]string, len(u.Assignments))
 	for i, upd := range u.Assignments {
-		upds[i] = ast.ColumnRefSQL(upd.Column) + " = " + exprSQL(upd.Value)
+		upds[i] = ast.ColumnRefSQL(upd.Column) + " = " + f.exprSQL(upd.Value)
 	}
 	sb.WriteString(strings.Join(upds, ", "))
 	writeDMLOutput(sb, f, x.Output, x.OutputInto)
@@ -526,7 +671,7 @@ func renderUpdate(u *ast.UpdateStatement, opts ast.FormatOptions) string {
 		sb.WriteString(f.clauseSep())
 		sb.WriteString(f.kw("WHERE"))
 		sb.WriteString(" ")
-		sb.WriteString(FormatExpression(u.Where, opts))
+		sb.WriteString(formatExpression(u.Where, opts))
 	}
 	writeDMLOrderLimit(sb, f, x)
 	writeReturning(sb, f, u.Returning, x.ReturningInto)
@@ -550,21 +695,41 @@ func renderDelete(d *ast.DeleteStatement, opts ast.FormatOptions) string {
 		sb.WriteString(f.clauseSep())
 	}
 
-	x := d.DialectExtras()
+	x := dmlExtras(d.Extras)
 	sb.WriteString(f.kw("DELETE"))
 	sb.WriteString(" ")
 	writeDMLModifiers(sb, f, x.Modifiers)
 	writeDMLTop(sb, f, x.Top)
-	if len(d.From) == 0 {
+	if len(d.From) == 0 && !d.NoFrom {
 		sb.WriteString(f.kw("FROM"))
 		sb.WriteString(" ")
 	}
-	writeDMLTargets(sb, f, x, d.TableName, d.TableNameQuote, d.Alias, d.AliasQuote)
+	writeDMLTargets(sb, f, x, d.TableName, d.TableNameQuote, d.TableNameDots(), d.Alias, d.AliasQuote)
+	var history ast.DeleteHistoryOptions
+	if x.History != nil {
+		history = *x.History
+	}
+	if len(history.Partitions) > 0 {
+		sb.WriteString(" ")
+		sb.WriteString(f.kw("PARTITION"))
+		sb.WriteString(" (")
+		for i, partition := range history.Partitions {
+			if i > 0 {
+				sb.WriteString(", ")
+			}
+			sb.WriteString(f.exprSQL(partition))
+		}
+		sb.WriteByte(')')
+	}
 	if d.BeforeSystemTime != nil {
 		sb.WriteString(" ")
 		sb.WriteString(f.kw("BEFORE SYSTEM_TIME"))
 		sb.WriteString(" ")
-		sb.WriteString(exprSQL(d.BeforeSystemTime))
+		if history.BeforeSystemTimeUnit != "" {
+			sb.WriteString(f.kw(history.BeforeSystemTimeUnit))
+			sb.WriteString(" ")
+		}
+		sb.WriteString(f.exprSQL(d.BeforeSystemTime))
 	}
 	writeDMLOutput(sb, f, x.Output, x.OutputInto)
 
@@ -595,7 +760,7 @@ func renderDelete(d *ast.DeleteStatement, opts ast.FormatOptions) string {
 		sb.WriteString(f.clauseSep())
 		sb.WriteString(f.kw("WHERE"))
 		sb.WriteString(" ")
-		sb.WriteString(FormatExpression(d.Where, opts))
+		sb.WriteString(formatExpression(d.Where, opts))
 	}
 	writeDMLOrderLimit(sb, f, x)
 	writeReturning(sb, f, d.Returning, x.ReturningInto)
@@ -615,19 +780,57 @@ func renderSetOperation(s *ast.SetOperation, opts ast.FormatOptions) string {
 	if s == nil {
 		return ""
 	}
+	if s.Parens > 0 || s.OuterParens > 0 {
+		return renderParenthesizedSetOperation(s, opts)
+	}
+	return renderSetOperationChain(s, opts, true)
+}
+
+// renderParenthesizedSetOperation renders a set operation written in
+// parentheses as a whole, as in "(A UNION B) ORDER BY x", with the
+// parentheses where the source had them (SetOperation.Parens and
+// OuterParens).
+func renderParenthesizedSetOperation(s *ast.SetOperation, opts ast.FormatOptions) string {
+	f := newNodeFormatter(opts)
+	sb := f.sb
+	if with, body := ast.HoistParensWith(s); with != nil {
+		sb.WriteString(renderWith(with, f))
+		sb.WriteString(f.clauseSep())
+		s = body
+	}
+	for i := s.OuterParens + s.Parens; i > 0; i-- {
+		sb.WriteByte('(')
+	}
+	sb.WriteString(renderSetOperationChain(s, nestedOpts(opts), false))
+	for i := s.Parens; i > 0; i-- {
+		sb.WriteByte(')')
+	}
+	writeSetOperationTail(f, s.Tail, opts)
+	for i := s.OuterParens; i > 0; i-- {
+		sb.WriteByte(')')
+	}
+	if opts.AddSemicolon {
+		sb.WriteString(";")
+	}
+	return f.result()
+}
+
+// renderSetOperationChain renders s without the parentheses recorded in
+// Parens and OuterParens, and with its Tail only when withTail is set.
+func renderSetOperationChain(s *ast.SetOperation, opts ast.FormatOptions, withTail bool) string {
 	// A WITH clause that scopes over the whole operation but would end up
 	// inside the parentheses of a left operand is written before the chain.
 	if with, body := ast.HoistLeadingWith(s, opts.Dialect); with != nil {
 		f := newNodeFormatter(opts)
 		f.sb.WriteString(renderWith(with, f))
 		f.sb.WriteString(f.clauseSep())
-		f.sb.WriteString(renderSetOperationBody(body, opts))
+		f.sb.WriteString(renderSetOperationBody(body, opts, withTail))
 		return f.result()
 	}
-	return renderSetOperationBody(s, opts)
+	return renderSetOperationBody(s, opts, withTail)
 }
 
-func renderSetOperationBody(s *ast.SetOperation, opts ast.FormatOptions) string {
+func renderSetOperationBody(s *ast.SetOperation, opts ast.FormatOptions, withTail bool) string {
 	f := newNodeFormatter(opts)
 	sb := f.sb
 	inner := nestedOpts(opts)
@@ -648,7 +851,8 @@ func renderSetOperationBody(s *ast.SetOperation, opts ast.FormatOptions) string 
 			break
 		}
 		left, ok := last.Left.(*ast.SetOperation)
-		if !ok || left == nil {
+		if !ok || left == nil || left.Parens > 0 || left.OuterParens > 0 {
+			// A left operand with parentheses of its own is rendered whole.
 			break
 		}
 		spine = append(spine, left)
@@ -657,14 +861,14 @@ func renderSetOperationBody(s *ast.SetOperation, opts ast.FormatOptions) string 
 	if innermost := spine[len(spine)-1]; innermost.Left != nil {
 		if ast.SetOperandNeedsParens(innermost, false, opts.Dialect) {
 			sb.WriteString("(")
-			sb.WriteString(FormatStatement(innermost.Left, inner))
+			sb.WriteString(formatStatement(innermost.Left, inner))
 			sb.WriteString(")")
 		} else {
-			sb.WriteString(FormatStatement(innermost.Left, inner))
+			sb.WriteString(formatStatement(innermost.Left, inner))
 		}
 	}
-	for i := len(spine) - 1; i >= 0; i-- {
-		level := spine[i]
+	for _, level := range slices.Backward(spine) {
+
 		sb.WriteString(f.clauseSep())
 		// The operator is UNION, EXCEPT or INTERSECT; anything else can only
 		// come from a hand-built AST and is written as UNION followed by the
@@ -678,32 +882,47 @@ func renderSetOperationBody(s *ast.SetOperation, opts ast.FormatOptions) string 
 		if level.Right != nil {
 			if ast.SetOperandNeedsParens(level, true, opts.Dialect) {
 				sb.WriteString("(")
-				sb.WriteString(FormatStatement(level.Right, inner))
+				sb.WriteString(formatStatement(level.Right, inner))
 				sb.WriteString(")")
 			} else {
-				sb.WriteString(FormatStatement(level.Right, inner))
+				sb.WriteString(formatStatement(level.Right, inner))
 			}
 		}
 	}
-	if t := s.Tail; t != nil {
-		// ORDER BY / LIMIT / OFFSET / FETCH of the whole operation.
-		view := t.Select()
-		if len(view.OrderBy) > 0 {
-			sb.WriteString(f.clauseSep())
-			sb.WriteString(f.kw("ORDER BY"))
-			sb.WriteString(" ")
-			sb.WriteString(orderBySQL(view.OrderBy))
-		}
-		writeLimitOffsetClauses(sb, view, f)
-		if view.Fetch != nil {
-			sb.WriteString(fetchSQL(view.Fetch, f))
-		}
+	if withTail {
+		writeSetOperationTail(f, s.Tail, opts)
 	}
 	if opts.AddSemicolon {
 		sb.WriteString(";")
 	}
 
 	return f.result()
+}
+
+// writeSetOperationTail writes the ORDER BY / LIMIT / OFFSET / FETCH of a
+// whole set operation (SetOperation.Tail) to f.
+func writeSetOperationTail(f *nodeFormatter, t *ast.QueryTail, opts ast.FormatOptions) {
+	if t == nil {
+		return
+	}
+	sb := f.sb
+	view := t.Select()
+	// A set tail cannot use TOP, and SQL Server OFFSET/FETCH needs
+	// ORDER BY. Keep unsupported LIMIT visible for direct formatting;
+	// Transpile rejects this case before rendering.
+	if retargets(opts) && (opts.Dialect != "sqlserver" || len(view.OrderBy) > 0) {
+		normalizeSelectForDialect(view, opts.Dialect)
+	}
+	if len(view.OrderBy) > 0 {
+		sb.WriteString(f.clauseSep())
+		sb.WriteString(f.kw("ORDER BY"))
+		sb.WriteString(" ")
+		sb.WriteString(f.orderBySQL(view.OrderBy))
+	}
+	writeLimitOffsetClauses(sb, view, f)
+	if view.Fetch != nil {
+		sb.WriteString(fetchSQL(view.Fetch, f))
+	}
 }
 
 func renderAlterTable(a *ast.AlterTableStatement, opts ast.FormatOptions) string { //nolint:staticcheck // AlterTableStatement kept for backward compatibility
@@ -767,7 +986,7 @@ func renderRefreshMaterializedView(r *ast.RefreshMaterializedViewStatement, opts
 		sb.WriteString(f.kw("CONCURRENTLY"))
 		sb.WriteString(" ")
 	}
-	sb.WriteString(ast.QuoteQualifiedName(r.Name))
+	sb.WriteString(ast.QuoteQualifiedNameDots(r.Name, f.nq(r.NameQuote), r.NameDots()))
 
 	if r.WithData != nil {
 		sb.WriteString(f.clauseSep())
@@ -800,11 +1019,20 @@ func renderMerge(m *ast.MergeStatement, opts ast.FormatOptions) string {
 	f := newNodeFormatter(opts)
 	sb := f.sb
 
+	if m.With != nil {
+		sb.WriteString(renderWith(m.With, f))
+		sb.WriteString(f.clauseSep())
+	}
+
 	sb.WriteString(f.kw("MERGE INTO"))
 	sb.WriteString(" ")
 	sb.WriteString(tableRefSQL(&m.TargetTable, f))
 	if m.TargetAlias != "" {
 		sb.WriteString(" ")
+		if m.TargetAliasAS {
+			sb.WriteString(f.kw("AS"))
+			sb.WriteString(" ")
+		}
 		sb.WriteString(ast.QuoteTableAliasWith(m.TargetAlias, f.nq(m.TargetAliasQuote)))
 	}
 
@@ -814,6 +1042,10 @@ func renderMerge(m *ast.MergeStatement, opts ast.FormatOptions) string {
 	sb.WriteString(tableRefSQL(&m.SourceTable, f))
 	if m.SourceAlias != "" {
 		sb.WriteString(" ")
+		if m.SourceAliasAS {
+			sb.WriteString(f.kw("AS"))
+			sb.WriteString(" ")
+		}
 		sb.WriteString(ast.QuoteTableAliasWith(m.SourceAlias, f.nq(m.SourceAliasQuote)))
 		sb.WriteString(ast.TableColumnAliasesSQLWith(&m.SourceTable, f.nq))
 	}
@@ -821,7 +1053,7 @@ func renderMerge(m *ast.MergeStatement, opts ast.FormatOptions) string {
 	sb.WriteString(f.clauseSep())
 	sb.WriteString(f.kw("ON"))
 	sb.WriteString(" ")
-	sb.WriteString(exprSQL(m.OnCondition))
+	sb.WriteString(f.exprSQL(m.OnCondition))
 
 	for _, when := range m.WhenClauses {
 		sb.WriteString(f.clauseSep())
@@ -844,7 +1076,7 @@ func renderMerge(m *ast.MergeStatement, opts ast.FormatOptions) string {
 			sb.WriteString(" ")
 			sb.WriteString(f.kw("AND"))
 			sb.WriteString(" ")
-			sb.WriteString(exprSQL(when.Condition))
+			sb.WriteString(f.exprSQL(when.Condition))
 		}
 		sb.WriteString(" ")
 		sb.WriteString(f.kw("THEN"))
@@ -859,14 +1091,17 @@ func renderMerge(m *ast.MergeStatement, opts ast.FormatOptions) string {
 				sb.WriteString(" ")
 				sets := make([]string, len(when.Action.SetClauses))
 				for i, sc := range when.Action.SetClauses {
-					sets[i] = ast.QuoteQualifiedNameWith(sc.Column, f.nq(sc.ColumnQuote)) + " = " + exprSQL(sc.Value)
+					sets[i] = sc.TargetSQL(f.nq) + " = " + f.exprSQL(sc.Value)
 				}
 				sb.WriteString(strings.Join(sets, ", "))
 			case "DELETE":
 				sb.WriteString(f.kw("DELETE"))
 			case "INSERT":
 				sb.WriteString(f.kw("INSERT"))
-				if when.Action.DefaultValues {
+				if when.Action.InsertRow {
+					sb.WriteString(" ")
+					sb.WriteString(f.kw("ROW"))
+				} else if when.Action.DefaultValues {
 					sb.WriteString(" ")
 					sb.WriteString(f.kw("DEFAULT VALUES"))
 				} else {
@@ -881,7 +1116,7 @@ func renderMerge(m *ast.MergeStatement, opts ast.FormatOptions) string {
 						sb.WriteString(" (")
 						vals := make([]string, len(when.Action.Values))
 						for i, v := range when.Action.Values {
-							vals[i] = exprSQL(v)
+							vals[i] = f.exprSQL(v)
 						}
 						sb.WriteString(strings.Join(vals, ", "))
 						sb.WriteString(")")
@@ -904,7 +1139,7 @@ func renderMerge(m *ast.MergeStatement, opts ast.FormatOptions) string {
 
 // ─── expression renderers ─────────────────────────────────────────────────────
 
-func renderCase(c *ast.CaseExpression, opts ast.FormatOptions) string {
+func renderCase(c *ast.CaseExpression, opts ast.FormatOptions, context ...*expressionCase) string {
 	if c == nil {
 		return ""
 	}
@@ -914,23 +1149,23 @@ func renderCase(c *ast.CaseExpression, opts ast.FormatOptions) string {
 	sb.WriteString(f.kw("CASE"))
 	if c.Value != nil {
 		sb.WriteString(" ")
-		sb.WriteString(FormatExpression(c.Value, opts))
+		sb.WriteString(formatExpressionChild(c.Value, opts, context...))
 	}
 	for _, when := range c.WhenClauses {
 		sb.WriteString(" ")
 		sb.WriteString(f.kw("WHEN"))
 		sb.WriteString(" ")
-		sb.WriteString(FormatExpression(when.Condition, opts))
+		sb.WriteString(formatExpressionChild(when.Condition, opts, context...))
 		sb.WriteString(" ")
 		sb.WriteString(f.kw("THEN"))
 		sb.WriteString(" ")
-		sb.WriteString(FormatExpression(when.Result, opts))
+		sb.WriteString(formatExpressionChild(when.Result, opts, context...))
 	}
 	if c.ElseClause != nil {
 		sb.WriteString(" ")
 		sb.WriteString(f.kw("ELSE"))
 		sb.WriteString(" ")
-		sb.WriteString(FormatExpression(c.ElseClause, opts))
+		sb.WriteString(formatExpressionChild(c.ElseClause, opts, context...))
 	}
 	sb.WriteString(" ")
 	sb.WriteString(f.kw("END"))
@@ -938,14 +1173,14 @@ func renderCase(c *ast.CaseExpression, opts ast.FormatOptions) string {
 	return f.result()
 }
 
-func renderBetween(b *ast.BetweenExpression, opts ast.FormatOptions) string {
+func renderBetween(b *ast.BetweenExpression, opts ast.FormatOptions, context ...*expressionCase) string {
 	if b == nil {
 		return ""
 	}
 	f := newNodeFormatter(opts)
 	sb := f.sb
 
-	sb.WriteString(FormatExpression(b.Expr, opts))
+	sb.WriteString(formatExpressionChild(b.Expr, opts, context...))
 	sb.WriteString(" ")
 	if b.Not {
 		sb.WriteString(f.kw("NOT"))
@@ -953,23 +1188,31 @@ func renderBetween(b *ast.BetweenExpression, opts ast.FormatOptions) string {
 	}
 	sb.WriteString(f.kw("BETWEEN"))
 	sb.WriteString(" ")
-	sb.WriteString(FormatExpression(b.Lower, opts))
+	switch strings.ToUpper(b.Symmetry) {
+	case "SYMMETRIC":
+		sb.WriteString(f.kw("SYMMETRIC"))
+		sb.WriteString(" ")
+	case "ASYMMETRIC":
+		sb.WriteString(f.kw("ASYMMETRIC"))
+		sb.WriteString(" ")
+	}
+	sb.WriteString(formatExpressionChild(b.Lower, opts, context...))
 	sb.WriteString(" ")
 	sb.WriteString(f.kw("AND"))
 	sb.WriteString(" ")
-	sb.WriteString(FormatExpression(b.Upper, opts))
+	sb.WriteString(formatExpressionChild(b.Upper, opts, context...))
 
 	return f.result()
 }
 
-func renderIn(i *ast.InExpression, opts ast.FormatOptions) string {
+func renderIn(i *ast.InExpression, opts ast.FormatOptions, context ...*expressionCase) string {
 	if i == nil {
 		return ""
 	}
 	f := newNodeFormatter(opts)
 	sb := f.sb
 
-	sb.WriteString(FormatExpression(i.Expr, opts))
+	sb.WriteString(formatExpressionChild(i.Expr, opts, context...))
 	sb.WriteString(" ")
 	if i.Global {
 		sb.WriteString(f.kw("GLOBAL"))
@@ -983,16 +1226,25 @@ func renderIn(i *ast.InExpression, opts ast.FormatOptions) string {
 	if i.Bare && i.Subquery == nil {
 		// SQLite "a IN tbl": no parentheses around the table reference.
 		sb.WriteString(" ")
-		sb.WriteString(exprListSQL(i.List))
+		if len(context) == 0 {
+			sb.WriteString(f.exprListSQL(i.List))
+		} else {
+			for idx, e := range i.List {
+				if idx > 0 {
+					sb.WriteString(", ")
+				}
+				sb.WriteString(formatExpressionChild(e, opts, context...))
+			}
+		}
 		return f.result()
 	}
 	sb.WriteString(" (")
 	if i.Subquery != nil {
-		sb.WriteString(FormatStatement(i.Subquery, nestedOpts(opts)))
+		sb.WriteString(formatStatement(i.Subquery, nestedOpts(opts)))
 	} else {
 		parts := make([]string, len(i.List))
 		for idx, e := range i.List {
-			parts[idx] = FormatExpression(e, opts)
+			parts[idx] = formatExpressionChild(e, opts, context...)
 		}
 		sb.WriteString(strings.Join(parts, ", "))
 	}
@@ -1010,7 +1262,7 @@ func renderExists(e *ast.ExistsExpression, opts ast.FormatOptions) string {
 
 	sb.WriteString(f.kw("EXISTS"))
 	sb.WriteString(" (")
-	sb.WriteString(FormatStatement(e.Subquery, nestedOpts(opts)))
+	sb.WriteString(formatStatement(e.Subquery, nestedOpts(opts)))
 	sb.WriteString(")")
 
 	return f.result()
@@ -1020,11 +1272,14 @@ func renderSubquery(s *ast.SubqueryExpression, opts ast.FormatOptions) string {
 	if s == nil {
 		return ""
 	}
+	if s.Bare {
+		return formatStatement(s.Subquery, nestedOpts(opts))
+	}
 	f := newNodeFormatter(opts)
 	sb := f.sb
 
 	sb.WriteString("(")
-	sb.WriteString(FormatStatement(s.Subquery, nestedOpts(opts)))
+	sb.WriteString(formatStatement(s.Subquery, nestedOpts(opts)))
 	sb.WriteString(")")
 
 	return f.result()
@@ -1052,6 +1307,12 @@ func renderWith(w *ast.WithClause, f *nodeFormatter) string {
 	if w.Recursive {
 		sb.WriteString(f.kw("RECURSIVE"))
 		sb.WriteString(" ")
+	}
+	if w.Declarations != "" {
+		sb.WriteString(w.Declarations)
+		if len(w.CTEs) > 0 {
+			sb.WriteString(" ")
+		}
 	}
 	ctes := make([]string, len(w.CTEs))
 	for i, cte := range w.CTEs {
@@ -1109,6 +1370,9 @@ func orderBySQL(orders []ast.OrderByExpression) string {
 				s += " NULLS LAST"
 			}
 		}
+		if o.Collate != nil {
+			s += " COLLATE " + exprSQL(o.Collate)
+		}
 		if w := o.WithFill; w != nil {
 			s += " WITH FILL"
 			if w.From != nil {
@@ -1132,6 +1396,7 @@ func tableRefSQL(t *ast.TableReference, f *nodeFormatter) string {
 	var sb strings.Builder
 	if g := ast.TableRefJoinGroup(t); g != nil {
 		sb.WriteString("(")
+		sb.WriteString(strings.Repeat("(", ast.JoinOpenParens(g.Joins)))
 		for i := range g.Tables {
 			if i > 0 {
 				sb.WriteString(", ")
@@ -1139,7 +1404,9 @@ func tableRefSQL(t *ast.TableReference, f *nodeFormatter) string {
 			sb.WriteString(tableRefSQL(&g.Tables[i], f))
 		}
 		for i := range g.Joins {
-			sb.WriteString(" ")
+			if !g.Joins[i].Comma {
+				sb.WriteString(" ")
+			}
 			sb.WriteString(joinSQL(&g.Joins[i], f))
 		}
 		sb.WriteString(")")
@@ -1151,35 +1418,50 @@ func tableRefSQL(t *ast.TableReference, f *nodeFormatter) string {
 	}
 	if t.Subquery != nil {
 		sb.WriteString("(")
-		sb.WriteString(stmtSQL(t.Subquery))
+		sb.WriteString(tableSubqueryForDialect(t.Subquery, f))
 		sb.WriteString(")")
+	} else if rows := ast.RowsFromSQL(t, f.kw); rows != "" {
+		sb.WriteString(rows)
 	} else if t.TableFunc != nil {
-		sb.WriteString(t.TableFunc.SQL())
+		sb.WriteString(f.tableFuncSQL(t))
 		if t.WithOrdinality {
 			sb.WriteString(" ")
 			sb.WriteString(f.kw("WITH ORDINALITY"))
 		}
 	} else if t.SetSubquery != nil {
 		sb.WriteString("(")
-		sb.WriteString(stmtSQL(t.SetSubquery))
+		sb.WriteString(tableSubqueryForDialect(t.SetSubquery, f))
 		sb.WriteString(")")
-	} else if t.DialectModifiers().Values != nil {
-		sb.WriteString("(")
+	} else if m := t.DialectModifiers(); m.Values != nil {
+		if !m.ValuesBare {
+			sb.WriteString("(")
+		}
 		sb.WriteString(f.kw("VALUES"))
-		sb.WriteString(strings.TrimPrefix(t.DialectModifiers().Values.SQL(), "VALUES"))
-		sb.WriteString(")")
+		sb.WriteString(strings.TrimPrefix(m.Values.SQL(), "VALUES"))
+		if !m.ValuesBare {
+			sb.WriteString(")")
+		}
 	} else {
 		if t.Only {
 			sb.WriteString(f.kw("ONLY"))
 			sb.WriteString(" ")
 		}
-		sb.WriteString(ast.QuoteQualifiedNameWith(t.Name, f.nq(t.NameQuote)))
+		sb.WriteString(ast.QuoteQualifiedNameDots(t.Name, f.nq(t.NameQuote), t.NameDots()))
 		sb.WriteString(ast.TableRefNameSuffixSQL(t))
 	}
 	sb.WriteString(ast.TableRefPreAliasSQL(t, f.kw))
 	if t.Alias != "" && !ast.TableAliasFollowsClause(t) {
 		sb.WriteString(" ")
-		sb.WriteString(ast.QuoteTableAliasWith(t.Alias, f.nq(t.AliasQuote)))
+		switch {
+		case f.oracleTarget():
+			sb.WriteString(f.oracleTableAlias(t))
+		case !t.AliasAS && !ast.TableAliasNeedsAS(t.Alias, f.nq(t.AliasQuote)):
+			sb.WriteString(ast.QuoteTableAliasWith(t.Alias, f.nq(t.AliasQuote)))
+		default:
+			sb.WriteString(f.kw("AS"))
+			sb.WriteString(" ")
+			sb.WriteString(ast.QuoteTableAliasWith(t.Alias, f.nq(t.AliasQuote)))
+		}
 		sb.WriteString(ast.TableColumnAliasesSQLWith(t, f.nq))
 	} else {
 		sb.WriteString(ast.TableRefSourceAliasSQLWith(t, f.nq))
@@ -1188,8 +1470,11 @@ func tableRefSQL(t *ast.TableReference, f *nodeFormatter) string {
 	// SQL Server table hints follow the alias and precede PIVOT/UNPIVOT (#604).
 	if len(t.TableHints) > 0 {
 		sb.WriteString(" ")
-		sb.WriteString(f.kw("WITH"))
-		sb.WriteString(" (")
+		if !t.DialectModifiers().HintsNoWith {
+			sb.WriteString(f.kw("WITH"))
+			sb.WriteString(" ")
+		}
+		sb.WriteString("(")
 		for i, h := range t.TableHints {
 			if i > 0 {
 				sb.WriteString(", ")
@@ -1205,41 +1490,35 @@ func tableRefSQL(t *ast.TableReference, f *nodeFormatter) string {
 	sb.WriteString(ast.MatchRecognizeSQL(t.MatchRecognize, f.kw))
 	if t.Alias != "" && ast.TableAliasFollowsClause(t) {
 		// PIVOT/UNPIVOT aliases conventionally use AS to avoid ambiguity
-		// with the closing paren of the clause.
+		// with the closing paren of the clause; Oracle rejects it.
 		sb.WriteString(" ")
-		sb.WriteString(f.kw("AS"))
-		sb.WriteString(" ")
-		sb.WriteString(ast.QuoteTableAliasWith(t.Alias, f.nq(t.AliasQuote)))
+		if f.oracleTarget() {
+			sb.WriteString(f.oracleTableAlias(t))
+		} else {
+			sb.WriteString(f.kw("AS"))
+			sb.WriteString(" ")
+			sb.WriteString(ast.QuoteTableAliasWith(t.Alias, f.nq(t.AliasQuote)))
+		}
 		sb.WriteString(ast.TableColumnAliasesSQLWith(t, f.nq))
 	}
 	return sb.String()
 }
 
-// sampleSQL renders a ClickHouse SAMPLE clause.
-func sampleSQL(s *ast.SampleClause, f *nodeFormatter) string {
-	var sb strings.Builder
-	sb.WriteString(f.kw("SAMPLE"))
-	sb.WriteString(" ")
-	// The ratio and offset parts are numeric literals; anything else can only
-	// come from a hand-built AST and is dropped rather than written raw.
-	if ast.IsPlainNumberText(s.Value) {
-		sb.WriteString(s.Value)
-		if ast.IsPlainNumberText(s.Denominator) {
-			sb.WriteString("/")
-			sb.WriteString(s.Denominator)
-		}
+// oracleTarget reports whether the output is for Oracle, which rejects AS
+// before a table alias (ORA-03048) anywhere a table alias can appear.
+func (f *nodeFormatter) oracleTarget() bool {
+	return strings.EqualFold(f.opts.Dialect, "oracle")
+}
+
+// oracleTableAlias returns t's alias for Oracle output, which never writes
+// AS before it. A bare word that would start a PIVOT, UNPIVOT or QUALIFY
+// clause (ast.TableAliasNeedsAS) is written delimited in upper case: Oracle
+// folds unquoted names to upper case, so it names the same alias.
+func (f *nodeFormatter) oracleTableAlias(t *ast.TableReference) string {
+	if ast.TableAliasNeedsAS(t.Alias, f.nq(t.AliasQuote)) {
+		return `"` + strings.ToUpper(t.Alias) + `"`
 	}
-	if ast.IsPlainNumberText(s.Offset) {
-		sb.WriteString(" ")
-		sb.WriteString(f.kw("OFFSET"))
-		sb.WriteString(" ")
-		sb.WriteString(s.Offset)
-		if ast.IsPlainNumberText(s.OffsetDenominator) {
-			sb.WriteString("/")
-			sb.WriteString(s.OffsetDenominator)
-		}
-	}
-	return sb.String()
+	return ast.QuoteTableAliasWith(t.Alias, f.nq(t.AliasQuote))
 }
 
 // joinSQL renders a JOIN clause.
@@ -1248,6 +1527,7 @@ func joinSQL(j *ast.JoinClause, f *nodeFormatter) string {
 	if j.Comma {
 		sb.WriteString(", ")
 		sb.WriteString(tableRefSQL(&j.Right, f))
+		sb.WriteString(strings.Repeat(")", int(j.CloseParens)))
 		return sb.String()
 	}
 	// An unknown join type is dropped, leaving a plain JOIN.
@@ -1258,7 +1538,7 @@ func joinSQL(j *ast.JoinClause, f *nodeFormatter) string {
 		sb.WriteString(" ")
 		sb.WriteString(f.kw("MATCH_CONDITION"))
 		sb.WriteString(" (")
-		sb.WriteString(exprSQL(j.MatchCondition))
+		sb.WriteString(f.exprSQL(j.MatchCondition))
 		sb.WriteString(")")
 	}
 	if len(j.Using) > 0 {
@@ -1269,15 +1549,16 @@ func joinSQL(j *ast.JoinClause, f *nodeFormatter) string {
 			if i > 0 {
 				sb.WriteString(", ")
 			}
-			sb.WriteString(exprSQL(u))
+			sb.WriteString(f.exprSQL(u))
 		}
 		sb.WriteString(")")
 	} else if j.Condition != nil {
 		sb.WriteString(" ")
 		sb.WriteString(f.kw("ON"))
 		sb.WriteString(" ")
-		sb.WriteString(exprSQL(j.Condition))
+		sb.WriteString(f.exprSQL(j.Condition))
 	}
+	sb.WriteString(strings.Repeat(")", int(j.CloseParens)))
 	return sb.String()
 }
 
@@ -1357,68 +1638,104 @@ func fetchSQL(fc *ast.FetchClause, f *nodeFormatter) string {
 }
 
 // forSQL renders a FOR UPDATE/SHARE clause.
-func forSQL(f *ast.ForClause) string {
+func forSQL(lock *ast.ForClause, f *nodeFormatter) string {
+	if lock.Next == nil {
+		return forOneSQL(lock, f)
+	}
 	var sb strings.Builder
-	if f.LockInShareMode {
-		sb.WriteString(" LOCK IN SHARE MODE")
-		if f.NoWait {
-			sb.WriteString(" NOWAIT")
+	for l := lock; l != nil; l = l.Next {
+		sb.WriteString(forOneSQL(l, f))
+	}
+	return sb.String()
+}
+
+// forOneSQL renders one locking clause of a chain.
+func forOneSQL(lock *ast.ForClause, f *nodeFormatter) string {
+	var sb strings.Builder
+	if lock.LockInShareMode {
+		sb.WriteString(f.kw(" LOCK IN SHARE MODE"))
+		if lock.NoWait {
+			sb.WriteString(f.kw(" NOWAIT"))
 		}
-		if f.Wait != nil {
-			sb.WriteString(" WAIT ")
-			sb.WriteString(exprSQL(f.Wait))
+		if lock.Wait != nil {
+			sb.WriteString(f.kw(" WAIT "))
+			sb.WriteString(f.exprSQL(lock.Wait))
 		}
 		return sb.String()
 	}
-	sb.WriteString(" FOR ")
-	sb.WriteString(ast.LockTypeText(f.LockType))
-	if len(f.Tables) > 0 {
-		sb.WriteString(" OF ")
-		sb.WriteString(quoteQualifiedNames(f.Tables))
+	sb.WriteString(f.kw(" FOR "))
+	sb.WriteString(f.kw(ast.LockTypeText(lock.LockType)))
+	if len(lock.Tables) > 0 {
+		sb.WriteString(f.kw(" OF "))
+		for i, name := range lock.Tables {
+			if i > 0 {
+				sb.WriteString(", ")
+			}
+			var q ast.NameQuote
+			if i < len(lock.TableQuotes) {
+				q = f.nq(lock.TableQuotes[i])
+			}
+			sb.WriteString(ast.QuoteQualifiedNameDots(name, q, lock.TableDots(i)))
+		}
 	}
-	if f.NoWait {
-		sb.WriteString(" NOWAIT")
+	if lock.NoWait {
+		sb.WriteString(f.kw(" NOWAIT"))
 	}
-	if f.SkipLocked {
-		sb.WriteString(" SKIP LOCKED")
+	if lock.SkipLocked {
+		sb.WriteString(f.kw(" SKIP LOCKED"))
 	}
-	if f.Wait != nil {
-		sb.WriteString(" WAIT ")
-		sb.WriteString(exprSQL(f.Wait))
+	if lock.Wait != nil {
+		sb.WriteString(f.kw(" WAIT "))
+		sb.WriteString(f.exprSQL(lock.Wait))
 	}
 	return sb.String()
 }
 
 // onConflictSQL renders an ON CONFLICT clause.
-func onConflictSQL(oc *ast.OnConflict) string {
+func onConflictSQL(oc *ast.OnConflict, f *nodeFormatter) string {
 	var sb strings.Builder
-	sb.WriteString(" ON CONFLICT")
+	sb.WriteString(f.kw(" ON CONFLICT"))
 	if len(oc.Target) > 0 {
 		sb.WriteString(" (")
 		sb.WriteString(ast.ColumnRefListSQL(oc.Target))
 		sb.WriteString(")")
 	}
 	if oc.TargetWhere != nil {
-		sb.WriteString(" WHERE ")
-		sb.WriteString(exprSQL(oc.TargetWhere))
+		sb.WriteString(f.kw(" WHERE "))
+		sb.WriteString(f.exprSQL(oc.TargetWhere))
 	}
 	if oc.Constraint != "" {
-		sb.WriteString(" ON CONSTRAINT ")
+		sb.WriteString(f.kw(" ON CONSTRAINT "))
 		sb.WriteString(ast.QuoteColumnName(oc.Constraint))
 	}
 	if oc.Action.DoNothing {
-		sb.WriteString(" DO NOTHING")
+		sb.WriteString(f.kw(" DO NOTHING"))
 	} else if len(oc.Action.DoUpdate) > 0 {
-		sb.WriteString(" DO UPDATE SET ")
+		sb.WriteString(f.kw(" DO UPDATE SET "))
 		upds := make([]string, len(oc.Action.DoUpdate))
 		for i, u := range oc.Action.DoUpdate {
-			upds[i] = ast.ColumnRefSQL(u.Column) + " = " + exprSQL(u.Value)
+			upds[i] = ast.ColumnRefSQL(u.Column) + " = " + f.exprSQL(u.Value)
 		}
 		sb.WriteString(strings.Join(upds, ", "))
 		if oc.Action.Where != nil {
-			sb.WriteString(" WHERE ")
-			sb.WriteString(exprSQL(oc.Action.Where))
+			sb.WriteString(f.kw(" WHERE "))
+			sb.WriteString(f.exprSQL(oc.Action.Where))
 		}
 	}
 	return sb.String()
+}
+
+// tableFuncSQL renders the function call of a table reference, with the Oracle
+// database link of FROM pkg.f@remote_db(1) between the name and the arguments.
+func (f *nodeFormatter) tableFuncSQL(t *ast.TableReference) string {
+	call := f.exprSQL(t.TableFunc)
+	if ast.TableRefNameSuffixSQL(t) == "" {
+		return call
+	}
+	nameCall := &ast.FunctionCall{Name: t.TableFunc.Name, NameQuote: t.TableFunc.NameQuote}
+	nameCall.SetNameDots(t.TableFunc.NameDots())
+	if x := t.TableFunc.Extras; x != nil && x.BareName {
+		nameCall.Extras = &ast.FunctionExtras{BareName: true}
+	}
+	return ast.TableFuncSQLWithLink(t, call, strings.TrimSuffix(f.exprSQL(nameCall), "()"))
 }

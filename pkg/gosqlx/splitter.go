@@ -14,7 +14,11 @@
 
 package gosqlx
 
-import "strings"
+import (
+	"strings"
+
+	sqldialect "github.com/ajitpratap0/GoSQLX/pkg/sql/dialect"
+)
 
 // SplitStatements splits a SQL source string into top-level statements on
 // unquoted semicolons. It is dialect-aware: depending on the supplied dialect
@@ -28,6 +32,7 @@ import "strings"
 //
 //	"postgresql", "postgres", "pg" — dollar-quotes, E-strings, nested /*…*/
 //	"mysql", "mariadb"            — backtick identifiers
+//	"snowflake", "redshift"       — $$ … $$ procedure bodies
 //	"clickhouse"                  — backtick identifiers
 //	"sqlserver", "mssql", "tsql"  — [bracketed identifiers], GO batch separator
 //	"oracle"                      — DECLARE / IS|AS sections, "/" line terminator
@@ -55,7 +60,66 @@ import "strings"
 // downstream), and its only allocation is the result slice.
 func SplitStatements(sql, dialect string) []string {
 	p := profileForDialect(dialect)
+	if d := sqldialect.Parse(dialect); d != sqldialect.Unknown {
+		p.supportsBackslash = d.StringEscape() != sqldialect.StringEscapeNone
+	}
 	return splitWithProfile(sql, p)
+}
+
+// ScriptPart is one piece of a script returned by SplitScript: either a
+// statement or a client directive line.
+type ScriptPart struct {
+	// Text is the statement text without its terminator, or the verbatim
+	// directive line (including its line break) when Directive is true.
+	Text string
+	// Directive reports that Text is a client directive (GO, DELIMITER, a
+	// lone "/") rather than a statement.
+	Directive bool
+	// Terminator is the statement terminator in force for a statement:
+	// ";" unless a DELIMITER directive changed it. Empty for directives.
+	Terminator string
+}
+
+// SplitScript is like SplitStatements but keeps the client directive lines
+// (GO, DELIMITER, a lone "/") as ScriptPart values in script order instead of
+// discarding them, so a tool can rewrite the statements and leave the
+// directives where they were. Blank statement segments are dropped.
+// Statement parts are the same substrings SplitStatements returns.
+func SplitScript(sql, dialect string) []ScriptPart {
+	p := profileForDialect(dialect)
+	if d := sqldialect.Parse(dialect); d != sqldialect.Unknown {
+		p.supportsBackslash = d.StringEscape() != sqldialect.StringEscapeNone
+	}
+	var dirs []scriptDirective
+	segs, open := splitCore(sql, p, &dirs)
+	if open {
+		p.noBlocks = true
+		p.noParens = true
+		dirs = dirs[:0]
+		segs, _ = splitCore(sql, p, &dirs)
+	}
+	parts := make([]ScriptPart, 0, len(segs)+len(dirs))
+	term := ";"
+	di := 0
+	emitDirs := func(n int) {
+		for di < len(dirs) && dirs[di].before <= n {
+			parts = append(parts, ScriptPart{Text: dirs[di].text, Directive: true})
+			term = ";"
+			if dirs[di].delim != "" {
+				term = dirs[di].delim
+			}
+			di++
+		}
+	}
+	for n, seg := range segs {
+		emitDirs(n)
+		if strings.TrimSpace(seg) == "" {
+			continue
+		}
+		parts = append(parts, ScriptPart{Text: seg, Terminator: term})
+	}
+	emitDirs(len(segs))
+	return parts
 }
 
 // Procedural scripts. Beyond plain ';' separation the splitter keeps compound
@@ -66,43 +130,76 @@ func SplitStatements(sql, dialect string) []string {
 // DELIMITER directive for MySQL/MariaDB, and a line holding only "/" for
 // Oracle. Directive lines are consumed and do not appear in any segment.
 // Transaction statements (BEGIN; BEGIN TRANSACTION; …) are not blocks, and a
-// script whose blocks do not balance falls back to plain semicolon splitting.
+// script whose blocks or parentheses do not balance falls back in one extra
+// linear pass to plain semicolon splitting, so the parser can reject malformed
+// fragments without hiding subsequent statements.
 
 // dialectProfile collects the per-dialect feature flags the splitter needs.
 // Profiles are immutable and shared; one is resolved per call and passed to
 // the state machine by value-ish (read-only) pointer.
 type dialectProfile struct {
-	supportsDollarQuoting       bool
-	supportsBackticks           bool
-	supportsBrackets            bool
-	supportsEStrings            bool
+	supportsDollarQuoting bool
+	bareDollarOnly        bool // only $$ ... $$ (no $tag$); $ may appear inside identifiers
+	supportsBackticks     bool
+	supportsBrackets      bool
+	supportsEStrings      bool
+	supportsBackslash     bool
+	// backslashDouble: a backslash escapes the next byte inside "..." too
+	// (BigQuery, whose double-quoted text is a string literal).
+	backslashDouble             bool
 	supportsNestedBlockComments bool
+	hashComments                bool
+	// dashNeedsSpace is MySQL and MariaDB: "--" starts a comment only when
+	// whitespace, a control character or the end of the input follows.
+	dashNeedsSpace bool
 
 	// Procedural-script features (see splitter_proc.go).
-	tsql      bool // GO batches; IF/WHILE/LOOP are not delimited by END IF etc.
-	oracle    bool // DECLARE / IS|AS sections; "/" line terminator
-	delimiter bool // MySQL client DELIMITER directive
-	noBlocks  bool // disable BEGIN…END tracking (unbalanced-script fallback)
+	tsql   bool // GO batches; IF/WHILE/LOOP are not delimited by END IF etc.
+	oracle bool // DECLARE / IS|AS sections; "/" line terminator
+	// topDeclare: a top-level DECLARE opens an anonymous block (MariaDB
+	// sql_mode=ORACLE).
+	topDeclare bool
+	// topCompound: IF / WHILE / LOOP / REPEAT / FOR / CASE may start a
+	// top-level compound statement (MariaDB, BigQuery); topLabels: so may a
+	// label (BigQuery lbl: LOOP).
+	topCompound bool
+	topLabels   bool
+	delimiter   bool // MySQL client DELIMITER directive
+	noBlocks    bool // disable BEGIN…END tracking (unbalanced-script fallback)
+	noParens    bool // ignore parentheses during the unbalanced-script fallback
 }
 
 // profileForDialect returns the feature flags for the named dialect. The
 // lookup is case-insensitive and tolerant of the common aliases users pass
 // through WithDialect.
 func profileForDialect(dialect string) dialectProfile {
-	switch strings.ToLower(strings.TrimSpace(dialect)) {
-	case "postgresql", "postgres", "pg":
+	switch sqldialect.Parse(dialect) {
+	case sqldialect.PostgreSQL:
 		return dialectProfile{
 			supportsDollarQuoting:       true,
 			supportsEStrings:            true,
 			supportsNestedBlockComments: true,
 		}
-	case "mysql", "mariadb":
-		return dialectProfile{supportsBackticks: true, delimiter: true}
-	case "clickhouse":
+	case sqldialect.Snowflake, sqldialect.Redshift:
+		// Snowflake JavaScript/SQL procedure bodies and Redshift stored
+		// procedure bodies are delimited by $$ ... $$.
+		return dialectProfile{supportsDollarQuoting: true, bareDollarOnly: true}
+	case sqldialect.MySQL:
+		return dialectProfile{supportsBackticks: true, delimiter: true, hashComments: true, dashNeedsSpace: true}
+	case sqldialect.MariaDB:
+		return dialectProfile{supportsBackticks: true, delimiter: true, hashComments: true, dashNeedsSpace: true, topDeclare: true,
+			topCompound: true}
+	case sqldialect.BigQuery:
+		// Backtick names, '#' comments and backslash escapes in both quote
+		// styles, as the parser reads BigQuery; script blocks and compound
+		// statements are one statement each.
+		return dialectProfile{supportsBackticks: true, hashComments: true, backslashDouble: true,
+			topCompound: true, topLabels: true}
+	case sqldialect.ClickHouse:
 		return dialectProfile{supportsBackticks: true}
-	case "sqlserver", "mssql", "tsql":
-		return dialectProfile{supportsBrackets: true, tsql: true}
-	case "oracle":
+	case sqldialect.SQLServer:
+		return dialectProfile{supportsBrackets: true, tsql: true, supportsNestedBlockComments: true}
+	case sqldialect.Oracle:
 		return dialectProfile{oracle: true}
 	default:
 		return dialectProfile{}
@@ -123,19 +220,31 @@ func profileForDialect(dialect string) dialectProfile {
 // documents the transitions it performs so future readers do not have to
 // reconstruct the logic from a stack trace.
 func splitWithProfile(src string, p dialectProfile) []string {
-	out, open := splitCore(src, p)
-	if open && !p.noBlocks {
-		// Unbalanced BEGIN/CASE/IF: don't let one malformed block swallow
-		// the rest of the script; fall back to plain semicolon splitting.
+	out, open := splitCore(src, p, nil)
+	if open {
+		// Retry unbalanced blocks or parentheses once, ignoring nesting.
+		// Each malformed fragment can then reach the parser for an error
+		// without hiding later statements. Two linear passes bound the work.
 		p.noBlocks = true
-		out, _ = splitCore(src, p)
+		p.noParens = true
+		out, _ = splitCore(src, p, nil)
 	}
 	return out
 }
 
+// scriptDirective records a client directive line consumed by splitCore: the
+// verbatim line, the number of segments emitted before it, and the statement
+// terminator in force after it ("" for the default ';').
+type scriptDirective struct {
+	before int
+	text   string
+	delim  string
+}
+
 // splitCore runs the state machine. open reports that the input ended inside
-// an unclosed procedural block.
-func splitCore(src string, p dialectProfile) (out []string, open bool) {
+// an unclosed procedural block. When dirs is non-nil, every consumed client
+// directive line (GO, DELIMITER, "/") is appended to it.
+func splitCore(src string, p dialectProfile, dirs *[]scriptDirective) (out []string, open bool) {
 	if len(src) == 0 {
 		return nil, false
 	}
@@ -147,6 +256,7 @@ func splitCore(src string, p dialectProfile) (out []string, open bool) {
 	// start is the index in src where the current segment begins. Every
 	// segment is the contiguous substring src[start:i], so no bytes are copied.
 	start := 0
+	parens := 0
 
 	// Mutually-exclusive context flags. At most one of (inSingle, inDouble,
 	// inBacktick, inBracket, inLine, dollarTag != "") is ever true at a time.
@@ -216,10 +326,10 @@ func splitCore(src string, p dialectProfile) (out []string, open bool) {
 			continue
 
 		case inSingle:
-			// PG E-strings: `\` escapes the next byte (commonly \' for a
+			// Backslash dialects and PG E-strings escape the next byte (commonly \' for a
 			// literal apostrophe). The quote we are escaping must not close
 			// the string.
-			if eStringActive && c == '\\' && i+1 < len(src) {
+			if (eStringActive || p.supportsBackslash) && c == '\\' && i+1 < len(src) {
 				i += 2
 				continue
 			}
@@ -237,6 +347,10 @@ func splitCore(src string, p dialectProfile) (out []string, open bool) {
 			continue
 
 		case inDouble:
+			if p.backslashDouble && c == '\\' && i+1 < len(src) {
+				i += 2
+				continue
+			}
 			if c == '"' {
 				inDouble = false
 			}
@@ -261,16 +375,27 @@ func splitCore(src string, p dialectProfile) (out []string, open bool) {
 		// ─── Top-level: look for openers and semicolons ───────────────────
 		if delim != "" && strings.HasPrefix(src[i:], delim) {
 			// MySQL client DELIMITER in force: only the custom delimiter
-			// terminates a statement; ';' is ordinary text.
+			// terminates a statement; ';' is ordinary text. A copy of the
+			// delimiter inside a string, a quoted identifier or an open
+			// comment is text. At top level the delimiter is matched before
+			// any comment opener, as the mysql and mariadb clients do: with
+			// DELIMITER / the "/" of "/*" ends the statement, and with
+			// DELIMITER - so does the "-" of "-- " (checked on MySQL 8.4 and
+			// MariaDB 11.8, #1049).
 			out = append(out, src[start:i])
 			i += len(delim)
 			start = i
 			continue
 		}
 		switch {
-		case c == '-' && i+1 < len(src) && src[i+1] == '-':
+		case c == '-' && i+1 < len(src) && src[i+1] == '-' &&
+			(!p.dashNeedsSpace || i+2 >= len(src) || src[i+2] <= ' ' || src[i+2] == 0x7f):
 			inLine = true
 			i += 2
+
+		case c == '#' && p.hashComments:
+			inLine = true
+			i++
 
 		case c == '/' && i+1 < len(src) && src[i+1] == '*':
 			blockCommentDepth = 1
@@ -281,6 +406,9 @@ func splitCore(src string, p dialectProfile) (out []string, open bool) {
 			// or PL/SQL block.
 			if ls, le, ok := lineOnly(src, i, i+1); ok {
 				out = appendNonBlank(out, src[start:ls])
+				if dirs != nil {
+					*dirs = append(*dirs, scriptDirective{len(out), src[ls:le], ""})
+				}
 				start, i = le, le
 				st.reset()
 				continue
@@ -315,6 +443,10 @@ func splitCore(src string, p dialectProfile) (out []string, open bool) {
 			i++
 
 		case p.supportsDollarQuoting && c == '$':
+			if p.bareDollarOnly && !bareDollarOpens(src, i) {
+				i++
+				continue
+			}
 			if tag, ok := readDollarTag(src, i); ok {
 				dollarTag = tag
 				i += len(tag)
@@ -322,8 +454,18 @@ func splitCore(src string, p dialectProfile) (out []string, open bool) {
 			}
 			i++
 
+		case c == '(' && !p.noParens:
+			parens++
+			i++
+
+		case c == ')' && !p.noParens:
+			if parens > 0 {
+				parens--
+			}
+			i++
+
 		case c == ';':
-			if delim != "" || st.depth > 0 || (p.tsql && elseFollows(src, i+1)) {
+			if delim != "" || parens > 0 || st.depth > 0 || (p.tsql && elseFollows(src, i+1)) {
 				// Inside a custom-delimiter statement or an open block, or
 				// T-SQL IF ... stmt; ELSE stmt.
 				st.semicolon()
@@ -357,6 +499,9 @@ func splitCore(src string, p dialectProfile) (out []string, open bool) {
 			case p.tsql && len(word) == 2 && asciiFold(word[0]) == 'g' && asciiFold(word[1]) == 'o':
 				if ls, le, ok := goLine(src, i, j); ok {
 					out = appendNonBlank(out, src[start:ls])
+					if dirs != nil {
+						*dirs = append(*dirs, scriptDirective{len(out), src[ls:le], ""})
+					}
 					start, i = le, le
 					st.reset()
 					continue
@@ -364,6 +509,9 @@ func splitCore(src string, p dialectProfile) (out []string, open bool) {
 			case p.delimiter && len(word) == 9 && equalFoldASCII(word, "delimiter"):
 				if ls, le, d, ok := delimiterLine(src, i, j); ok {
 					out = appendNonBlank(out, src[start:ls])
+					if dirs != nil {
+						*dirs = append(*dirs, scriptDirective{len(out), src[ls:le], d})
+					}
 					start, i = le, le
 					delim = d
 					st.reset()
@@ -383,11 +531,21 @@ func splitCore(src string, p dialectProfile) (out []string, open bool) {
 		}
 	}
 
-	open = st.depth > 0
+	open = st.depth > 0 || parens > 0
 	if start < len(src) {
 		out = append(out, src[start:])
 	}
 	return out, open
+}
+
+// bareDollarOpens reports whether the '$' at src[i] opens a bare $$ quote:
+// it must be a doubled '$' that does not continue an identifier (Snowflake
+// allows '$' inside identifiers such as a$b$c).
+func bareDollarOpens(src string, i int) bool {
+	if i+1 >= len(src) || src[i+1] != '$' {
+		return false
+	}
+	return i == 0 || !(isWordByte(src[i-1]) || src[i-1] == '$')
 }
 
 // readDollarTag attempts to read a PostgreSQL dollar-quote opener starting at

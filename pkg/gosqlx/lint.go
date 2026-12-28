@@ -20,9 +20,6 @@ import (
 
 	"github.com/ajitpratap0/GoSQLX/pkg/linter"
 	lintrules "github.com/ajitpratap0/GoSQLX/pkg/linter/rules"
-	"github.com/ajitpratap0/GoSQLX/pkg/linter/rules/naming"
-	"github.com/ajitpratap0/GoSQLX/pkg/linter/rules/performance"
-	"github.com/ajitpratap0/GoSQLX/pkg/linter/rules/safety"
 	sqlkeywords "github.com/ajitpratap0/GoSQLX/pkg/sql/keywords"
 )
 
@@ -83,15 +80,15 @@ func lintResult(fileResult linter.FileResult) (*LintResult, error) {
 	res := &LintResult{Violations: fileResult.Violations}
 	switch {
 	case fileResult.TokenizeError != nil:
-		return res, fmt.Errorf("%w: %w", ErrTokenize, fileResult.TokenizeError)
+		return res, newWrap(ErrTokenize, fileResult.TokenizeError)
 	case fileResult.ParseError != nil:
-		return res, fmt.Errorf("%w: %w", ErrSyntax, fileResult.ParseError)
+		return res, newWrap(ErrSyntax, fileResult.ParseError)
 	}
 	return res, nil
 }
 
 // dialectLinters caches one linter per dialect for LintWithDialect. Only
-// dialects accepted by sqlkeywords.IsValidDialect are ever stored, so the cache
+// canonical names returned by sqlkeywords.ResolveDialect are ever stored, so the cache
 // is bounded by the size of sqlkeywords.AllDialects(). Each cached
 // Linter has its dialect set exactly once, before it is published, and is never
 // mutated afterwards, so sharing it follows the same invariant as defaultLinter.
@@ -124,43 +121,16 @@ func LintWithDialect(sql string, dialect sqlkeywords.SQLDialect) (*LintResult, e
 	if dialect == "" {
 		return Lint(sql)
 	}
-	if !sqlkeywords.IsValidDialect(string(dialect)) {
+	d, err := sqlkeywords.ResolveDialect(string(dialect))
+	if err != nil {
 		return nil, fmt.Errorf("%w: %q", ErrUnsupportedDialect, dialect)
 	}
-	return lintResult(linterForDialect(dialect).LintString(sql, "<input>"))
+	return lintResult(linterForDialect(d).LintString(sql, "<input>"))
 }
 
-// allRules returns all 30 built-in lint rules with sensible defaults: the
-// core rules L001-L010 from rules.CoreRules (with a 120-column L005 limit)
-// followed by L011-L030.
+// allRules keeps the SDK's 120-column L005 limit.
 func allRules() []linter.Rule {
 	core := lintrules.DefaultCoreConfig()
 	core.MaxLineLength = 120
-	return append(lintrules.CoreRules(core),
-		// Safety rules (L011-L015)
-		safety.NewDeleteWithoutWhereRule(),   // L011
-		safety.NewUpdateWithoutWhereRule(),   // L012
-		safety.NewDropWithoutConditionRule(), // L013
-		safety.NewTruncateTableRule(),        // L014
-		safety.NewSelectIntoOutfileRule(),    // L015
-
-		// Performance rules (L016-L023)
-		performance.NewSelectStarRule(),        // L016
-		performance.NewMissingWhereRule(),      // L017
-		performance.NewLeadingWildcardRule(),   // L018
-		performance.NewNotInWithNullRule(),     // L019
-		performance.NewSubqueryInSelectRule(),  // L020
-		performance.NewOrInsteadOfInRule(),     // L021
-		performance.NewFunctionOnColumnRule(),  // L022
-		performance.NewImplicitCrossJoinRule(), // L023
-
-		// Naming rules (L024-L030)
-		naming.NewTableAliasRequiredRule(),        // L024
-		naming.NewReservedKeywordIdentifierRule(), // L025
-		naming.NewImplicitColumnListRule(),        // L026
-		naming.NewUnionAllPreferredRule(),         // L027
-		naming.NewMissingOrderByLimitRule(),       // L028
-		naming.NewSubqueryCanBeJoinRule(),         // L029
-		naming.NewDistinctOnManyColumnsRule(),     // L030
-	)
+	return lintrules.FullRules(core)
 }

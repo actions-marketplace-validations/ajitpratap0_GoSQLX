@@ -122,7 +122,7 @@ func TestParser_UtilityStatementDoesNotSwallowNextLine(t *testing.T) {
 		{pg, "PREPARE p AS\nSELECT 1", []string{tUtil}},
 		{pg, "DECLARE c CURSOR FOR\nSELECT 1", []string{tUtil}},
 		{my, "LOAD DATA INFILE 'f' INTO TABLE t\nSET c = 1", []string{tUtil}},
-		{keywords.DialectSnowflake, "COPY INTO t\nFROM @s\nFILE_FORMAT = (TYPE = CSV)", []string{tUtil}},
+		{keywords.DialectSnowflake, "COPY INTO t\nFROM @s\nFILE_FORMAT = (TYPE = CSV)", []string{"*ast.CopyIntoStatement"}},
 		{keywords.DialectOracle, "SET TRANSACTION USE ROLLBACK SEGMENT rbs", []string{tSet}},
 	})
 }
@@ -160,7 +160,8 @@ func TestParser_TransactionStatementGrammar(t *testing.T) {
 		{my, "START TRANSACTION READ ONLY READ WRITE", nil},
 		{my, "RELEASE sp1", nil},
 		{my, "COMMIT AND CHAIN NO", nil},
-		{ms, "BEGIN TRAN\nOPEN c", nil},
+		{ms, "BEGIN TRAN\nbanana c", nil},
+		{ms, "BEGIN TRAN\nOPEN c", []string{"*ast.TransactionStatement", "*ast.UtilityStatement"}},
 		{ms, "COMMIT TRANSACTION WITH (DELAYED_DURABILITY = MAYBE)", nil},
 		{keywords.DialectOracle, "START TRANSACTION", nil},
 		{keywords.DialectSnowflake, "SAVEPOINT a", nil},
@@ -244,21 +245,22 @@ func TestParser_GenericDialectEndAbort(t *testing.T) {
 	}
 }
 
-// <=> is MySQL's null-safe equality and pgvector's distance operator in
-// PostgreSQL; == is equality in SQLite and ClickHouse. Other dialects have
+// <=> is MySQL's null-safe equality, pgvector's distance operator in
+// PostgreSQL and ClickHouse's null-safe equality; == is equality in SQLite and ClickHouse. Other dialects have
 // neither.
 func TestParser_NullSafeAndDoubleEqualsDialects(t *testing.T) {
 	ok := []string{tSel}
 	var tests []utilityCase
 	for _, d := range []keywords.SQLDialect{
 		keywords.DialectMySQL, keywords.DialectMariaDB, keywords.DialectPostgreSQL,
+		keywords.DialectClickHouse,
 	} {
 		tests = append(tests, utilityCase{d, "SELECT a <=> b FROM t", ok})
 	}
 	tests = append(tests, utilityCase{keywords.DialectMySQL, "SELECT a FROM t WHERE a <= > b", nil})
 	for _, d := range []keywords.SQLDialect{
 		keywords.DialectSQLServer, keywords.DialectOracle, keywords.DialectSQLite,
-		keywords.DialectSnowflake, keywords.DialectClickHouse, keywords.DialectGeneric,
+		keywords.DialectSnowflake, keywords.DialectGeneric,
 	} {
 		tests = append(tests, utilityCase{d, "SELECT a <=> b FROM t", nil})
 	}
@@ -276,7 +278,7 @@ func TestParser_NullSafeAndDoubleEqualsDialects(t *testing.T) {
 }
 
 // A T-SQL block must balance and an IF / WHILE needs a body; the block
-// bodies themselves stay verbatim.
+// bodies parse into typed block and TRY/CATCH statements.
 func TestParser_TSQLBlockShape(t *testing.T) {
 	ms := keywords.DialectSQLServer
 	runUtilityCases(t, []utilityCase{
@@ -290,16 +292,16 @@ func TestParser_TSQLBlockShape(t *testing.T) {
 		{ms, "END", nil},
 		{ms, "BEGIN TRY SELECT 1 END TRY BEGIN CATCH SELECT 2", nil},
 
-		{ms, "BEGIN SELECT 1 END", []string{tUtil}},
-		{ms, "BEGIN\n  SELECT CASE WHEN a = 1 THEN 1 END FROM t\nEND", []string{tUtil}},
-		{ms, "BEGIN TRY SELECT 1 END TRY BEGIN CATCH SELECT 2 END CATCH", []string{tUtil}},
-		{ms, "IF 1=1 SELECT 1 ELSE SELECT 2", []string{tUtil}},
-		{ms, "IF CASE WHEN @a = 1 THEN 1 END = 1 SELECT 1", []string{tUtil}},
-		{ms, "IF @x = 1 GOTO done", []string{tUtil}},
+		{ms, "BEGIN SELECT 1 END", []string{"*ast.BlockStatement"}},
+		{ms, "BEGIN\n  SELECT CASE WHEN a = 1 THEN 1 END FROM t\nEND", []string{"*ast.BlockStatement"}},
+		{ms, "BEGIN TRY SELECT 1 END TRY BEGIN CATCH SELECT 2 END CATCH", []string{"*ast.TryCatchStatement"}},
+		{ms, "IF 1=1 SELECT 1 ELSE SELECT 2", []string{"*ast.IfStatement"}},
+		{ms, "IF CASE WHEN @a = 1 THEN 1 END = 1 SELECT 1", []string{"*ast.IfStatement"}},
+		{ms, "IF @x = 1 GOTO done", []string{"*ast.IfStatement"}},
 		{ms, "IF UPDATE(col) PRINT 'x'", []string{tUtil}},
-		{ms, "IF @@ERROR <> 0 ROLLBACK ELSE COMMIT", []string{tUtil}},
-		{ms, "WHILE 1=1 BEGIN SELECT 1 END", []string{tUtil}},
-		{ms, "WHILE @i < 10 SET @i = @i + 1", []string{tUtil}},
-		{ms, "IF @x = 1\n    PRINT 'a'\nELSE\n    PRINT 'b'", []string{tUtil}},
+		{ms, "IF @@ERROR <> 0 ROLLBACK ELSE COMMIT", []string{"*ast.IfStatement"}},
+		{ms, "WHILE 1=1 BEGIN SELECT 1 END", []string{"*ast.WhileStatement"}},
+		{ms, "WHILE @i < 10 SET @i = @i + 1", []string{"*ast.WhileStatement"}},
+		{ms, "IF @x = 1\n    PRINT 'a'\nELSE\n    PRINT 'b'", []string{"*ast.IfStatement"}},
 	})
 }

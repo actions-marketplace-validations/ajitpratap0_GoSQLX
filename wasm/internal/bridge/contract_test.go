@@ -36,6 +36,8 @@ func contractSample() any {
 		Lint      LintResponse      `json:"lint"`
 		Analyze   AnalyzeResponse   `json:"analyze"`
 		Highlight HighlightResponse `json:"highlight"`
+		Format    TextResponse      `json:"format"`
+		Transpile TextResponse      `json:"transpile"`
 	}{
 		Lint: LintResponse{
 			ParseError:     "parse error",
@@ -45,6 +47,7 @@ func contractSample() any {
 				Rule: "L016", RuleName: "Select Star", Severity: "warning", Message: "message",
 				Line: 1, Column: 1, Suggestion: "suggestion",
 			}},
+			WarningCount: 1,
 		},
 		Analyze: AnalyzeResponse{
 			ParseError:     "parse error",
@@ -67,6 +70,8 @@ func contractSample() any {
 		Highlight: HighlightResponse{
 			Spans: []HighlightSpan{{Start: 0, End: 6, Category: "keyword"}},
 		},
+		Format:    TextResponse{Result: "SELECT 1", Error: "format error"},
+		Transpile: TextResponse{Result: "SELECT 1", Error: "transpile error"},
 	}
 }
 

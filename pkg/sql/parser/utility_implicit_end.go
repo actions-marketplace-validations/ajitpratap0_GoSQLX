@@ -24,11 +24,15 @@
 package parser
 
 import (
+	"slices"
+
 	"github.com/ajitpratap0/GoSQLX/pkg/models"
 )
 
-// implicitEndLeaders lists the SQL Server utility statements that end at the
-// next statement-starting word when no ';' separates them. Each takes a
+// isImplicitEndLeader reports whether word is one of the SQL Server utility
+// statements that end at the next statement-starting word when no ';'
+// separates them: the cursor and flow-control words (tsqlCursorFlowWords) and
+// the statements listed below. Each takes a
 // short, closed argument list (a setting, a name, an expression) that never
 // contains a bare statement keyword at the top level, so such a word begins
 // the next statement. Statements that own a nested body have policies of
@@ -36,10 +40,17 @@ import (
 // REVOKE / DENY, whose permission lists contain SELECT, INSERT and the like;
 // BULK INSERT runs to the next ';'. Transaction statements end with their
 // grammar (see transactionEnd).
-var implicitEndLeaders = map[string]bool{
-	"SET": true, "USE": true,
-	"PRINT": true, "EXEC": true, "EXECUTE": true, "THROW": true, "RAISERROR": true,
-	"WAITFOR": true, "DBCC": true, "DECLARE": true, "RETURN": true,
+//
+// The fixed word sets of this file are switches (or, where they are also
+// listed, arrays) rather than maps so that they add no heap the garbage
+// collector must mark in every program that imports the parser.
+func isImplicitEndLeader(word string) bool {
+	switch word {
+	case "SET", "USE", "PRINT", "EXEC", "EXECUTE", "THROW", "RAISERROR", "WAITFOR", "DBCC",
+		"DECLARE", "RETURN":
+		return true
+	}
+	return isTSQLCursorFlowWord(word)
 }
 
 // implicitStartWords lists the words that begin a statement in T-SQL.
@@ -52,13 +63,37 @@ var implicitStartWords = map[string]bool{
 	"ROLLBACK": true, "GRANT": true, "REVOKE": true, "DENY": true,
 }
 
+// tsqlCursorFlowWords begin the T-SQL cursor and flow-control statements
+// (OPEN c, FETCH ... FROM c, BREAK, GOTO lbl, ...). They are kept out of
+// implicitStartWords, which the transaction-name and maintenance-table
+// grammars of every dialect also consult: there OPEN, CLOSE or BREAK is an
+// ordinary name (SAVEPOINT open). Only the SQL Server boundary checks
+// (isTSQLStartWord) treat them as statement starts. They are listed (not
+// only switched on) because utilityWordIntern holds them.
+var tsqlCursorFlowWords = [...]string{
+	"OPEN", "FETCH", "CLOSE", "DEALLOCATE", "BREAK", "CONTINUE", "GOTO",
+	"RESTORE", "RECONFIGURE", "SHUTDOWN", "ENABLE", "DISABLE",
+}
+
+// isTSQLCursorFlowWord reports whether word is one of tsqlCursorFlowWords.
+func isTSQLCursorFlowWord(word string) bool {
+	return slices.Contains(tsqlCursorFlowWords[:], word)
+}
+
+// isTSQLStartWord reports whether word begins a statement in the current
+// dialect's implicit-boundary rules: implicitStartWords anywhere, plus the
+// cursor and flow-control words in SQL Server.
+func (p *Parser) isTSQLStartWord(word string) bool {
+	return implicitStartWords[word] || (isTSQLCursorFlowWord(word) && p.IsSQLServer())
+}
+
 // implicitPolicy says where a statement kept verbatim may end without a ';'.
 type implicitPolicy uint8
 
 const (
 	// implicitNone: only ';', the end of input or a GO line end it.
 	implicitNone implicitPolicy = iota
-	// implicitLeader: a statement in implicitEndLeaders, which ends at the
+	// implicitLeader: a statement isImplicitEndLeader accepts, which ends at the
 	// next statement-starting word.
 	implicitLeader
 	// implicitDDL: a CREATE / ALTER / DROP of an object other than a
@@ -95,12 +130,28 @@ const (
 	// implicitLineSchema: CREATE SCHEMA outside SQL Server, like
 	// implicitLineDDL except that its schema elements belong to it.
 	implicitLineSchema
+	// implicitLineBody: outside SQL Server, a statement whose definition
+	// may hold another statement (PREPARE ... AS, DECLARE ... CURSOR FOR,
+	// CREATE FUNCTION / PROCEDURE / TRIGGER / EVENT / RULE / TASK / VIEW).
+	// It ends where that definition ends (see lineBodyEnd).
+	implicitLineBody
+	// implicitLineOptions: outside SQL Server, a statement of names and
+	// options that may span lines (LOAD DATA, CREATE of an object without
+	// a body, a routine after its quoted body). It ends like
+	// implicitLineDDL, and also at a statement word on the same line (see
+	// sameLineStatementAt).
+	implicitLineOptions
 )
 
-// tsqlRoutineObjects are the objects whose CREATE / ALTER body runs to the
-// end of the batch in T-SQL: a following statement belongs to the body.
-var tsqlRoutineObjects = map[string]bool{
-	"PROCEDURE": true, "PROC": true, "FUNCTION": true, "TRIGGER": true, "VIEW": true,
+// isTSQLRoutineObject reports whether w is an object whose CREATE / ALTER
+// body runs to the end of the batch in T-SQL: a following statement belongs
+// to the body.
+func isTSQLRoutineObject(w string) bool {
+	switch w {
+	case "PROCEDURE", "PROC", "FUNCTION", "TRIGGER", "VIEW":
+		return true
+	}
+	return false
 }
 
 // implicitEndPolicy returns the implicitPolicy of the statement starting at
@@ -124,7 +175,7 @@ func (p *Parser) implicitEndPolicy(start int) implicitPolicy {
 			obj += 2 // CREATE OR ALTER
 		}
 		switch w := p.utilityWord(obj); {
-		case tsqlRoutineObjects[w]:
+		case isTSQLRoutineObject(w):
 			return implicitNone
 		case w == "SCHEMA" && word == "CREATE":
 			return implicitSchema
@@ -133,7 +184,7 @@ func (p *Parser) implicitEndPolicy(start int) implicitPolicy {
 	case "GRANT", "REVOKE", "DENY":
 		return implicitGrant
 	}
-	if implicitEndLeaders[word] {
+	if isImplicitEndLeader(word) {
 		return implicitLeader
 	}
 	return implicitNone
@@ -150,25 +201,15 @@ func (p *Parser) implicitEndAt(i, start int, policy implicitPolicy, blk *blockSc
 	case implicitGrant:
 		return grantee && p.startsNewStatement(i, start)
 	case implicitLine:
-		if p.startsNewLineStatement(i, start) {
-			return true
-		}
-		// SET and USE take a value or a name and nothing that looks
-		// like a statement, so one also follows them on the same line.
-		switch p.utilityWord(start) {
-		case "SET", "USE":
-			// Not SET itself (MySQL's SET CHARACTER SET utf8) nor a
-			// transaction word (Oracle's SET TRANSACTION USE ROLLBACK
-			// SEGMENT s).
-			w := p.utilityWord(i)
-			_, statement := lineStatementWords[w]
-			return statement && w != "SET" && !p.startsLine(i) && p.startsNewStatementAnywhere(i)
-		}
-		return false
+		return p.startsNewLineStatement(i, start) ||
+			(!p.startsLine(i) && p.sameLineStatementAt(i, start))
 	case implicitLineGrant:
 		return grantee && p.startsNewLineStatement(i, start)
 	case implicitLineDDL:
 		return p.startsNewLineDDL(i, start, false)
+	case implicitLineOptions:
+		return p.startsNewLineDDL(i, start, false) ||
+			(!p.startsLine(i) && p.sameLineStatementAt(i, start))
 	case implicitLineSchema:
 		return p.startsNewLineDDL(i, start, true)
 	case implicitDDL:
@@ -187,20 +228,19 @@ func (p *Parser) implicitEndAt(i, start int, policy implicitPolicy, blk *blockSc
 	return false
 }
 
-// tsqlDDLObjects are the words after CREATE / ALTER / DROP that make it the
-// start of a new DDL statement inside the text of another one; any other
-// word (ALTER ROLE r DROP MEMBER u) continues the current statement.
-var tsqlDDLObjects = map[string]bool{
-	"TABLE": true, "VIEW": true, "INDEX": true, "PROCEDURE": true, "PROC": true,
-	"FUNCTION": true, "TRIGGER": true, "SCHEMA": true, "DATABASE": true,
-	"USER": true, "ROLE": true, "LOGIN": true, "TYPE": true, "SEQUENCE": true,
-	"SYNONYM": true, "STATISTICS": true, "UNIQUE": true, "CLUSTERED": true,
-	"NONCLUSTERED": true, "COLUMNSTORE": true, "OR": true, "PARTITION": true,
-	"ASSEMBLY": true, "CERTIFICATE": true, "CREDENTIAL": true, "FULLTEXT": true,
-	"XML": true, "SPATIAL": true, "DEFAULT": true, "RULE": true, "QUEUE": true,
-	"SERVICE": true, "EXTERNAL": true, "SECURITY": true, "MASTER": true,
-	"SYMMETRIC": true, "ASYMMETRIC": true, "APPLICATION": true, "EVENT": true,
-	"AGGREGATE": true,
+// isTSQLDDLObject reports whether obj, after CREATE / ALTER / DROP, makes
+// it the start of a new DDL statement inside the text of another one; any
+// other word (ALTER ROLE r DROP MEMBER u) continues the current statement.
+func isTSQLDDLObject(obj string) bool {
+	switch obj {
+	case "TABLE", "VIEW", "INDEX", "PROCEDURE", "PROC", "FUNCTION", "TRIGGER", "SCHEMA", "DATABASE",
+		"USER", "ROLE", "LOGIN", "TYPE", "SEQUENCE", "SYNONYM", "STATISTICS", "UNIQUE", "CLUSTERED",
+		"NONCLUSTERED", "COLUMNSTORE", "OR", "PARTITION", "ASSEMBLY", "CERTIFICATE", "CREDENTIAL",
+		"FULLTEXT", "XML", "SPATIAL", "DEFAULT", "RULE", "QUEUE", "SERVICE", "EXTERNAL", "SECURITY",
+		"MASTER", "SYMMETRIC", "ASYMMETRIC", "APPLICATION", "EVENT", "AGGREGATE":
+		return true
+	}
+	return false
 }
 
 // startsNewDDLStatement is startsNewStatement for the text of a T-SQL DDL
@@ -216,6 +256,9 @@ func (p *Parser) startsNewDDLStatement(i, start int, schema bool) bool {
 		return false
 	}
 	switch word := p.utilityWord(i); word {
+	case "ENABLE", "DISABLE":
+		// ALTER TABLE t DISABLE TRIGGER x is one statement.
+		return false
 	case "SET":
 		// ALTER DATABASE d SET RECOVERY SIMPLE: only a variable
 		// assignment certainly starts a statement.
@@ -225,7 +268,7 @@ func (p *Parser) startsNewDDLStatement(i, start int, schema bool) bool {
 		if schema && word == "CREATE" && (obj == "TABLE" || obj == "VIEW") {
 			return false
 		}
-		return tsqlDDLObjects[obj]
+		return isTSQLDDLObject(obj)
 	case "GRANT", "REVOKE", "DENY":
 		return !schema
 	}
@@ -239,8 +282,11 @@ func (p *Parser) startsNewStatement(i, start int) bool {
 	if i <= start {
 		return false
 	}
+	if p.isTSQLLabelAt(i) {
+		return p.startsStatementInContext(i, "LABEL")
+	}
 	word := p.utilityWord(i)
-	if word == "" || !implicitStartWords[word] {
+	if word == "" || !p.isTSQLStartWord(word) {
 		return false
 	}
 	return p.startsStatementInContext(i, word)
@@ -257,7 +303,38 @@ func (p *Parser) startsStatementInContext(i int, word string) bool {
 		// t.update, SET @x = select-like word: a name, not a keyword.
 		return false
 	}
-	switch p.utilityWord(i - 1) {
+	previous := p.utilityWord(i - 1)
+	switch word {
+	case "ENABLE", "DISABLE":
+		// ENABLE | DISABLE TRIGGER ...; elsewhere a name (a column called
+		// enable, ALTER TABLE t DISABLE CHANGE_TRACKING).
+		return p.utilityWord(i+1) == "TRIGGER"
+	case "RESTORE":
+		return isRestoreTarget(p.utilityWord(i + 1))
+	case "RECONFIGURE", "SHUTDOWN":
+		// A statement of its own only where one begins: these words are
+		// also names.
+		return p.startsLine(i) || p.tokens[i-1].Token.Type == models.TokenTypeSemicolon
+	case "OPEN", "FETCH", "CLOSE", "DEALLOCATE":
+		if !p.IsSQLServer() {
+			break
+		}
+		// Cursor declarations keep their SELECT verbatim. These words
+		// remain names where the query expects one, and FETCH after
+		// OFFSET ... ROWS belongs to the query's pagination clause.
+		if danglingWords[previous] || isTSQLCursorOperandOperator(prev.Token.Value) {
+			return false
+		}
+		switch previous {
+		case "SELECT", "DISTINCT", "ALL", "JOIN", "HAVING":
+			return false
+		case "ROW", "ROWS":
+			if word == "FETCH" && !p.isTSQLCursorFetchAt(i) {
+				return false
+			}
+		}
+	}
+	switch previous {
 	case "ALL", "DISTINCT":
 		// UNION ALL SELECT; NOCHECK CONSTRAINT ALL ends an ALTER TABLE.
 		if word == "SELECT" || word == "WITH" {
@@ -268,6 +345,11 @@ func (p *Parser) startsStatementInContext(i int, word string) bool {
 		// set-operation operands of a cursor query (... UNION [ALL]
 		// SELECT ...), and WITH GRANT OPTION: the word continues the
 		// statement.
+		return false
+	case "OR":
+		// CREATE OR REPLACE / OR ALTER: the word after OR is part of the
+		// CREATE header, never a MySQL-family REPLACE statement (nothing
+		// valid can end an expression with OR before a statement keyword).
 		return false
 	}
 	if word == "IF" {
@@ -305,11 +387,31 @@ func (p *Parser) startsStatementInContext(i int, word string) bool {
 	return true
 }
 
+// isRestoreTarget reports whether w is a word that follows T-SQL RESTORE.
+func isRestoreTarget(w string) bool {
+	switch w {
+	case "DATABASE", "LOG", "FILELISTONLY", "HEADERONLY", "LABELONLY", "REWINDONLY", "VERIFYONLY",
+		"MASTER", "SERVICE", "SYMMETRIC", "CERTIFICATE", "FILE", "FILEGROUP", "PAGE", "SNAPSHOT":
+		return true
+	}
+	return false
+}
+
+// isTSQLCursorOperandOperator reports whether op precedes an operand rather
+// than a new cursor statement in a query kept verbatim by DECLARE.
+func isTSQLCursorOperandOperator(op string) bool {
+	switch op {
+	case ",", "+", "-", "*", "/", "%", "<", ">", "<=", ">=", "<>", "!=", "&", "|", "^", "~", "||":
+		return true
+	}
+	return false
+}
+
 // markImplicitEnd records that the statement ending at token index end was
 // closed by the start of the next one, so that the next statement counts as
 // being at a statement boundary (see atStatementBoundary).
 func (p *Parser) markImplicitEnd(end int) {
-	p.implicitEnd = end + 1
+	p.implicitEnd = int32(end + 1)
 }
 
 // isTransactionStartAt reports whether the token at index i begins a
@@ -330,7 +432,7 @@ func (p *Parser) isTransactionStartAt(i int) bool {
 	case "START":
 		return m&txnStartTxn != 0 && p.utilityWord(i+1) == "TRANSACTION"
 	case "BEGIN":
-		return !p.beginIsBlock(p.utilityWord(i + 1))
+		return !p.beginIsBlock(p.utilityWord(i+1)) && !p.mariaDBBeginLabelAt(i)
 	}
 	return false
 }
@@ -345,41 +447,41 @@ func (p *Parser) startsLine(i int) bool {
 	return cur != 0 && p.tokens[i-1].End.Line < cur
 }
 
-// lineEndLeaders lists the utility statements outside SQL Server whose
-// arguments never hold a statement, so that a statement-starting word at
-// the start of a line follows them rather than belongs to them.
-// Statements with a nested query or body (PREPARE ... AS, DECLARE ... CURSOR
-// FOR, CREATE FUNCTION, LOAD DATA ... SET) run to the next ';'.
-var lineEndLeaders = map[string]bool{
-	"SET": true, "USE": true, "CALL": true, "COPY": true, "VACUUM": true,
-	"ANALYZE": true, "LOCK": true, "UNLOCK": true, "DO": true, "KILL": true,
-	"FLUSH": true, "OPTIMIZE": true, "CHECK": true, "REPAIR": true,
-	"CHECKSUM": true, "LISTEN": true, "NOTIFY": true, "UNLISTEN": true,
-	"DEALLOCATE": true, "RENAME": true, "REINDEX": true, "CLUSTER": true,
-	"CHECKPOINT": true, "DISCARD": true, "RESET": true, "XA": true,
-	"BACKUP": true, "PURGE": true, "UNDROP": true, "EXCHANGE": true,
-	"SYSTEM": true, "ATTACH": true, "DETACH": true, "HANDLER": true,
-	"INSTALL": true, "UNINSTALL": true, "COMMENT": true, "SHOW": true,
-	"TABLE": true, "EXISTS": true, "EXECUTE": true, "PUT": true, "GET": true,
-	"LIST": true, "REMOVE": true, "LS": true, "FLASHBACK": true,
+// isLineEndLeader reports whether word is one of the utility statements
+// outside SQL Server whose arguments never hold a statement, so that a statement-starting word at
+// the start of a line follows them rather than belongs to them (and one on
+// the same line, see sameLineStatementAt). Statements with a nested query
+// or body (PREPARE ... AS, DECLARE ... CURSOR FOR, CREATE FUNCTION) end
+// with it (see lineBodyEnd).
+func isLineEndLeader(word string) bool {
+	switch word {
+	case "SET", "USE", "CALL", "COPY", "VACUUM", "ANALYZE", "LOCK", "UNLOCK", "DO", "KILL", "FLUSH",
+		"OPTIMIZE", "CHECK", "REPAIR", "CHECKSUM", "LISTEN", "NOTIFY", "UNLISTEN", "DEALLOCATE",
+		"RENAME", "REINDEX", "CLUSTER", "CHECKPOINT", "DISCARD", "RESET", "XA", "BACKUP", "PURGE",
+		"UNDROP", "EXCHANGE", "SYSTEM", "ATTACH", "DETACH", "HANDLER", "INSTALL", "UNINSTALL",
+		"COMMENT", "SHOW", "TABLE", "EXISTS", "EXECUTE", "PUT", "GET", "LIST", "REMOVE", "LS",
+		"FLASHBACK", "FETCH", "MOVE", "CLOSE", "REASSIGN", "SECURITY", "IMPORT", "START", "STOP",
+		"CHANGE", "SHUTDOWN", "BINLOG", "CACHE", "RESTORE", "UNLOAD", "UNSET":
+		return true
+	}
+	return false
 }
 
-// lineClosedObjects lists the objects of CREATE / ALTER statements kept
-// verbatim whose definition holds no statement (unlike a function, view,
-// trigger, event, rule or task).
-var lineClosedObjects = map[string]bool{
-	"DATABASE": true, "EXTENSION": true, "TYPE": true, "DOMAIN": true,
-	"ROLE": true, "USER": true, "SEQUENCE": true, "SYNONYM": true,
-	"TABLESPACE": true, "COLLATION": true, "CONVERSION": true, "SERVER": true,
-	"PUBLICATION": true, "SUBSCRIPTION": true, "STAGE": true, "WAREHOUSE": true,
-	"TAG": true, "LOGIN": true, "DIRECTORY": true, "PROFILE": true,
-	"QUOTA": true, "SETTINGS": true, "NETWORK": true, "INTEGRATION": true,
-	"SHARE": true, "SECRET": true, "RESOURCE": true, "CATALOG": true,
-	"CONTEXT": true, "LIBRARY": true, "CERTIFICATE": true, "CREDENTIAL": true,
-	"FILE": true, "POLICY": true, "ROW": true, "STATISTICS": true,
-	"ACCESS": true, "TEXT": true, "FOREIGN": true, "NAMED": true,
-	"MASKING": true, "INDEX": true, "SESSION": true, "SYSTEM": true,
-	"ACCOUNT": true, "PLUGGABLE": true, "STREAM": true, "SCHEMA": true,
+// isLineClosedObject reports whether w is an object of the CREATE / ALTER
+// statements kept verbatim whose definition holds no statement (unlike a
+// function, view, trigger, event, rule or task).
+func isLineClosedObject(w string) bool {
+	switch w {
+	case "DATABASE", "EXTENSION", "TYPE", "DOMAIN", "ROLE", "USER", "SEQUENCE", "SYNONYM",
+		"TABLESPACE", "COLLATION", "CONVERSION", "SERVER", "PUBLICATION", "SUBSCRIPTION", "STAGE",
+		"WAREHOUSE", "TAG", "LOGIN", "DIRECTORY", "PROFILE", "QUOTA", "SETTINGS", "NETWORK",
+		"INTEGRATION", "SHARE", "SECRET", "RESOURCE", "CATALOG", "CONTEXT", "LIBRARY",
+		"CERTIFICATE", "CREDENTIAL", "FILE", "POLICY", "ROW", "STATISTICS", "ACCESS", "TEXT",
+		"FOREIGN", "NAMED", "MASKING", "INDEX", "SESSION", "SYSTEM", "ACCOUNT", "PLUGGABLE",
+		"STREAM", "SCHEMA", "STORAGE", "NOTIFICATION", "API":
+		return true
+	}
+	return false
 }
 
 // lineEndPolicy is implicitEndPolicy outside SQL Server.
@@ -389,61 +491,83 @@ func (p *Parser) lineEndPolicy(start int) implicitPolicy {
 		return implicitLineGrant
 	case "DROP":
 		return implicitLineDDL
+	case "LOAD":
+		// LOAD DATA ... [SET col = expr, ...]: SET belongs to it.
+		return implicitLineOptions
+	case "PREPARE":
+		return implicitLineBody
+	case "DECLARE":
+		if p.IsOracle() {
+			return implicitNone // a PL/SQL block
+		}
+		return implicitLineBody
 	case "CREATE", "ALTER":
+		if p.lineBodyPolicy(start) {
+			return implicitLineBody
+		}
 		obj := start + 1
 		if word == "CREATE" {
-			for n := 0; n < 6 && createModifierWords[p.utilityWord(obj)]; n++ {
+			for n := 0; n < 6 && isCreateModifierWord(p.utilityWord(obj)); n++ {
 				obj++
 			}
 		}
 		switch w := p.utilityWord(obj); {
 		case w == "SCHEMA" && word == "CREATE":
 			return implicitLineSchema
-		case lineClosedObjects[w]:
+		case isLineClosedObject(w):
+			if word == "CREATE" {
+				return implicitLineOptions
+			}
 			return implicitLineDDL
 		}
 		return implicitNone
 	default:
-		if lineEndLeaders[word] {
+		if isLineEndLeader(word) {
 			return implicitLine
 		}
 	}
 	return implicitNone
 }
 
-// lineStatementWords lists, per word, the dialects other than SQL Server in
-// which it begins a statement. Transaction words are decided by
-// isTransactionStartAt.
-var lineStatementWords = map[string]alterDialects{
-	"SELECT": dialectAll, "INSERT": dialectAll, "UPDATE": dialectAll,
-	"DELETE": dialectAll, "MERGE": dialectAll, "WITH": dialectAll,
-	"CREATE": dialectAll, "ALTER": dialectAll, "DROP": dialectAll,
-	"TRUNCATE": dialectAll, "VALUES": dialectAll, "EXPLAIN": dialectAll,
-	"SET": dialectAll, "GRANT": dialectAll, "REVOKE": dialectAll,
-	"CALL": dialectAll, "SHOW": dialectAll, "DESCRIBE": dialectAll,
-	"COMMENT": dialectAll, "PREPARE": dialectAll, "EXECUTE": dialectAll,
-	"DEALLOCATE": dialectAll, "DECLARE": dialectAll, "ANALYZE": dialectAll,
-	"USE":     dialectMySQLFamily | dialectSnowflake | dialectClickHouse | dialectBigQuery,
-	"TABLE":   txnPostgres | dialectMySQLFamily,
-	"COPY":    txnPostgres | dialectSnowflake,
-	"VACUUM":  txnPostgres | dialectSQLite,
-	"LOCK":    txnPostgres | dialectMySQLFamily | dialectOracle,
-	"UNLOCK":  dialectMySQLFamily,
-	"DO":      txnPostgres | dialectMySQLFamily,
-	"REFRESH": txnPostgres,
-	"REINDEX": txnPostgres | dialectSQLite, "CLUSTER": txnPostgres,
-	"CHECKPOINT": txnPostgres, "DISCARD": txnPostgres, "RESET": txnPostgres,
-	"LISTEN": txnPostgres, "NOTIFY": txnPostgres, "UNLISTEN": txnPostgres,
-	"REPLACE":  dialectMySQLFamily | dialectSQLite,
-	"PRAGMA":   dialectSQLite,
-	"ATTACH":   dialectSQLite | dialectClickHouse,
-	"DETACH":   dialectSQLite | dialectClickHouse,
-	"OPTIMIZE": dialectMySQLFamily | dialectClickHouse,
-	"KILL":     dialectMySQLFamily | dialectClickHouse,
-	"FLUSH":    dialectMySQLFamily, "RENAME": dialectMySQLFamily | dialectClickHouse,
-	"SYSTEM": dialectClickHouse, "UNDROP": dialectSnowflake,
-	"PUT": dialectSnowflake, "GET": dialectSnowflake, "LIST": dialectSnowflake,
-	"REMOVE": dialectSnowflake,
+// lineStatementDialects returns the dialects other than SQL Server in which
+// word begins a statement; ok is false when it begins none. Transaction
+// words are decided by isTransactionStartAt.
+func lineStatementDialects(word string) (m alterDialects, ok bool) {
+	switch word {
+	case "SELECT", "INSERT", "UPDATE", "DELETE", "MERGE", "WITH", "CREATE", "ALTER", "DROP",
+		"TRUNCATE", "VALUES", "EXPLAIN", "SET", "GRANT", "REVOKE", "CALL", "SHOW", "DESCRIBE",
+		"COMMENT", "PREPARE", "EXECUTE", "DEALLOCATE", "DECLARE", "ANALYZE":
+		return dialectAll, true
+	case "USE":
+		return dialectMySQLFamily | dialectSnowflake | dialectClickHouse | dialectBigQuery, true
+	case "TABLE", "DO":
+		return txnPostgres | dialectMySQLFamily, true
+	case "COPY":
+		return txnPostgres | dialectSnowflake, true
+	case "VACUUM", "REINDEX":
+		return txnPostgres | dialectSQLite, true
+	case "LOCK":
+		return txnPostgres | dialectMySQLFamily | dialectOracle, true
+	case "UNLOCK", "FLUSH":
+		return dialectMySQLFamily, true
+	case "REFRESH", "CLUSTER", "CHECKPOINT", "DISCARD", "RESET", "LISTEN", "NOTIFY", "UNLISTEN":
+		return txnPostgres, true
+	case "REPLACE":
+		return dialectMySQLFamily | dialectSQLite, true
+	case "PRAGMA":
+		return dialectSQLite, true
+	case "ATTACH", "DETACH":
+		return dialectSQLite | dialectClickHouse, true
+	case "OPTIMIZE", "KILL", "RENAME":
+		return dialectMySQLFamily | dialectClickHouse, true
+	case "SYSTEM":
+		return dialectClickHouse, true
+	case "UNDROP":
+		return dialectSnowflake | dialectClickHouse, true
+	case "PUT", "GET", "LIST", "REMOVE":
+		return dialectSnowflake, true
+	}
+	return 0, false
 }
 
 // startsNewLineStatement reports whether the token at index i, at the top
@@ -464,7 +588,7 @@ func (p *Parser) startsNewStatementAnywhere(i int) bool {
 	if word == "" {
 		return false
 	}
-	if m, ok := lineStatementWords[word]; ok {
+	if m, ok := lineStatementDialects(word); ok {
 		if m&p.alterMask() == 0 {
 			return false
 		}
@@ -486,31 +610,99 @@ func (p *Parser) startsNewStatementAnywhere(i int) bool {
 	return p.startsStatementInContext(i, word)
 }
 
-// lineDDLObjects are the words after CREATE / ALTER / DROP that make it the
-// start of a new statement inside the text of a DDL statement outside SQL
-// Server; any other word (ALTER DOMAIN d DROP CONSTRAINT c) continues it.
-var lineDDLObjects = map[string]bool{
-	"TABLE": true, "VIEW": true, "INDEX": true, "SCHEMA": true, "DATABASE": true,
-	"USER": true, "ROLE": true, "SEQUENCE": true, "TYPE": true, "FUNCTION": true,
-	"PROCEDURE": true, "TRIGGER": true, "EXTENSION": true, "MATERIALIZED": true,
-	"UNIQUE": true, "OR": true, "TEMP": true, "TEMPORARY": true, "DOMAIN": true,
-	"POLICY": true, "TABLESPACE": true, "WAREHOUSE": true, "STAGE": true,
-	"STREAM": true, "TASK": true, "PIPE": true, "EVENT": true, "SERVER": true,
-	"PUBLICATION": true, "SUBSCRIPTION": true, "UNLOGGED": true, "FOREIGN": true,
-	"EXTERNAL": true, "SYNONYM": true, "PACKAGE": true, "DICTIONARY": true,
-	"COLLATION": true, "AGGREGATE": true, "OPERATOR": true, "LOGIN": true,
+// sameLineStatementAt reports whether the word at token index i, on the
+// same line as the start of the utility statement that began at start
+// (policy implicitLine), begins another statement. These statements take
+// options, names and values, so a statement-starting word of the dialect
+// ends them unless the statement's own grammar uses it: SET (MySQL's SET
+// CHARACTER SET utf8, LOAD ... SET), TABLE (LOCK TABLE, OPTIMIZE TABLE),
+// a transaction word (Oracle's SET TRANSACTION USE ROLLBACK SEGMENT s),
+// VACUUM ANALYZE, DEALLOCATE PREPARE, LOCK ... SHARE UPDATE EXCLUSIVE
+// MODE, FLUSH TABLES WITH READ LOCK, Oracle's FLASHBACK TABLE t TO BEFORE
+// DROP, Snowflake's EXECUTE AS CALLER, BigQuery's GRANT TO (...), MySQL's
+// ANALYZE TABLE t {UPDATE |
+// DROP} HISTOGRAM and Oracle's ANALYZE ... DELETE STATISTICS. SHOW
+// (SHOW CREATE TABLE), ClickHouse's SYSTEM (SYSTEM DROP DNS CACHE) and XA
+// (XA COMMIT 'x') name statements in their grammar and end only at the
+// start of a line.
+func (p *Parser) sameLineStatementAt(i, start int) bool {
+	lead := p.utilityWord(start)
+	switch lead {
+	case "SHOW", "SYSTEM", "XA":
+		return false
+	}
+	w := p.utilityWord(i)
+	if _, ok := lineStatementDialects(w); !ok || w == "SET" || w == "TABLE" {
+		return false
+	}
+	switch w {
+	case "UPDATE", "DROP":
+		if p.utilityWord(i+1) == "HISTOGRAM" || p.utilityWord(i-1) == "SHARE" ||
+			p.utilityWord(i-1) == "BEFORE" {
+			return false
+		}
+	case "DELETE":
+		if n := p.utilityWord(i + 1); n == "STATISTICS" || n == "SYSTEM" {
+			return false
+		}
+	case "ANALYZE":
+		if lead == "VACUUM" {
+			return false
+		}
+	case "PREPARE":
+		if lead == "DEALLOCATE" {
+			return false
+		}
+	case "REPLACE":
+		if lead == "LOAD" {
+			return false // LOAD DATA INFILE 'f' REPLACE INTO TABLE t
+		}
+	case "WITH":
+		if p.utilityWord(i+1) == "CHECK" {
+			return false // CREATE POLICY ... WITH CHECK (cond)
+		}
+	case "EXECUTE":
+		if p.utilityWord(i+1) == "AS" {
+			return false // Snowflake CREATE PROCEDURE ... EXECUTE AS CALLER
+		}
+	case "GRANT":
+		if p.utilityWord(i+1) == "TO" {
+			return false // BigQuery CREATE ROW ACCESS POLICY ... GRANT TO (...)
+		}
+	case "LOCK":
+		if prev := p.utilityWord(i - 1); prev == "READ" || prev == "WRITE" {
+			return false
+		}
+	}
+	return p.startsNewStatementAnywhere(i)
 }
 
-// lineDDLEndWords are the words, besides CREATE / ALTER / DROP and the
-// transaction statements, that end a DDL statement kept verbatim outside
-// SQL Server. Words that are also options of such statements (SET, RESET,
-// RENAME, OWNER) are not among them.
-var lineDDLEndWords = map[string]bool{
-	"SELECT": true, "INSERT": true, "UPDATE": true, "DELETE": true,
-	"MERGE": true, "WITH": true, "TRUNCATE": true, "GRANT": true,
-	"REVOKE": true, "COMMENT": true, "CALL": true, "COPY": true,
-	"EXPLAIN": true, "SHOW": true, "USE": true, "VACUUM": true,
-	"ANALYZE": true,
+// isLineDDLObject reports whether obj, after CREATE / ALTER / DROP, makes
+// it the start of a new statement inside the text of a DDL statement outside
+// SQL Server; any other word (ALTER DOMAIN d DROP CONSTRAINT c) continues it.
+func isLineDDLObject(obj string) bool {
+	switch obj {
+	case "TABLE", "VIEW", "INDEX", "SCHEMA", "DATABASE", "USER", "ROLE", "SEQUENCE", "TYPE",
+		"FUNCTION", "PROCEDURE", "TRIGGER", "EXTENSION", "MATERIALIZED", "UNIQUE", "OR", "TEMP",
+		"TEMPORARY", "DOMAIN", "POLICY", "TABLESPACE", "WAREHOUSE", "STAGE", "STREAM", "TASK",
+		"PIPE", "EVENT", "SERVER", "PUBLICATION", "SUBSCRIPTION", "UNLOGGED", "FOREIGN", "EXTERNAL",
+		"SYNONYM", "PACKAGE", "DICTIONARY", "COLLATION", "AGGREGATE", "OPERATOR", "LOGIN":
+		return true
+	}
+	return false
+}
+
+// isLineDDLEndWord reports whether word is one of the words, besides CREATE
+// / ALTER / DROP and the transaction statements, that end a DDL statement
+// kept verbatim outside SQL Server. Words that are also options of such
+// statements (SET, RESET, RENAME, OWNER) are not among them.
+func isLineDDLEndWord(word string) bool {
+	switch word {
+	case "SELECT", "INSERT", "UPDATE", "DELETE", "MERGE", "WITH", "TRUNCATE", "GRANT", "REVOKE",
+		"COMMENT", "CALL", "COPY", "EXPLAIN", "SHOW", "USE", "VACUUM", "ANALYZE":
+		return true
+	}
+	return false
 }
 
 // startsNewLineDDL is startsNewLineStatement for the text of a DDL
@@ -529,11 +721,11 @@ func (p *Parser) startsNewLineDDL(i, start int, schema bool) bool {
 				return false
 			}
 		}
-		return lineDDLObjects[obj]
+		return isLineDDLObject(obj)
 	case "GRANT":
 		return !schema
 	default:
-		return lineDDLEndWords[word] || p.isTransactionStartAt(i)
+		return isLineDDLEndWord(word) || p.isTransactionStartAt(i)
 	}
 }
 
@@ -549,4 +741,28 @@ func (p *Parser) lineStatementEnd(i int) error {
 	}
 	p.seek(i)
 	return p.expectedError("semicolon or end of statement")
+}
+
+// isTSQLCursorFetchAt reports whether the FETCH at token index i is a SQL
+// Server cursor statement rather than the OFFSET ... FETCH {FIRST | NEXT}
+// row-limit clause. The clause always continues FIRST or NEXT with a row
+// count or ROW / ROWS; a cursor FETCH has another orientation (PRIOR, LAST,
+// ABSOLUTE, RELATIVE), a cursor name, or FROM / GLOBAL after NEXT or FIRST.
+func (p *Parser) isTSQLCursorFetchAt(i int) bool {
+	if !p.IsSQLServer() {
+		return false
+	}
+	switch p.utilityWord(i + 1) {
+	case "FIRST", "NEXT":
+		after := p.utilityWord(i + 2)
+		return after == "FROM" || after == "GLOBAL"
+	}
+	return true
+}
+
+// isFetchClauseStart reports whether the current token begins a
+// FETCH {FIRST | NEXT} row-limit clause, and not a T-SQL cursor FETCH
+// statement that follows the query without a semicolon.
+func (p *Parser) isFetchClauseStart() bool {
+	return p.isType(models.TokenTypeFetch) && !p.isTSQLCursorFetchAt(p.currentPos)
 }

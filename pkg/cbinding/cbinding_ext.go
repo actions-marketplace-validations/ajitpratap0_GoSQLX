@@ -28,7 +28,10 @@ import (
 	"fmt"
 	"io"
 	"strings"
+	"sync"
+	"sync/atomic"
 
+	"github.com/ajitpratap0/GoSQLX/internal/emptyinput"
 	goerrors "github.com/ajitpratap0/GoSQLX/pkg/errors"
 	"github.com/ajitpratap0/GoSQLX/pkg/gosqlx"
 	"github.com/ajitpratap0/GoSQLX/pkg/linter"
@@ -40,7 +43,7 @@ import (
 )
 
 // errCodeUnsupportedDialect is the "error_code" every export reports for a
-// dialect name that keywords.IsValidDialect rejects.
+// dialect name that keywords.ResolveDialect rejects.
 var errCodeUnsupportedDialect = string(goerrors.ErrCodeUnsupportedDialect)
 
 // errCodeInvalidOptions is the "error_code" gosqlx_lint reports for an
@@ -50,31 +53,41 @@ const errCodeInvalidOptions = "INVALID_OPTIONS"
 // defaultLintMaxLineLength mirrors the default of `gosqlx lint --max-length`.
 const defaultLintMaxLineLength = 100
 
-// unsupportedDialectError is the error dialectError returns, so callers can
+// unsupportedDialectError is the error resolveDialect returns, so callers can
 // tell an unknown dialect apart from a parse failure.
 type unsupportedDialectError struct{ dialect string }
 
 func (e *unsupportedDialectError) Error() string {
 	return fmt.Sprintf("unknown SQL dialect %q; valid dialects: %s",
-		e.dialect, strings.Join(keywords.DialectNames(), ", "))
+		e.dialect, strings.Join(keywords.DialectNames(), ", ")) +
+		fmt.Sprintf(" (aliases: %s)", strings.Join(keywords.DialectAliases(), ", "))
 }
 
-// dialectError returns nil when dialect is empty or a name accepted by
-// keywords.IsValidDialect, and otherwise an error naming the valid dialects in
-// the same words the CLI uses.
-func dialectError(dialect string) error {
-	if keywords.IsValidDialect(dialect) {
-		return nil
+// resolveDialect resolves dialect with keywords.ResolveDialect, so every name
+// the CLI accepts (any casing, plus the aliases of keywords.DialectAliases)
+// works here too. It returns the canonical dialect name, ""
+// for an empty name, or an *unsupportedDialectError naming the valid dialects.
+func resolveDialect(dialect string) (string, error) {
+	d, err := keywords.ResolveDialect(dialect)
+	if err != nil {
+		return "", &unsupportedDialectError{dialect: dialect}
 	}
-	return &unsupportedDialectError{dialect: dialect}
+	return string(d), nil
+}
+
+// dialectError returns nil when dialect is empty or a name the shared
+// resolver accepts, and otherwise an error naming the valid dialects in the
+// same words the CLI uses.
+func dialectError(dialect string) error {
+	_, err := resolveDialect(dialect)
+	return err
 }
 
 // errorCodeFor returns the "error_code" value for err: E4002 for an unknown
 // dialect, empty otherwise (parse errors keep reporting only the message and
 // position, exactly as the original exports always have).
 func errorCodeFor(err error) string {
-	var de *unsupportedDialectError
-	if errors.As(err, &de) {
+	if _, ok := errors.AsType[*unsupportedDialectError](err); ok {
 		return errCodeUnsupportedDialect
 	}
 	return ""
@@ -83,17 +96,31 @@ func errorCodeFor(err error) string {
 // parseFor parses sql with the given dialect. An empty dialect goes through
 // gosqlx.Parse, the path the original exports have always used.
 func parseFor(sql, dialect string) (*ast.AST, error) {
-	if err := dialectError(dialect); err != nil {
+	name, err := resolveDialect(dialect)
+	if err != nil {
 		return nil, err
 	}
-	if dialect == "" {
-		return gosqlx.Parse(sql)
+	d := keywords.SQLDialect(name)
+	var tree *ast.AST
+	if d == "" {
+		tree, err = gosqlx.Parse(sql)
+	} else {
+		tree, err = gosqlx.ParseWithDialect(sql, d)
 	}
-	return gosqlx.ParseWithDialect(sql, keywords.SQLDialect(dialect))
+	if err != nil && holdsNoStatements(sql, d) {
+		// Empty, whitespace-only, comment-only and lone-";" input is valid
+		// with zero statements on every surface.
+		return ast.NewAST(), nil
+	}
+	return tree, err
 }
 
 // parseResultFor builds the gosqlx_parse / gosqlx_parse_dialect result.
 func parseResultFor(sql, dialect string) ParseResult {
+	return parseResultInto(sql, dialect, nil)
+}
+
+func parseResultInto(sql, dialect string, dst []string) ParseResult {
 	tree, err := parseFor(sql, dialect)
 	if err != nil {
 		line, col := extractErrorPosition(err.Error())
@@ -106,7 +133,12 @@ func parseResultFor(sql, dialect string) ParseResult {
 		}
 	}
 
-	stmtTypes := make([]string, 0, len(tree.Statements))
+	defer ast.ReleaseAST(tree)
+
+	stmtTypes := dst
+	if stmtTypes == nil {
+		stmtTypes = make([]string, 0, len(tree.Statements))
+	}
 	for _, stmt := range tree.Statements {
 		if _, ok := stmt.(*ast.BatchSeparator); ok {
 			continue // a GO line is a client directive, not a statement
@@ -120,23 +152,59 @@ func parseResultFor(sql, dialect string) ParseResult {
 	}
 }
 
+// parseJSON encodes a parse result using pooled result and statement storage.
+func parseJSON(sql, dialect string) *C.char {
+	sc := getScratch()
+	defer putScratch(sc)
+	sc.parse = parseResultInto(sql, dialect, sc.stmtTypes[:0])
+	if sc.parse.Success {
+		sc.stmtTypes = sc.parse.StmtTypes[:0]
+	}
+	return sc.encode(&sc.parse)
+}
+
+func validateJSON(sql, dialect string) *C.char {
+	sc := getScratch()
+	defer putScratch(sc)
+	sc.valid = validationResultFor(sql, dialect)
+	return sc.encode(&sc.valid)
+}
+
+func formatJSON(sql, dialect string) *C.char {
+	sc := getScratch()
+	defer putScratch(sc)
+	sc.format = formatResultFor(sql, dialect)
+	return sc.encode(&sc.format)
+}
+
 // validateFor validates sql with the given dialect. An empty dialect goes
-// through gosqlx.Validate; otherwise the dialect-aware validation fast path is
-// used with the same empty-input rule and error wrapping as gosqlx.Validate.
+// through gosqlx.Validate; otherwise dialect-aware parser validation is used.
 func validateFor(sql, dialect string) error {
-	if err := dialectError(dialect); err != nil {
-		return err
+	name, derr := resolveDialect(dialect)
+	if derr != nil {
+		return derr
 	}
-	if dialect == "" {
-		return gosqlx.Validate(sql)
+	d := keywords.SQLDialect(name)
+	var err error
+	if d == "" {
+		err = gosqlx.Validate(sql)
+	} else if perr := parser.ValidateWithDialect(sql, d); perr != nil {
+		err = fmt.Errorf("%w: %w", gosqlx.ErrSyntax, perr)
 	}
-	if strings.TrimSpace(sql) == "" {
-		return fmt.Errorf("%w: empty input", gosqlx.ErrSyntax)
+	if err != nil && holdsNoStatements(sql, d) {
+		// Empty, whitespace-only and comment-only input has no statements to
+		// reject; `gosqlx validate` reports it as valid, so validation does too.
+		return nil
 	}
-	if err := parser.ValidateWithDialect(sql, keywords.SQLDialect(dialect)); err != nil {
-		return fmt.Errorf("%w: %w", gosqlx.ErrSyntax, err)
-	}
-	return nil
+	return err
+}
+
+// holdsNoStatements reports whether sql tokenizes to nothing but the
+// end-of-input marker and empty statements (empty, whitespace-only,
+// comment-only or lone-";" input). It is
+// only consulted after validation failed, so it adds no cost to valid input.
+func holdsNoStatements(sql string, dialect keywords.SQLDialect) bool {
+	return emptyinput.HoldsNoStatements(sql, dialect)
 }
 
 // validationResultFor builds the gosqlx_validate / gosqlx_validate_dialect result.
@@ -159,14 +227,19 @@ func validationResultFor(sql, dialect string) ValidationResult {
 // the dialect and renders dialect-specific constructs for it. Either way
 // comments and optimizer hints are preserved.
 func formatFor(sql, dialect string) (string, error) {
-	if err := dialectError(dialect); err != nil {
+	name, err := resolveDialect(dialect)
+	if err != nil {
 		return "", err
 	}
+	d := keywords.SQLDialect(name)
 	opts := gosqlx.DefaultFormatOptions()
-	if dialect == "" {
+	// Input with no statements needs no special case here: gosqlx.Format
+	// itself returns "" for blank input and comment-only input verbatim,
+	// the rule MCP and WASM share (#1051).
+	if d == "" {
 		return gosqlx.Format(sql, opts)
 	}
-	return gosqlx.FormatWithDialect(sql, opts, keywords.SQLDialect(dialect))
+	return gosqlx.FormatWithDialect(sql, opts, d)
 }
 
 // formatResultFor builds the gosqlx_format / gosqlx_format_dialect result.
@@ -182,23 +255,48 @@ func formatResultFor(sql, dialect string) FormatResult {
 	return FormatResult{Success: true, Formatted: formatted}
 }
 
+type extractTablesResult struct {
+	Tables []string `json:"tables"`
+}
+
+type extractColumnsResult struct {
+	Columns []string `json:"columns"`
+}
+
+type extractFunctionsResult struct {
+	Functions []string `json:"functions"`
+}
+
+type extractErrorResult struct {
+	Error     string `json:"error"`
+	ErrorCode string `json:"error_code,omitempty"`
+}
+
 // extractListFor builds the JSON object of the gosqlx_extract_{tables,columns,
 // functions}[_dialect] exports: {key: [...]} on success, {"error": ...} (plus
 // "error_code" for an unknown dialect) on failure.
-func extractListFor(sql, dialect, key string, extract func(*ast.AST) []string) map[string]interface{} {
+func extractListFor(sql, dialect, key string, extract func(*ast.AST) []string) any {
 	tree, err := parseFor(sql, dialect)
 	if err != nil {
-		out := map[string]interface{}{"error": err.Error()}
-		if code := errorCodeFor(err); code != "" {
-			out["error_code"] = code
-		}
-		return out
+		return extractErrorResult{Error: err.Error(), ErrorCode: errorCodeFor(err)}
 	}
+	defer ast.ReleaseAST(tree)
+
 	items := extract(tree)
 	if items == nil {
 		items = []string{}
 	}
-	return map[string]interface{}{key: items}
+	switch key {
+	case "tables":
+		return extractTablesResult{Tables: items}
+	case "columns":
+		return extractColumnsResult{Columns: items}
+	case "functions":
+		return extractFunctionsResult{Functions: items}
+	default:
+		// Unreachable: callers supply one of the three export keys above.
+		panic("unknown extract result key: " + key)
+	}
 }
 
 // metadataFor builds the gosqlx_extract_metadata[_dialect] result.
@@ -207,6 +305,7 @@ func metadataFor(sql, dialect string) MetadataResult {
 	if err != nil {
 		return MetadataResult{Error: err.Error(), ErrorCode: errorCodeFor(err)}
 	}
+	defer ast.ReleaseAST(tree)
 
 	metadata := gosqlx.ExtractMetadata(tree)
 
@@ -264,8 +363,10 @@ func metadataFor(sql, dialect string) MetadataResult {
 // pointer with gosqlx_free.
 //
 //export gosqlx_parse_dialect
-func gosqlx_parse_dialect(sql, dialect *C.char) *C.char {
-	return toJSON(parseResultFor(C.GoString(sql), C.GoString(dialect)))
+func gosqlx_parse_dialect(sql, dialect *C.char) (result *C.char) {
+	defer recoverExport(&result, panicSuccessJSON)
+	checkExportPanic("gosqlx_parse_dialect")
+	return parseJSON(C.GoString(sql), C.GoString(dialect))
 }
 
 // gosqlx_validate_dialect is gosqlx_validate with a SQL dialect. A NULL or
@@ -276,8 +377,10 @@ func gosqlx_parse_dialect(sql, dialect *C.char) *C.char {
 // pointer with gosqlx_free.
 //
 //export gosqlx_validate_dialect
-func gosqlx_validate_dialect(sql, dialect *C.char) *C.char {
-	return toJSON(validationResultFor(C.GoString(sql), C.GoString(dialect)))
+func gosqlx_validate_dialect(sql, dialect *C.char) (result *C.char) {
+	defer recoverExport(&result, panicValidationJSON)
+	checkExportPanic("gosqlx_validate_dialect")
+	return validateJSON(C.GoString(sql), C.GoString(dialect))
 }
 
 // gosqlx_format_dialect is gosqlx_format with a SQL dialect: the SQL is parsed
@@ -289,8 +392,10 @@ func gosqlx_validate_dialect(sql, dialect *C.char) *C.char {
 // pointer with gosqlx_free.
 //
 //export gosqlx_format_dialect
-func gosqlx_format_dialect(sql, dialect *C.char) *C.char {
-	return toJSON(formatResultFor(C.GoString(sql), C.GoString(dialect)))
+func gosqlx_format_dialect(sql, dialect *C.char) (result *C.char) {
+	defer recoverExport(&result, panicSuccessJSON)
+	checkExportPanic("gosqlx_format_dialect")
+	return formatJSON(C.GoString(sql), C.GoString(dialect))
 }
 
 // gosqlx_extract_tables_dialect is gosqlx_extract_tables with a SQL dialect.
@@ -301,7 +406,9 @@ func gosqlx_format_dialect(sql, dialect *C.char) *C.char {
 // pointer with gosqlx_free.
 //
 //export gosqlx_extract_tables_dialect
-func gosqlx_extract_tables_dialect(sql, dialect *C.char) *C.char {
+func gosqlx_extract_tables_dialect(sql, dialect *C.char) (result *C.char) {
+	defer recoverExport(&result, panicErrorJSON)
+	checkExportPanic("gosqlx_extract_tables_dialect")
 	return toJSON(extractListFor(C.GoString(sql), C.GoString(dialect), "tables", gosqlx.ExtractTables))
 }
 
@@ -313,7 +420,9 @@ func gosqlx_extract_tables_dialect(sql, dialect *C.char) *C.char {
 // pointer with gosqlx_free.
 //
 //export gosqlx_extract_columns_dialect
-func gosqlx_extract_columns_dialect(sql, dialect *C.char) *C.char {
+func gosqlx_extract_columns_dialect(sql, dialect *C.char) (result *C.char) {
+	defer recoverExport(&result, panicErrorJSON)
+	checkExportPanic("gosqlx_extract_columns_dialect")
 	return toJSON(extractListFor(C.GoString(sql), C.GoString(dialect), "columns", gosqlx.ExtractColumns))
 }
 
@@ -326,7 +435,9 @@ func gosqlx_extract_columns_dialect(sql, dialect *C.char) *C.char {
 // pointer with gosqlx_free.
 //
 //export gosqlx_extract_functions_dialect
-func gosqlx_extract_functions_dialect(sql, dialect *C.char) *C.char {
+func gosqlx_extract_functions_dialect(sql, dialect *C.char) (result *C.char) {
+	defer recoverExport(&result, panicErrorJSON)
+	checkExportPanic("gosqlx_extract_functions_dialect")
 	return toJSON(extractListFor(C.GoString(sql), C.GoString(dialect), "functions", gosqlx.ExtractFunctions))
 }
 
@@ -339,7 +450,9 @@ func gosqlx_extract_functions_dialect(sql, dialect *C.char) *C.char {
 // pointer with gosqlx_free.
 //
 //export gosqlx_extract_metadata_dialect
-func gosqlx_extract_metadata_dialect(sql, dialect *C.char) *C.char {
+func gosqlx_extract_metadata_dialect(sql, dialect *C.char) (result *C.char) {
+	defer recoverExport(&result, panicErrorJSON)
+	checkExportPanic("gosqlx_extract_metadata_dialect")
 	return toJSON(metadataFor(C.GoString(sql), C.GoString(dialect)))
 }
 
@@ -370,10 +483,20 @@ type LintViolationJSON struct {
 }
 
 // LintResult is the JSON result of gosqlx_lint.
+//
+// ErrorCount, WarningCount and InfoCount count Violations by severity.
+// ParseError is set when the SQL does not tokenize or parse. Passed is the
+// verdict of `gosqlx lint` (linter.FileResult.Fails): false for a parse error
+// or an error-severity violation; warnings and info do not fail.
 type LintResult struct {
 	Success        bool                `json:"success"`
 	ViolationCount int                 `json:"violation_count"`
 	Violations     []LintViolationJSON `json:"violations"`
+	ErrorCount     int                 `json:"error_count"`
+	WarningCount   int                 `json:"warning_count"`
+	InfoCount      int                 `json:"info_count"`
+	Passed         bool                `json:"passed"`
+	ParseError     string              `json:"parse_error,omitempty"`
 	Error          string              `json:"error,omitempty"`
 	ErrorCode      string              `json:"error_code,omitempty"`
 }
@@ -407,8 +530,46 @@ func newLinter(maxLineLength int, dialect string) *linter.Linter {
 	cfg := lintrules.DefaultCoreConfig()
 	cfg.MaxLineLength = maxLineLength
 	l := linter.New(lintrules.CoreRules(cfg)...)
-	if dialect != "" {
-		l.SetDialect(keywords.SQLDialect(dialect))
+	if d, err := resolveDialect(dialect); err == nil && d != "" {
+		l.SetDialect(keywords.SQLDialect(d))
+	}
+	return l
+}
+
+type lintKey struct {
+	maxLineLength int
+	dialect       string
+}
+
+const maxCachedLinters = 64
+
+var lintCache sync.Map
+var lintCacheLen atomic.Int32
+
+// cachedLinter shares immutable linters across goroutines under the invariant
+// documented at pkg/gosqlx/lint.go: defaultLinter: built-in rules are stateless
+// after construction and LintString keeps its Context, tokenizer, parser and AST
+// local. W6-05a (#928) made Context.Nodes safe for concurrent Check. D16 requires
+// that rules must not retain AST/token references after Check. Stored linters
+// are never mutated. The cap bounds retention because max_line_length can be
+// any positive int.
+func cachedLinter(maxLen int, dialect string) *linter.Linter {
+	key := lintKey{maxLineLength: maxLen, dialect: dialect}
+	if value, found := lintCache.Load(key); found {
+		if cached, ok := value.(*linter.Linter); ok {
+			return cached
+		}
+	}
+	l := newLinter(maxLen, dialect)
+	if lintCacheLen.Add(1) > maxCachedLinters {
+		lintCacheLen.Add(-1)
+		return l
+	}
+	if value, loaded := lintCache.LoadOrStore(key, l); loaded {
+		lintCacheLen.Add(-1)
+		if cached, ok := value.(*linter.Linter); ok {
+			return cached
+		}
 	}
 	return l
 }
@@ -428,7 +589,8 @@ func lintFor(sql, optionsJSON string) LintResult {
 	if err != nil {
 		return fail(err, errCodeInvalidOptions)
 	}
-	if err := dialectError(opts.Dialect); err != nil {
+	opts.Dialect, err = resolveDialect(opts.Dialect)
+	if err != nil {
 		return fail(err, errorCodeFor(err))
 	}
 	maxLen := defaultLintMaxLineLength
@@ -436,9 +598,16 @@ func lintFor(sql, optionsJSON string) LintResult {
 		maxLen = *opts.MaxLineLength
 	}
 
-	fileResult := newLinter(maxLen, opts.Dialect).LintString(sql, "<input>")
+	return lintResultFrom(cachedLinter(maxLen, opts.Dialect).LintString(sql, "<input>"))
+}
+
+func lintResultFrom(fileResult linter.FileResult) LintResult {
 	if fileResult.Error != nil {
-		return fail(fileResult.Error, "")
+		return LintResult{
+			Success:    false,
+			Violations: []LintViolationJSON{},
+			Error:      fileResult.Error.Error(),
+		}
 	}
 
 	violations := make([]LintViolationJSON, 0, len(fileResult.Violations))
@@ -454,11 +623,20 @@ func lintFor(sql, optionsJSON string) LintResult {
 			CanAutoFix: v.CanAutoFix,
 		})
 	}
-	return LintResult{
+	counts := linter.CountSeverities(fileResult.Violations)
+	res := LintResult{
 		Success:        true,
 		ViolationCount: len(violations),
 		Violations:     violations,
+		ErrorCount:     counts.Errors,
+		WarningCount:   counts.Warnings,
+		InfoCount:      counts.Infos,
+		Passed:         !fileResult.Fails(false),
 	}
+	if synErr := fileResult.SyntaxError(); synErr != nil {
+		res.ParseError = synErr.Error()
+	}
+	return res
 }
 
 // gosqlx_lint lints a SQL string with the rule set of the `gosqlx lint` CLI
@@ -470,18 +648,23 @@ func lintFor(sql, optionsJSON string) LintResult {
 //     "dialect" (a name from gosqlx_dialects) and "max_line_length" (positive
 //     integer, default 100). Unknown fields are rejected.
 //
-// The result is {"success": true, "violation_count": N, "violations": [...]}
+// The result is {"success": true, "violation_count": N, "violations": [...],
+// "error_count": E, "warning_count": W, "info_count": I, "passed": bool}
 // where each violation has rule, rule_name, severity, message, line, column,
 // suggestion and can_auto_fix. Invalid options return {"success": false,
 // "error": ..., "error_code": "INVALID_OPTIONS"}; an unknown dialect uses
 // error_code "E4002". SQL that does not parse is still linted: the text and
-// token rules run and no error is reported.
+// token rules run, "parse_error" holds the tokenizer or parser error and
+// "passed" is false. "passed" follows the `gosqlx lint` exit code: false for a
+// parse error or an error-severity violation; warnings and info do not fail.
 //
 // Returns a C string with the JSON result. The caller must free the returned
 // pointer with gosqlx_free.
 //
 //export gosqlx_lint
-func gosqlx_lint(sql, options_json *C.char) *C.char {
+func gosqlx_lint(sql, options_json *C.char) (result *C.char) {
+	defer recoverExport(&result, panicSuccessJSON)
+	checkExportPanic("gosqlx_lint")
 	return toJSON(lintFor(C.GoString(sql), C.GoString(options_json)))
 }
 
@@ -540,7 +723,9 @@ func securityScanFor(sql string) SecurityScanResult {
 // pointer with gosqlx_free.
 //
 //export gosqlx_security_scan
-func gosqlx_security_scan(sql *C.char) *C.char {
+func gosqlx_security_scan(sql *C.char) (result *C.char) {
+	defer recoverExport(&result, panicSuccessJSON)
+	checkExportPanic("gosqlx_security_scan")
 	return toJSON(securityScanFor(C.GoString(sql)))
 }
 
@@ -551,7 +736,7 @@ func gosqlx_security_scan(sql *C.char) *C.char {
 // TranspileResult is the JSON result of gosqlx_transpile.
 type TranspileResult struct {
 	Success   bool   `json:"success"`
-	SQL       string `json:"sql,omitempty"`
+	SQL       string `json:"sql"`
 	Error     string `json:"error,omitempty"`
 	ErrorCode string `json:"error_code,omitempty"`
 }
@@ -559,7 +744,8 @@ type TranspileResult struct {
 // transpileFor converts sql between two dialects with gosqlx.Transpile. Both
 // dialects are required and must be names from keywords.DialectNames.
 func transpileFor(sql, from, to string) TranspileResult {
-	for _, d := range [...]struct{ role, name string }{{"source", from}, {"target", to}} {
+	var resolved [2]string
+	for i, d := range [...]struct{ role, name string }{{"source", from}, {"target", to}} {
 		if d.name == "" {
 			return TranspileResult{
 				Error: fmt.Sprintf("%s dialect is required; valid dialects: %s",
@@ -567,11 +753,14 @@ func transpileFor(sql, from, to string) TranspileResult {
 				ErrorCode: errCodeUnsupportedDialect,
 			}
 		}
-		if err := dialectError(d.name); err != nil {
+		name, err := resolveDialect(d.name)
+		if err != nil {
 			return TranspileResult{Error: err.Error(), ErrorCode: errorCodeFor(err)}
 		}
+		resolved[i] = name
 	}
-	out, err := gosqlx.Transpile(sql, keywords.SQLDialect(from), keywords.SQLDialect(to))
+	src, dst := resolved[0], resolved[1]
+	out, err := gosqlx.Transpile(sql, keywords.SQLDialect(src), keywords.SQLDialect(dst))
 	if err != nil {
 		return TranspileResult{Error: err.Error()}
 	}
@@ -588,13 +777,17 @@ func transpileFor(sql, from, to string) TranspileResult {
 //   - to: the target dialect (a name from gosqlx_dialects; required).
 //
 // The result is {"success": true, "sql": "..."} or {"success": false,
-// "error": ...}; a missing or unknown dialect sets "error_code": "E4002".
+// "sql": "", "error": ...}; a missing or unknown dialect sets "error_code":
+// "E4002". Input with no statements (empty, whitespace, comments or only ";")
+// gives {"success": true, "sql": ""}, as gosqlx.Transpile does.
 //
 // Returns a C string with the JSON result. The caller must free the returned
 // pointer with gosqlx_free.
 //
 //export gosqlx_transpile
-func gosqlx_transpile(sql, from, to *C.char) *C.char {
+func gosqlx_transpile(sql, from, to *C.char) (result *C.char) {
+	defer recoverExport(&result, panicSuccessJSON)
+	checkExportPanic("gosqlx_transpile")
 	return toJSON(transpileFor(C.GoString(sql), C.GoString(from), C.GoString(to)))
 }
 
@@ -615,6 +808,8 @@ type DialectsResult struct {
 // pointer with gosqlx_free.
 //
 //export gosqlx_dialects
-func gosqlx_dialects() *C.char {
+func gosqlx_dialects() (result *C.char) {
+	defer recoverExport(&result, panicErrorJSON)
+	checkExportPanic("gosqlx_dialects")
 	return toJSON(DialectsResult{Dialects: keywords.DialectNames()})
 }

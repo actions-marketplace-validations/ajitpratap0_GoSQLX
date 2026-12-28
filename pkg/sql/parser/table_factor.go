@@ -25,6 +25,7 @@ import (
 
 	"github.com/ajitpratap0/GoSQLX/pkg/models"
 	"github.com/ajitpratap0/GoSQLX/pkg/sql/ast"
+	"github.com/ajitpratap0/GoSQLX/pkg/sql/dialect"
 )
 
 // tableModifiers returns ref.Modifiers, allocating it on first use.
@@ -58,22 +59,101 @@ func (p *Parser) parseTableOnly() bool {
 // table name (t@remote_db, t@lnk.example.com). The tokenizer yields the
 // "@name" part as a placeholder token.
 func (p *Parser) parseOracleDBLink(ref *ast.TableReference) {
-	if !p.IsOracle() || !p.isType(models.TokenTypePlaceholder) {
+	link, n := p.oracleDBLink()
+	if n == 0 {
 		return
+	}
+	p.advanceBy(n)
+	tableModifiers(ref).DBLink = link
+}
+
+// oracleDBLink returns the Oracle database link at the current token, without
+// its "@", and the number of tokens it spans: 0 when there is none.
+func (p *Parser) oracleDBLink() (link string, n int) {
+	if !p.isType(models.TokenTypePlaceholder) || !p.IsOracle() {
+		return "", 0
 	}
 	v := p.currentToken.Token.Value
 	if len(v) < 2 || v[0] != '@' {
-		return
+		return "", 0
 	}
-	link := v[1:]
-	p.advance()
+	link, n = v[1:], 1
 	// A dotted link name: @lnk.example.com
-	for p.isType(models.TokenTypePeriod) && p.peekToken().Token.Type == models.TokenTypeIdentifier {
-		p.advance() // Consume .
-		link += "." + p.currentToken.Token.Value
+	for p.tokenAt(n).Token.Type == models.TokenTypePeriod && p.tokenAt(n+1).Token.Type == models.TokenTypeIdentifier {
+		link += "." + p.tokenAt(n+1).Token.Value
+		n += 2
+	}
+	return link, n
+}
+
+// parseOracleCallLink consumes the Oracle database link between the name of a
+// function called in an expression and its arguments, pkg.f@remote_db(1), and
+// returns it without the "@". It returns "" with nothing consumed when the
+// current token starts no link or no argument list follows it. Oracle takes
+// the link only there: pkg.f(1)@remote_db is a syntax error (ORA-00923).
+func (p *Parser) parseOracleCallLink() string {
+	link, n := p.oracleDBLink()
+	if n == 0 || p.tokenAt(n).Token.Type != models.TokenTypeLParen {
+		return ""
+	}
+	if p.tokenAt(n+1).Token.Type == models.TokenTypePlus && p.tokenAt(n+2).Token.Type == models.TokenTypeRParen {
+		return "" // (+) is the outer-join marker of a column
+	}
+	p.advanceBy(n)
+	return link
+}
+
+// advanceBy consumes n tokens.
+func (p *Parser) advanceBy(n int) {
+	for range n {
 		p.advance()
 	}
-	tableModifiers(ref).DBLink = link
+}
+
+// parseQueryPartition parses the Oracle query partition clause of a
+// partitioned outer join, PARTITION BY (expr, ...) or PARTITION BY expr, which
+// follows a table reference (and its alias) before the outer join keywords.
+func (p *Parser) parseQueryPartition(ref *ast.TableReference) error {
+	if !p.isType(models.TokenTypePartition) || !p.dialectAllows(dialect.Oracle) ||
+		p.peekToken().Token.Type != models.TokenTypeBy {
+		return nil
+	}
+	p.advance() // Consume PARTITION
+	p.advance() // Consume BY
+	var exprs []ast.Expression
+	if p.isType(models.TokenTypeLParen) {
+		p.advance() // Consume (
+		for {
+			e, err := p.parseExpression()
+			if err != nil {
+				return err
+			}
+			exprs = append(exprs, e)
+			if !p.isType(models.TokenTypeComma) {
+				break
+			}
+			p.advance() // Consume ,
+		}
+		if !p.isType(models.TokenTypeRParen) {
+			return p.expectedError(") after PARTITION BY list")
+		}
+		p.advance() // Consume )
+	} else {
+		e, err := p.parseExpression()
+		if err != nil {
+			return err
+		}
+		exprs = append(exprs, e)
+	}
+	tableModifiers(ref).QueryPartition = exprs
+	return nil
+}
+
+// isForPathStart reports whether the current tokens are the SQL Server graph
+// FOR PATH table modifier.
+func (p *Parser) isForPathStart() bool {
+	return p.isType(models.TokenTypeFor) && p.dialectAllows(dialect.SQLServer) &&
+		equalsUpper(p.peekToken().Token.Value, "PATH")
 }
 
 // isForSystemTimeStart reports whether the current token starts a
@@ -84,7 +164,7 @@ func (p *Parser) isForSystemTimeStart() bool {
 
 // isForSystemTimeStartAt is isForSystemTimeStart past its inline screen (it starts with FOR).
 func (p *Parser) isForSystemTimeStartAt() bool {
-	return (p.IsMariaDB() || p.IsSQLServer()) && p.isType(models.TokenTypeFor) &&
+	return (p.IsMariaDB() || p.IsSQLServer() || p.IsBigQuery()) && p.isType(models.TokenTypeFor) &&
 		strings.EqualFold(p.peekToken().Token.Value, "SYSTEM_TIME")
 }
 
@@ -185,10 +265,7 @@ func (p *Parser) isTableSampleStart() bool {
 
 // isTableSampleStartAt is isTableSampleStart past its inline screen (a matching word is at least as long as SAMPLE).
 func (p *Parser) isTableSampleStartAt() bool {
-	if !p.isSampleKeyword() {
-		return false
-	}
-	return !(p.IsClickHouse() && p.peekToken().Token.Type == models.TokenTypeNumber)
+	return p.isSampleKeyword() && !(p.IsClickHouse() && p.peekToken().Token.Type == models.TokenTypeNumber)
 }
 
 // parseTableSample parses a row-sampling clause; the current token is SAMPLE
@@ -281,6 +358,17 @@ func (p *Parser) atTableRefEnd() bool {
 // SYSTEM_TIME, Snowflake time travel, SAMPLE / TABLESAMPLE and Oracle
 // flashback.
 func (p *Parser) parseTableModifiersBeforeAlias(ref *ast.TableReference) error {
+	// PostgreSQL descendant marker: FROM parent * (the table and its
+	// inheritance children).
+	if p.isType(models.TokenTypeMul) && ref.Name != "" && ref.TableFunc == nil && p.dialectAllows(dialect.PostgreSQL) {
+		p.advance() // Consume *
+		tableModifiers(ref).InheritStar = true
+	}
+	if p.isForPathStart() {
+		p.advance() // Consume FOR
+		p.advance() // Consume PATH
+		tableModifiers(ref).ForPath = true
+	}
 	if p.isOpenJSONSchemaStart(ref) {
 		cols, err := p.parseOpenJSONSchema()
 		if err != nil {
@@ -362,23 +450,47 @@ func (p *Parser) parseTableModifiersBeforeAlias(ref *ast.TableReference) error {
 // alias itself: index hints, SQLite INDEXED BY / NOT INDEXED, Oracle
 // flashback, FOR SYSTEM_TIME.
 func (p *Parser) isTableModifierAfterAliasStart() bool {
-	return p.isIndexHintStart() || p.isSQLiteIndexedStart() || p.isOracleFlashbackStart()
+	return (p.IsClickHouse() && p.isUnquotedWord("FINAL")) || p.isIndexHintStart() || p.isSQLiteIndexedStart() || p.isOracleFlashbackStart()
 }
 
 // parseTableModifiersAfterAlias parses the table modifiers that follow the
 // alias: TABLESAMPLE, ClickHouse FINAL, MySQL index hints, SQLite INDEXED BY
 // / NOT INDEXED and SQL Server bare table hints t (NOLOCK).
 func (p *Parser) parseTableModifiersAfterAlias(ref *ast.TableReference) error {
+	if err := p.parseQueryPartition(ref); err != nil {
+		return err
+	}
+	if p.isForPathStart() {
+		p.advance() // Consume FOR
+		p.advance() // Consume PATH
+		tableModifiers(ref).ForPath = true
+	}
+	if p.isBigQueryWithOffset(ref) {
+		if err := p.parseBigQueryWithOffset(ref); err != nil {
+			return err
+		}
+	}
+	if p.IsClickHouse() && p.isUnquotedWord("FINAL") {
+		ref.Final = true
+		p.advance()
+		if p.isUnquotedWord("FINAL") {
+			return p.expectedError("a single FINAL modifier")
+		}
+	}
+	// ClickHouse SAMPLE k [OFFSET m] of this table expression.
+	if p.IsClickHouse() && p.isUnquotedWord("SAMPLE") && p.peekToken().Token.Type == models.TokenTypeNumber {
+		sample, err := p.parseSampleClause()
+		if err != nil {
+			return err
+		}
+		tableModifiers(ref).Sample = sample
+	}
 	if !hasTableSample(ref) && p.isTableSampleStart() {
 		sample, err := p.parseTableSample()
 		if err != nil {
 			return err
 		}
 		tableModifiers(ref).TableSample = sample
-	}
-	if p.IsClickHouse() && p.isTokenMatch("FINAL") {
-		ref.Final = true
-		p.advance() // Consume FINAL
 	}
 	for p.isIndexHintStart() {
 		hint, err := p.parseIndexHint()
@@ -408,6 +520,7 @@ func (p *Parser) parseTableModifiersAfterAlias(ref *ast.TableReference) error {
 		}
 	}
 	if p.isBareTableHintListStart() && len(ref.TableHints) == 0 {
+		tableModifiers(ref).HintsNoWith = true
 		p.advance() // Consume (
 		for {
 			ref.TableHints = append(ref.TableHints, strings.ToUpper(p.currentToken.Token.Value))
@@ -701,16 +814,12 @@ func (p *Parser) parseTableHintArgs() (string, error) {
 }
 
 // acceptsTableFunctionCall reports whether a "(" after a FROM / JOIN table
-// name starts a table-valued function call. Every named dialect has them
-// (PostgreSQL unnest, SQL Server STRING_SPLIT / OPENJSON, SQLite json_each,
-// Oracle TABLE(...), MySQL JSON_TABLE, ClickHouse numbers, Snowflake
-// FLATTEN); the generic dialect keeps the narrower historical gate.
+// name starts a table-valued function call. Every dialect accepts the shape
+// (see Capabilities.SupportsTableFunction): named dialects have their own
+// function families, and the shape is standard SQL (SQL:2003 TABLE(...)),
+// which the generic dialect parses too.
 func (p *Parser) acceptsTableFunctionCall() bool {
-	if p.supportsTableFunction() {
-		return true
-	}
-	return p.IsSQLServer() || p.IsSQLite() || p.IsOracle() || p.IsMySQL() || p.IsMariaDB() ||
-		p.IsRedshift()
+	return p.Capabilities().SupportsTableFunction
 }
 
 // isCTENameStart reports whether the current token can name a CTE: any
@@ -760,6 +869,13 @@ func (p *Parser) parseCTESearchCycle(cte *ast.CommonTableExpr) error {
 			return err
 		}
 		cycle.Columns = cols
+		if p.isTokenMatch("RESTRICT") && p.dialectAllows(dialect.MariaDB) {
+			// MariaDB: CYCLE col [, col ...] RESTRICT (no other engine has it)
+			p.advance() // Consume RESTRICT
+			cycle.Restrict = true
+			cte.Cycle = cycle
+			return nil
+		}
 		set, err := p.parseCTEClauseSet()
 		if err != nil {
 			return err
@@ -909,6 +1025,9 @@ func (p *Parser) parsePivotInSpecial(clause *ast.PivotClause) (bool, error) {
 		return false, p.expectedError(") to close PIVOT IN list")
 	}
 	p.advance() // close IN list )
+	if err := p.parsePivotDefault(clause); err != nil {
+		return false, err
+	}
 	if !p.isType(models.TokenTypeRParen) {
 		return false, p.expectedError(") to close PIVOT clause")
 	}

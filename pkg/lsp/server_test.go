@@ -26,6 +26,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ajitpratap0/GoSQLX/internal/leakcheck"
 	"github.com/ajitpratap0/GoSQLX/pkg/gosqlx"
 )
 
@@ -184,6 +185,7 @@ func TestHandler_Shutdown(t *testing.T) {
 	if result == nil {
 		t.Fatal("expected shutdown result")
 	}
+	leakcheck.Check(t)
 }
 
 func TestHandler_DidOpen(t *testing.T) {
@@ -383,7 +385,7 @@ func TestPositionToOffset(t *testing.T) {
 	}
 
 	for _, tt := range tests {
-		offset := positionToOffset(lines, tt.pos)
+		offset := positionToOffset(lines, tt.pos, false)
 		if offset != tt.expected {
 			t.Errorf("positionToOffset(%v) = %d, want %d", tt.pos, offset, tt.expected)
 		}

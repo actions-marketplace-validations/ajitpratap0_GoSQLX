@@ -15,9 +15,11 @@
 package keywords
 
 import (
+	"fmt"
 	"strings"
 
 	"github.com/ajitpratap0/GoSQLX/pkg/models"
+	sqldialect "github.com/ajitpratap0/GoSQLX/pkg/sql/dialect"
 )
 
 // SQLDialect represents different SQL database dialects.
@@ -131,6 +133,69 @@ func IsValidDialect(name string) bool {
 	return false
 }
 
+// DialectAliases returns the accepted alternative dialect names, sorted, e.g.
+// "ansi", "bq", "ch", "mssql", "pg", "pl/sql", "plsql", "postgres". The table lives
+// in pkg/sql/dialect (dialect.AliasNames), the only alias table.
+func DialectAliases() []string {
+	return sqldialect.AliasNames()
+}
+
+// DialectAliasTarget returns the canonical dialect an alias such as "pg" or
+// "mssql" stands for, and false when name is not an alias. Matching is
+// case-insensitive.
+func DialectAliasTarget(name string) (SQLDialect, bool) {
+	d, ok := sqldialect.AliasOf(name)
+	if !ok {
+		return "", false
+	}
+	return SQLDialect(d.String()), true
+}
+
+// UnknownDialectError is returned by ResolveDialect for a name that is neither
+// a canonical dialect nor an alias.
+type UnknownDialectError struct {
+	// Name is the dialect name as given by the caller.
+	Name string
+}
+
+// Error lists the valid dialect names and aliases.
+func (e *UnknownDialectError) Error() string {
+	return fmt.Sprintf("unknown SQL dialect %q; valid dialects: %s (aliases: %s)",
+		e.Name, strings.Join(DialectNames(), ", "), strings.Join(DialectAliases(), ", "))
+}
+
+// ResolveDialect is the one canonical dialect-name resolver for every surface
+// (CLI, WASM, C/Python bindings, MCP, LSP). Matching is case-insensitive and
+// surrounding whitespace is ignored; the aliases of DialectAliases (postgres,
+// pg, mssql, tsql, sql-server, sql_server, sqlite3, plsql, pl/sql, ch, bq,
+// ansi, standard) resolve to their canonical dialects. An empty name
+// resolves to "" (use the default dialect) without error. Any other name
+// returns a *UnknownDialectError.
+//
+// Example:
+//
+//	d, _ := keywords.ResolveDialect("MSSQL") // keywords.DialectSQLServer
+func ResolveDialect(name string) (SQLDialect, error) {
+	// A canonical name as written (the common case: callers pass the
+	// Dialect* constants) resolves to itself. No canonical name is also an
+	// alias (TestResolveDialectCanonicalFastPath), so this is the answer the
+	// lookup below gives, without folding the name and probing the aliases.
+	if name != "" && IsValidDialect(name) {
+		return SQLDialect(name), nil
+	}
+	n := strings.ToLower(strings.TrimSpace(name))
+	if n == "" {
+		return "", nil
+	}
+	if d, ok := DialectAliasTarget(n); ok {
+		return d, nil
+	}
+	if IsValidDialect(n) {
+		return SQLDialect(n), nil
+	}
+	return "", &UnknownDialectError{Name: name}
+}
+
 // AllDialects returns all supported SQL dialect identifiers.
 // This includes both fully implemented dialects (with dialect-specific keywords)
 // and placeholder dialects that currently use only the base keyword set.
@@ -195,6 +260,7 @@ func (k *Keywords) GetCompoundKeywords() KeywordCategory {
 }
 
 // IsCompoundKeywordStart checks if a word can start a compound keyword.
+// Pure-ASCII words up to 64 bytes are looked up without allocating.
 // This is useful during tokenization to determine if lookahead is needed
 // to recognize multi-word keywords.
 //
@@ -205,7 +271,8 @@ func (k *Keywords) GetCompoundKeywords() KeywordCategory {
 //	kw.IsCompoundKeywordStart("SELECT") // false - not a compound keyword start
 func (k *Keywords) IsCompoundKeywordStart(word string) bool {
 	if k.ignoreCase {
-		word = strings.ToUpper(word)
+		v, _ := lookupFold(k.compoundKeywordStarts, word)
+		return v
 	}
 	return k.compoundKeywordStarts[word]
 }

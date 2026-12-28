@@ -26,14 +26,17 @@ import "bytes"
 // SelectStatement as the parser does for A UNION B ORDER BY x (where the
 // clause is stored on the last SELECT).
 type QueryTail struct {
-	OrderBy    []OrderByExpression
-	Limit      *int
-	LimitExpr  Expression
-	LimitAll   bool
-	Offset     *int
-	OffsetExpr Expression
-	OffsetRows bool
-	Fetch      *FetchClause
+	OrderBy       []OrderByExpression
+	Limit         *int
+	LimitExpr     Expression
+	LimitAll      bool
+	LimitWithTies bool
+	Offset        *int
+	OffsetExpr    Expression
+	OffsetRows    bool
+	LimitComma    bool
+	OffsetFirst   bool
+	Fetch         *FetchClause
 }
 
 // Select returns a SelectStatement that holds only the clauses of t, so the
@@ -43,8 +46,8 @@ func (t *QueryTail) Select() *SelectStatement {
 		return nil
 	}
 	s := &SelectStatement{OrderBy: t.OrderBy, Limit: t.Limit, Offset: t.Offset, Fetch: t.Fetch}
-	if t.LimitExpr != nil || t.LimitAll || t.OffsetExpr != nil || t.OffsetRows {
-		s.Extras = &SelectExtras{LimitExpr: t.LimitExpr, LimitAll: t.LimitAll, OffsetExpr: t.OffsetExpr, OffsetRows: t.OffsetRows}
+	if t.LimitExpr != nil || t.LimitAll || t.LimitWithTies || t.OffsetExpr != nil || t.OffsetRows || t.LimitComma || t.OffsetFirst {
+		s.Extras = &SelectExtras{LimitExpr: t.LimitExpr, LimitAll: t.LimitAll, LimitWithTies: t.LimitWithTies, OffsetExpr: t.OffsetExpr, OffsetRows: t.OffsetRows, LimitComma: t.LimitComma, OffsetFirst: t.OffsetFirst}
 	}
 	return s
 }
@@ -53,14 +56,17 @@ func (t *QueryTail) Select() *SelectStatement {
 // from s: the parser reads them into a scratch SelectStatement first.
 func QueryTailFrom(s *SelectStatement) *QueryTail {
 	return &QueryTail{
-		OrderBy:    s.OrderBy,
-		Limit:      s.Limit,
-		LimitExpr:  s.DialectExtras().LimitExpr,
-		LimitAll:   s.DialectExtras().LimitAll,
-		Offset:     s.Offset,
-		OffsetExpr: s.DialectExtras().OffsetExpr,
-		OffsetRows: s.DialectExtras().OffsetRows,
-		Fetch:      s.Fetch,
+		OrderBy:       s.OrderBy,
+		Limit:         s.Limit,
+		LimitExpr:     s.extrasRO().LimitExpr,
+		LimitAll:      s.extrasRO().LimitAll,
+		LimitWithTies: s.extrasRO().LimitWithTies,
+		Offset:        s.Offset,
+		OffsetExpr:    s.extrasRO().OffsetExpr,
+		OffsetRows:    s.extrasRO().OffsetRows,
+		LimitComma:    s.extrasRO().LimitComma,
+		OffsetFirst:   s.extrasRO().OffsetFirst,
+		Fetch:         s.Fetch,
 	}
 }
 
@@ -114,4 +120,7 @@ func (t *QueryTail) release(mode releaseMode) {
 	}
 	releaseExpression(t.LimitExpr, mode)
 	releaseExpression(t.OffsetExpr, mode)
+	if t.Fetch != nil {
+		releaseExpression(t.Fetch.FetchExpr, mode)
+	}
 }

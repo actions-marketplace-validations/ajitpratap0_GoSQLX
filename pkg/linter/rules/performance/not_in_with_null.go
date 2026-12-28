@@ -57,7 +57,7 @@ func (v *notInVisitor) Visit(node ast.Node) (ast.Visitor, error) {
 			RuleName:   v.rule.Name(),
 			Severity:   v.rule.Severity(),
 			Message:    "NOT IN (subquery) returns empty result if the subquery contains any NULL value",
-			Location:   inExpr.Pos,
+			Location:   linter.FirstLocation(inExpr.Pos),
 			Suggestion: "Use NOT EXISTS (...) instead, which handles NULLs correctly",
 		})
 	}
@@ -71,8 +71,8 @@ func (r *NotInWithNullRule) Check(ctx *linter.Context) ([]linter.Violation, erro
 	}
 	var violations []linter.Violation
 	v := &notInVisitor{rule: r, violations: &violations}
-	for _, stmt := range ctx.AST.Statements {
-		if err := ast.Walk(v, stmt); err != nil {
+	for _, node := range ctx.Nodes() {
+		if _, err := v.Visit(node); err != nil {
 			return nil, err
 		}
 	}

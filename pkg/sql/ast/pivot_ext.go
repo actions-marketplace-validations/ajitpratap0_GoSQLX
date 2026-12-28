@@ -21,6 +21,8 @@ import "strings"
 //	Oracle:    PIVOT XML (SUM(c) FOR a IN (ANY))
 //	Snowflake: PIVOT (AVG(a) FOR q IN (ANY ORDER BY q)), IN (SELECT ...)
 type PivotExtensions struct {
+	// DefaultOnNull replaces NULL pivot results in Snowflake.
+	DefaultOnNull Expression
 	// XML is the Oracle PIVOT XML form.
 	XML bool
 	// InAny is IN (ANY [ORDER BY ...]) in place of a value list.
@@ -39,6 +41,9 @@ type PivotExtensions struct {
 }
 
 func (e *PivotExtensions) pivotExtensionChildren(nodes []Node) []Node {
+	if e.DefaultOnNull != nil {
+		nodes = append(nodes, e.DefaultOnNull)
+	}
 	for i := range e.InAnyOrderBy {
 		nodes = append(nodes, &e.InAnyOrderBy[i])
 	}
@@ -77,7 +82,7 @@ func UnpivotSQL(u *UnpivotClause, kw func(string) string) string {
 }
 
 // TableRefSourceAliasSQL returns " alias" for the alias of the table that a
-// PIVOT / UNPIVOT applies to, or "".
+// PIVOT / UNPIVOT / MATCH_RECOGNIZE applies to, or "".
 func TableRefSourceAliasSQL(t *TableReference) string {
 	return TableRefSourceAliasSQLWith(t, nil)
 }
@@ -104,6 +109,9 @@ func tableRefSourceAlias(t *TableReference) (string, NameQuote) {
 	}
 	if t.Unpivot != nil {
 		return t.Unpivot.SourceAlias, t.Unpivot.SourceAliasQuote
+	}
+	if t.MatchRecognize != nil {
+		return t.MatchRecognize.SourceAlias, t.MatchRecognize.SourceAliasQuote
 	}
 	return "", 0
 }
@@ -153,7 +161,15 @@ func writePivot(w textWriter, p *PivotClause, kw func(string) string) {
 	default:
 		writePivotItemList(w, p.InValues)
 	}
-	w.WriteString("))")
+	w.WriteByte(')')
+	if p.DefaultOnNull != nil {
+		w.WriteByte(' ')
+		w.WriteString(kw("DEFAULT ON NULL"))
+		w.WriteString(" (")
+		w.WriteString(exprSQL(p.DefaultOnNull))
+		w.WriteByte(')')
+	}
+	w.WriteByte(')')
 }
 
 func writePivotAggregateAlias(w textWriter, alias string, kw func(string) string) {
@@ -233,6 +249,7 @@ func pivotTupleLen(s string) int {
 // releasePivotExtensions releases dynamic IN-list expressions. Aggregate
 // expressions are owned by AggregateFunction and ExtraAggregates.
 func releasePivotExtensions(p *PivotClause, mode releaseMode) {
+	releaseExpression(p.DefaultOnNull, mode)
 	for i := range p.InAnyOrderBy {
 		releaseExpression(p.InAnyOrderBy[i].Expression, mode)
 	}

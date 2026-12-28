@@ -16,10 +16,12 @@ package output
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 
 	goerrors "github.com/ajitpratap0/GoSQLX/pkg/errors"
+	"github.com/ajitpratap0/GoSQLX/pkg/gosqlx"
 	"github.com/ajitpratap0/GoSQLX/pkg/sql/ast"
 )
 
@@ -41,7 +43,25 @@ type JSONValidationOutput struct {
 	Status  string                `json:"status"`
 	Results JSONValidationResults `json:"results"`
 	Errors  []JSONValidationError `json:"errors,omitempty"`
-	Stats   *JSONValidationStats  `json:"stats,omitempty"`
+	// UncheckedStatements reports procedural code that was accepted but kept
+	// as verbatim text, so its syntax was not fully checked.
+	UncheckedStatements JSONUncheckedStatements `json:"unchecked_statements"`
+	Stats               *JSONValidationStats    `json:"stats,omitempty"`
+}
+
+// JSONUncheckedStatements counts and locates the statements that were
+// accepted without being fully checked.
+type JSONUncheckedStatements struct {
+	Count      int                  `json:"count"`
+	Statements []JSONUncheckedEntry `json:"statements"`
+}
+
+// JSONUncheckedEntry is one statement that was not fully checked.
+type JSONUncheckedEntry struct {
+	File   string `json:"file"`
+	Line   int    `json:"line"`
+	Column int    `json:"column"`
+	Kind   string `json:"kind"`
 }
 
 // JSONInputInfo contains information about the input.
@@ -83,11 +103,13 @@ type JSONValidationResults struct {
 //   - Message: Error message text
 //   - Code: Error code (e.g., "E1001") if available
 //   - Type: Error category ("tokenization", "parsing", "syntax", "io")
+//   - Position: Line and column of the error (1-based) when the error carries one
 type JSONValidationError struct {
-	File    string `json:"file"`
-	Message string `json:"message"`
-	Code    string `json:"code,omitempty"`
-	Type    string `json:"type"` // "tokenization", "parsing", "syntax", "io"
+	File     string        `json:"file"`
+	Message  string        `json:"message"`
+	Code     string        `json:"code,omitempty"`
+	Type     string        `json:"type"` // "tokenization", "parsing", "syntax", "io"
+	Position *JSONPosition `json:"position,omitempty"`
 }
 
 // JSONValidationStats contains performance statistics.
@@ -169,9 +191,9 @@ type JSONASTRepresentation struct {
 //   - Details: Type-specific details (columns, tables, clauses)
 //   - Position: Source position (optional)
 type JSONStatement struct {
-	Type     string                 `json:"type"`
-	Details  map[string]interface{} `json:"details,omitempty"`
-	Position *JSONPosition          `json:"position,omitempty"`
+	Type     string         `json:"type"`
+	Details  map[string]any `json:"details,omitempty"`
+	Position *JSONPosition  `json:"position,omitempty"`
 }
 
 // JSONToken represents a single token.
@@ -278,21 +300,36 @@ func FormatValidationJSON(result *ValidationResult, inputFiles []string, include
 			ValidFiles:   result.ValidFiles,
 			InvalidFiles: result.InvalidFiles,
 		},
-		Errors: make([]JSONValidationError, 0),
+		Errors:              make([]JSONValidationError, 0),
+		UncheckedStatements: JSONUncheckedStatements{Statements: make([]JSONUncheckedEntry, 0)},
 	}
 
 	// Add errors
 	for _, fileResult := range result.Files {
 		if fileResult.Error != nil {
 			errCode := extractErrorCode(fileResult.Error)
+			errType := categorizeByCode(errCode, fileResult.Error.Error())
+			if errors.Is(fileResult.Error, ErrUncheckedStrict) {
+				errType = "unchecked"
+			}
 			output.Errors = append(output.Errors, JSONValidationError{
-				File:    fileResult.Path,
-				Message: fileResult.Error.Error(),
-				Code:    errCode,
-				Type:    categorizeByCode(errCode, fileResult.Error.Error()),
+				File:     fileResult.Path,
+				Message:  fileResult.Error.Error(),
+				Code:     errCode,
+				Type:     errType,
+				Position: errorPosition(fileResult.Error),
 			})
 		}
 	}
+
+	for _, fileResult := range result.Files {
+		for _, u := range fileResult.Unchecked {
+			output.UncheckedStatements.Statements = append(output.UncheckedStatements.Statements, JSONUncheckedEntry{
+				File: fileResult.Path, Line: u.Line, Column: u.Column, Kind: u.Kind,
+			})
+		}
+	}
+	output.UncheckedStatements.Count = len(output.UncheckedStatements.Statements)
 
 	// Add statistics if requested
 	if includeStats {
@@ -324,8 +361,13 @@ func FormatValidationJSON(result *ValidationResult, inputFiles []string, include
 	return data, nil
 }
 
+// ParserVersion is the version reported in parse metadata. The CLI sets it
+// to its own version (which release builds set with -ldflags); the default is
+// the library version.
+var ParserVersion = gosqlx.Version
+
 // FormatParseJSON converts parse results to JSON format
-func FormatParseJSON(astObj *ast.AST, inputSource string, showTokens bool, tokens interface{}, tokenCount int) ([]byte, error) {
+func FormatParseJSON(astObj *ast.AST, inputSource string, showTokens bool, tokens any, tokenCount int) ([]byte, error) {
 	output := &JSONParseOutput{
 		Command: "parse",
 		Input: JSONInputInfo{
@@ -337,7 +379,7 @@ func FormatParseJSON(astObj *ast.AST, inputSource string, showTokens bool, token
 		Results: &JSONParseResult{
 			TokenCount: tokenCount,
 			Metadata: JSONParseMetadata{
-				ParserVersion: "2.0.0-alpha",
+				ParserVersion: ParserVersion,
 				SQLCompliance: "~80-85% SQL-99",
 				Features:      []string{"CTEs", "Window Functions", "JOINs", "Set Operations"},
 			},
@@ -385,9 +427,10 @@ func FormatParseErrorJSON(err error, inputSource string) ([]byte, error) {
 		},
 		Status: "error",
 		Error: &JSONParseError{
-			Message: err.Error(),
-			Code:    errCode,
-			Type:    categorizeByCode(errCode, err.Error()),
+			Message:  err.Error(),
+			Code:     errCode,
+			Type:     categorizeByCode(errCode, err.Error()),
+			Position: errorPosition(err),
 		},
 	}
 
@@ -434,6 +477,16 @@ func extractErrorCode(err error) string {
 		return string(code)
 	}
 	return ""
+}
+
+// errorPosition returns the line and column carried by a structured error, or
+// nil when the error has no position.
+func errorPosition(err error) *JSONPosition {
+	var e *goerrors.Error
+	if errors.As(err, &e) && e.Location.Line > 0 {
+		return &JSONPosition{Line: e.Location.Line, Column: e.Location.Column}
+	}
+	return nil
 }
 
 // categorizeByCode categorizes errors by error code if available
@@ -488,7 +541,7 @@ func contains(s string, substrings ...string) bool {
 func convertStatementToJSON(stmt ast.Statement) JSONStatement {
 	result := JSONStatement{
 		Type:    fmt.Sprintf("%T", stmt),
-		Details: make(map[string]interface{}),
+		Details: make(map[string]any),
 	}
 
 	// Simplify type name

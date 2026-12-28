@@ -56,7 +56,7 @@ func TestLexNumbers(t *testing.T) {
 		{"hex in expression", "a = 0xFF AND b", []lexTok{
 			{models.TokenTypeIdentifier, "a"}, {models.TokenTypeEq, "="}, {num, "0xFF"},
 			{models.TokenTypeAnd, "AND"}, {models.TokenTypeIdentifier, "b"}}},
-		{"0x without digits is zero then a word", "0x", []lexTok{{num, "0"}, {models.TokenTypeIdentifier, "x"}}},
+		{"0x without digits is an identifier", "0x", []lexTok{{models.TokenTypeIdentifier, "0x"}}},
 		{"leading dot", ".5", []lexTok{{num, ".5"}}},
 		{"leading dot after operator", "a+.5", []lexTok{{models.TokenTypeIdentifier, "a"}, {models.TokenTypePlus, "+"}, {num, ".5"}}},
 		{"leading dot after comma", "(1,.25)", []lexTok{
@@ -152,7 +152,8 @@ func TestLexIdentifierDollarAndHash(t *testing.T) {
 		{"postgres dollar", keywords.DialectPostgreSQL, "a$b", []lexTok{{id, "a$b"}}},
 		{"postgres hash is an operator", keywords.DialectPostgreSQL, "a#>b", []lexTok{{id, "a"}, {models.TokenTypeHashArrow, "#>"}, {id, "b"}}},
 		{"dollar cannot start a name", keywords.DialectOracle, "$1", []lexTok{{models.TokenTypePlaceholder, "$1"}}},
-		{"hash cannot continue a name outside oracle", keywords.DialectMySQL, "a #", []lexTok{{id, "a"}, {models.TokenTypeSharp, "#"}}},
+		{"mysql hash starts a comment", keywords.DialectMySQL, "a #", []lexTok{{id, "a"}}},
+		{"hash cannot continue a name outside oracle", keywords.DialectGeneric, "a #", []lexTok{{id, "a"}, {models.TokenTypeSharp, "#"}}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -214,6 +215,8 @@ func TestLexPrefixedStrings(t *testing.T) {
 		{"hex lower sqlite", keywords.DialectSQLite, `x'CAFE'`, models.TokenTypeHexStringLiteral, "CAFE", 'X'},
 		{"bit mysql", keywords.DialectMySQL, `b'101'`, models.TokenTypeByteStringLiteral, "101", 'B'},
 		{"bit upper postgres", keywords.DialectPostgreSQL, `B'101'`, models.TokenTypeByteStringLiteral, "101", 'B'},
+		{"hex clickhouse", keywords.DialectClickHouse, `X'4D'`, models.TokenTypeHexStringLiteral, "4D", 'X'},
+		{"bit lower clickhouse", keywords.DialectClickHouse, `b'0101'`, models.TokenTypeByteStringLiteral, "0101", 'B'},
 		{"national oracle", keywords.DialectOracle, `N'x'`, models.TokenTypeNationalStringLiteral, "x", 'N'},
 		{"national lower mysql", keywords.DialectMySQL, `n'x'`, models.TokenTypeNationalStringLiteral, "x", 'N'},
 		{"national sqlserver", keywords.DialectSQLServer, `N'it''s'`, models.TokenTypeNationalStringLiteral, "it's", 'N'},
@@ -265,7 +268,8 @@ func TestLexPrefixLettersOutsideTheirDialect(t *testing.T) {
 		{keywords.DialectMySQL, `q'[x]'`},
 		{keywords.DialectSQLite, `N'x'`},
 		{keywords.DialectSQLite, `b'1'`},
-		{keywords.DialectClickHouse, `X'4D'`},
+		{keywords.DialectSQLServer, `X'4D'`},
+		{keywords.DialectSnowflake, `B'101'`},
 	}
 	for _, tt := range tests {
 		got := lexAll(t, tt.dialect, tt.sql)

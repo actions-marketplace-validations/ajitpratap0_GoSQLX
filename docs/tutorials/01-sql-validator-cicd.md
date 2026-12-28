@@ -20,7 +20,7 @@ In this tutorial, you'll create a SQL validation tool that scans directories for
 
 ## Prerequisites
 
-- Go 1.26 or higher installed
+- Go 1.27 or higher installed
 - Basic understanding of SQL
 - Familiarity with command-line tools
 - GoSQLX installed: `go get github.com/ajitpratap0/GoSQLX`
@@ -48,22 +48,15 @@ defer tokenizer.PutTokenizer(tkz)
 // 2. Tokenize the SQL
 tokens, err := tkz.Tokenize([]byte(sqlContent))
 if err != nil {
+    // Bad token found, such as an unterminated string
+}
+
+// 3. Parse the tokens into an AST
+p := parser.NewParser()
+defer p.Release()
+
+if _, err := p.ParseFromModelTokens(tokens); err != nil {
     // Syntax error found
-}
-
-// 3. Convert tokens for parser
-p := parser.NewParser()
-    defer p.Release()
-if err != nil {
-    // Token conversion error
-}
-
-// 4. Parse the tokens into an AST
-p := parser.NewParser()
-
-result, err := p.ParseFromModelTokens(tokens)
-if err != nil {
-    // Parse error found
 }
 ```
 
@@ -80,7 +73,6 @@ import (
     "path/filepath"
     "strings"
 
-    "github.com/ajitpratap0/GoSQLX/pkg/sql/ast"
     "github.com/ajitpratap0/GoSQLX/pkg/sql/parser"
     "github.com/ajitpratap0/GoSQLX/pkg/sql/tokenizer"
 )
@@ -95,7 +87,7 @@ type ValidationResult struct {
 // ValidateFile validates a single SQL file
 func ValidateFile(filePath string) ValidationResult {
     // Read the file
-    content, err := os.ReadFile(filePath)
+    content, err := os.ReadFile(filepath.Clean(filePath))
     if err != nil {
         return ValidationResult{
             FilePath: filePath,
@@ -118,19 +110,9 @@ func ValidateFile(filePath string) ValidationResult {
         }
     }
 
-    // Convert tokens for parser
-    p := parser.NewParser()
-    defer p.Release()
-    if err != nil {
-        return ValidationResult{
-            FilePath: filePath,
-            Valid:    false,
-            Error:    fmt.Errorf("token conversion error: %w", err),
-        }
-    }
-
     // Create parser and parse
     p := parser.NewParser()
+    defer p.Release()
 
     _, err = p.ParseFromModelTokens(tokens)
     if err != nil {
@@ -186,7 +168,7 @@ func PrintResults(results []ValidationResult) {
     validCount := 0
     invalidCount := 0
 
-    fmt.Println("\n=== SQL Validation Results ===\n")
+    fmt.Print("\n=== SQL Validation Results ===\n\n")
 
     for _, result := range results {
         if result.Valid {
@@ -290,9 +272,7 @@ ORDER BY created_at DESC;
 ```sql
 SELECT id, name, email
 FROM users
-WHERE active = true
-ORDER BY created_at DESC
-INVALID SYNTAX HERE;
+WHERE active = true AND;
 ```
 
 Test the validator:
@@ -355,7 +335,7 @@ jobs:
     - name: Set up Go
       uses: actions/setup-go@v5
       with:
-        go-version: '1.26'
+        go-version: '1.27'
 
     - name: Install SQL Validator
       run: |
@@ -379,12 +359,12 @@ stages:
 
 validate-sql:
   stage: validate
-  image: golang:1.26
+  image: golang:1.27
   script:
     - git clone https://github.com/ajitpratap0/GoSQLX.git
     - cd GoSQLX/examples/tutorials/01-sql-validator
     - go build -o sql-validator
-    - ./sql-validator ../../sql
+    - ./sql-validator "$CI_PROJECT_DIR/sql"
   only:
     - merge_requests
     - main
@@ -392,7 +372,7 @@ validate-sql:
 
 ## Step 8: Pre-commit Hook Integration
 
-Create `.pre-commit-config.yaml`:
+Put `sql-validator` on your `PATH`. It takes one file at a time, so the hook loops over the filenames that pre-commit supplies. Create `.pre-commit-config.yaml` with the following contents.
 
 ```yaml
 repos:
@@ -400,7 +380,10 @@ repos:
     hooks:
       - id: validate-sql
         name: Validate SQL Files
-        entry: sql-validator
+        entry: >-
+          sh -c 'for file in "$@"; do
+            sql-validator "./$file" || exit 1;
+          done' --
         language: system
         files: \.sql$
         pass_filenames: true
@@ -413,29 +396,20 @@ pip install pre-commit
 pre-commit install
 ```
 
-Alternatively, create a simple git hook at `.git/hooks/pre-commit`:
+Alternatively, save this Bash script as `.git/hooks/pre-commit`. It stops if a staged SQL file has unstaged edits so it only validates the content you intend to commit.
 
 ```bash
 #!/bin/bash
+set -eo pipefail
 
-# Find all staged .sql files
-SQL_FILES=$(git diff --cached --name-only --diff-filter=ACM | grep '\.sql$')
-
-if [ -n "$SQL_FILES" ]; then
-    echo "Validating SQL files..."
-
-    for file in $SQL_FILES; do
-        sql-validator "$file"
-        if [ $? -ne 0 ]; then
-            echo "SQL validation failed for $file"
-            exit 1
-        fi
-    done
-
-    echo "All SQL files validated successfully!"
-fi
-
-exit 0
+git diff --cached --name-only --diff-filter=ACMR -z -- '*.sql' |
+while IFS= read -r -d '' file; do
+    if ! git --literal-pathspecs diff --quiet -- "./$file"; then
+        echo "Stage or stash unstaged changes in $file first." >&2
+        exit 1
+    fi
+    sql-validator "./$file"
+done
 ```
 
 Make it executable:
@@ -579,9 +553,11 @@ To run it:
 
 ```bash
 cd examples/tutorials/01-sql-validator
-go build
-./sql-validator testdata/
+go build -o sql-validator
+./sql-validator testdata/valid.sql
 ```
+
+To check the failure path, run `./sql-validator testdata/invalid.sql`. It reports a parse error and exits with status 1. The same happens when you validate the whole `testdata/` directory because it contains both files.
 
 ## Summary
 

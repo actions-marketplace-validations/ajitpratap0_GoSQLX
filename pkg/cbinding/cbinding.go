@@ -69,9 +69,9 @@ package main
 // #include <stdlib.h>
 import "C"
 import (
-	"encoding/json"
 	"regexp"
 	"strconv"
+	"strings"
 	"unsafe"
 
 	"github.com/ajitpratap0/GoSQLX/pkg/gosqlx"
@@ -109,8 +109,10 @@ type ValidationResult struct {
 
 // FormatResult represents the result of formatting SQL.
 type FormatResult struct {
-	Success   bool   `json:"success"`
-	Formatted string `json:"formatted,omitempty"`
+	Success bool `json:"success"`
+	// Formatted is always present, so blank input that formats to ""
+	// is told apart from a missing result (#1051); it is "" on failure.
+	Formatted string `json:"formatted"`
 	Error     string `json:"error,omitempty"`
 	// ErrorCode is set only by the *_dialect exports for an unknown dialect.
 	ErrorCode string `json:"error_code,omitempty"`
@@ -151,19 +153,10 @@ func extractErrorPosition(errMsg string) (int, int) {
 
 // toJSON marshals the value to a JSON C string. If marshaling fails, it returns
 // a fallback error JSON string with the error message properly escaped.
-func toJSON(v interface{}) *C.char {
-	jsonBytes, err := json.Marshal(v)
-	if err != nil {
-		// Marshal the error message separately to ensure proper JSON escaping.
-		errMsg, marshalErr := json.Marshal("json marshal failed: " + err.Error())
-		if marshalErr != nil {
-			// Both marshals failed; return a safe static fallback.
-			return C.CString(`{"error":"json marshal failed"}`)
-		}
-		fallback := `{"error":` + string(errMsg) + `}`
-		return C.CString(fallback)
-	}
-	return C.CString(string(jsonBytes))
+func toJSON(v any) *C.char {
+	sc := getScratch()
+	defer putScratch(sc)
+	return sc.encode(v)
 }
 
 // statementTypeName returns the string name for a given AST statement type.
@@ -192,8 +185,20 @@ func statementTypeName(stmt ast.Statement) string {
 	case *ast.TruncateStatement:
 		return "TRUNCATE"
 	default:
+		return otherStatementName(stmt)
+	}
+}
+
+// otherStatementName names statements without a dedicated C-binding constant
+// (T-SQL blocks, control flow, DECLARE, EXEC and other typed procedural nodes)
+// by their ast.StatementKind in upper-snake style, so BEGIN TRY is "BEGIN_TRY"
+// rather than "OTHER". "OTHER" remains only for statements with no kind.
+func otherStatementName(stmt ast.Statement) string {
+	kind := strings.Join(strings.Fields(ast.StatementKind(stmt)), "_")
+	if kind == "" {
 		return "OTHER"
 	}
+	return kind
 }
 
 // gosqlx_parse parses a SQL string and returns a JSON-encoded ParseResult.
@@ -207,8 +212,10 @@ func statementTypeName(stmt ast.Statement) string {
 // pointer with gosqlx_free.
 //
 //export gosqlx_parse
-func gosqlx_parse(sql *C.char) *C.char {
-	return toJSON(parseResultFor(C.GoString(sql), ""))
+func gosqlx_parse(sql *C.char) (result *C.char) {
+	defer recoverExport(&result, panicSuccessJSON)
+	checkExportPanic("gosqlx_parse")
+	return parseJSON(C.GoString(sql), "")
 }
 
 // gosqlx_validate validates a SQL string for syntactic correctness and returns
@@ -222,8 +229,10 @@ func gosqlx_parse(sql *C.char) *C.char {
 // pointer with gosqlx_free.
 //
 //export gosqlx_validate
-func gosqlx_validate(sql *C.char) *C.char {
-	return toJSON(validationResultFor(C.GoString(sql), ""))
+func gosqlx_validate(sql *C.char) (result *C.char) {
+	defer recoverExport(&result, panicValidationJSON)
+	checkExportPanic("gosqlx_validate")
+	return validateJSON(C.GoString(sql), "")
 }
 
 // gosqlx_format formats a SQL string using default formatting options and
@@ -237,8 +246,10 @@ func gosqlx_validate(sql *C.char) *C.char {
 // pointer with gosqlx_free.
 //
 //export gosqlx_format
-func gosqlx_format(sql *C.char) *C.char {
-	return toJSON(formatResultFor(C.GoString(sql), ""))
+func gosqlx_format(sql *C.char) (result *C.char) {
+	defer recoverExport(&result, panicSuccessJSON)
+	checkExportPanic("gosqlx_format")
+	return formatJSON(C.GoString(sql), "")
 }
 
 // gosqlx_extract_tables parses a SQL string and extracts all referenced table
@@ -252,7 +263,9 @@ func gosqlx_format(sql *C.char) *C.char {
 // pointer with gosqlx_free.
 //
 //export gosqlx_extract_tables
-func gosqlx_extract_tables(sql *C.char) *C.char {
+func gosqlx_extract_tables(sql *C.char) (result *C.char) {
+	defer recoverExport(&result, panicErrorJSON)
+	checkExportPanic("gosqlx_extract_tables")
 	return toJSON(extractListFor(C.GoString(sql), "", "tables", gosqlx.ExtractTables))
 }
 
@@ -267,7 +280,9 @@ func gosqlx_extract_tables(sql *C.char) *C.char {
 // pointer with gosqlx_free.
 //
 //export gosqlx_extract_columns
-func gosqlx_extract_columns(sql *C.char) *C.char {
+func gosqlx_extract_columns(sql *C.char) (result *C.char) {
+	defer recoverExport(&result, panicErrorJSON)
+	checkExportPanic("gosqlx_extract_columns")
 	return toJSON(extractListFor(C.GoString(sql), "", "columns", gosqlx.ExtractColumns))
 }
 
@@ -282,7 +297,9 @@ func gosqlx_extract_columns(sql *C.char) *C.char {
 // pointer with gosqlx_free.
 //
 //export gosqlx_extract_functions
-func gosqlx_extract_functions(sql *C.char) *C.char {
+func gosqlx_extract_functions(sql *C.char) (result *C.char) {
+	defer recoverExport(&result, panicErrorJSON)
+	checkExportPanic("gosqlx_extract_functions")
 	return toJSON(extractListFor(C.GoString(sql), "", "functions", gosqlx.ExtractFunctions))
 }
 
@@ -297,7 +314,9 @@ func gosqlx_extract_functions(sql *C.char) *C.char {
 // pointer with gosqlx_free.
 //
 //export gosqlx_extract_metadata
-func gosqlx_extract_metadata(sql *C.char) *C.char {
+func gosqlx_extract_metadata(sql *C.char) (result *C.char) {
+	defer recoverExport(&result, panicErrorJSON)
+	checkExportPanic("gosqlx_extract_metadata")
 	return toJSON(metadataFor(C.GoString(sql), ""))
 }
 
@@ -308,12 +327,16 @@ func gosqlx_extract_metadata(sql *C.char) *C.char {
 // *_dialect variant, gosqlx_lint, gosqlx_security_scan, gosqlx_transpile,
 // gosqlx_dialects and gosqlx_version) must be freed exactly once with this
 // function to avoid memory leaks.
+// Recoverable Go panics are contained at this boundary; this void function
+// has no error return channel.
 //
 // Parameters:
 //   - ptr: a C string pointer previously returned by a gosqlx_* function.
 //
 //export gosqlx_free
 func gosqlx_free(ptr *C.char) {
+	defer recoverExport(nil, "")
+	checkExportPanic("gosqlx_free")
 	C.free(unsafe.Pointer(ptr))
 }
 
@@ -324,9 +347,12 @@ func gosqlx_free(ptr *C.char) {
 // other gosqlx_* result, the caller owns it and must free it exactly once with
 // gosqlx_free. (Earlier releases returned a process-wide cached pointer here,
 // which made the documented free a double free on the second call.)
+// Returns NULL if a recoverable Go panic occurs.
 //
 //export gosqlx_version
-func gosqlx_version() *C.char {
+func gosqlx_version() (result *C.char) {
+	defer recoverExport(&result, "")
+	checkExportPanic("gosqlx_version")
 	return C.CString(VERSION)
 }
 

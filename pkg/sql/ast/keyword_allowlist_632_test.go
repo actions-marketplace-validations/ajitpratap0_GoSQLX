@@ -125,7 +125,7 @@ var keywordFieldGates = map[string]func(string) bool{
 // and reachable from v, the values it holds.
 func collectKeywordFields(v reflect.Value, seen map[uintptr]bool, out map[string]map[string]bool) {
 	switch v.Kind() {
-	case reflect.Ptr:
+	case reflect.Pointer:
 		if v.IsNil() || seen[v.Pointer()] {
 			return
 		}
@@ -163,6 +163,8 @@ func collectKeywordFields(v reflect.Value, seen map[uintptr]bool, out map[string
 // every value the parser stores in an allow-listed keyword field is written
 // unchanged by the renderers, so the allow-lists never alter parsed SQL.
 func TestKeywordAllowListsCoverParserValues_PR632(t *testing.T) {
+	// Reads the corpus and collects into local maps; no shared mutable state.
+	t.Parallel()
 	dialects := []keywords.SQLDialect{
 		keywords.DialectGeneric, keywords.DialectPostgreSQL, keywords.DialectMySQL,
 		keywords.DialectMariaDB, keywords.DialectSQLServer, keywords.DialectOracle,

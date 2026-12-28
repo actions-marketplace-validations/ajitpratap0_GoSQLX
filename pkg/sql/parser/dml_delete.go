@@ -18,6 +18,8 @@
 package parser
 
 import (
+	"strings"
+
 	"github.com/ajitpratap0/GoSQLX/pkg/models"
 	"github.com/ajitpratap0/GoSQLX/pkg/sql/ast"
 	"github.com/ajitpratap0/GoSQLX/pkg/sql/keywords"
@@ -30,14 +32,14 @@ import (
 //	       [RETURNING ... [INTO ...]]
 //	DELETE [modifiers] target [, target] [OUTPUT ...] FROM sources [JOIN ...] ...
 //	                                     (MySQL/MariaDB/SQL Server multi-table)
-//	DELETE target [alias] WHERE ...      (Oracle / SQL Server: FROM is optional)
+//	DELETE target [alias] WHERE ...      (Oracle / SQL Server / BigQuery: FROM is optional)
 func (p *Parser) parseDeleteStatement() (ast.Statement, error) {
 	// We've already consumed the DELETE token in matchType
 	stmt := &ast.DeleteStatement{}
 	// The dialect-specific fields are collected in x and copied to
 	// stmt.Extras only when one of them is set.
 	var x ast.DMLTargetFields
-	q := dmlTargetQuotes{&stmt.TableNameQuote, &stmt.AliasQuote}
+	q := dmlTargetQuotes{name: &stmt.TableNameQuote, alias: &stmt.AliasQuote}
 	x.Modifiers = p.parseDMLModifiers(dmlDelete)
 	top, err := p.parseTopClause()
 	if err != nil {
@@ -69,11 +71,20 @@ func (p *Parser) parseDeleteStatement() (ast.Statement, error) {
 		}
 	} else {
 		multiFrom := p.isMySQLFamily() || sqlServer
-		if !multiFrom && p.dialect != string(keywords.DialectOracle) {
+		if !multiFrom && p.dialect != string(keywords.DialectOracle) && p.dialect != string(keywords.DialectBigQuery) {
 			return nil, p.expectedError("FROM")
 		}
+		stmt.NoFrom = true
+		// MariaDB: DELETE `history` FROM history deletes the rows of the
+		// table history; only the bare word is the HISTORY modifier.
+		historyQuote := p.historyTableQuote()
 		if _, err := p.parseDMLTargets(&stmt.TableName, &stmt.Alias, &q, &x, p.isMySQLFamily(), nil); err != nil {
 			return nil, err
+		}
+		if historyQuote != 0 && stmt.Alias == "" && strings.EqualFold(stmt.TableName, "history") {
+			// Keep the delimiters so the statement is written back as a
+			// multi-table delete, not as DELETE HISTORY.
+			stmt.TableNameQuote = ast.QuotedName(historyQuote)
 		}
 		if p.isDMLOutputKeyword() {
 			x.Output, x.OutputInto, err = p.parseDMLOutputClause()
@@ -88,9 +99,13 @@ func (p *Parser) parseDeleteStatement() (ast.Statement, error) {
 		} else if p.isMySQLFamily() || (len(x.Tables) > 0 && stmt.TableName != "") {
 			// DELETE t1, t2 needs a FROM clause naming the source tables,
 			// and MySQL has no FROM-less DELETE t WHERE ... at all (only
-			// Oracle and SQL Server do).
+			// Oracle, SQL Server and BigQuery do).
 			return nil, p.expectedError("FROM")
 		}
+	}
+
+	if q.dots != 0 {
+		stmt.SetTableNameDots(q.dots)
 	}
 
 	// SQL Server: DELETE FROM t OUTPUT ... [FROM t JOIN ...]
@@ -116,7 +131,7 @@ func (p *Parser) parseDeleteStatement() (ast.Statement, error) {
 	// Parse WHERE clause if present
 	if p.isType(models.TokenTypeWhere) {
 		p.advance() // Consume WHERE
-		stmt.Where, err = p.parseExpression()
+		stmt.Where, err = p.parseDMLWhereCondition()
 		if err != nil {
 			return nil, err
 		}
@@ -138,6 +153,20 @@ func (p *Parser) parseDeleteStatement() (ast.Statement, error) {
 	return stmt, nil
 }
 
+// historyTableQuote returns, in MariaDB, the delimiter of a delimited
+// first DELETE target named history that FROM follows (DELETE `history`
+// FROM history), and 0 otherwise.
+func (p *Parser) historyTableQuote() rune {
+	if !p.isMariaDB() || !strings.EqualFold(p.currentToken.Token.Value, "history") ||
+		p.peekToken().Token.Type != models.TokenTypeFrom || !p.isQuotedIdentifierToken() {
+		return 0
+	}
+	if q := p.currentIdentQuote(); q != 0 {
+		return q
+	}
+	return '`'
+}
+
 // parseDeleteSources consumes FROM or USING and parses the source table list
 // and its joins into *dst and *joinsDst.
 func (p *Parser) parseDeleteSources(dst *[]ast.TableReference, joinsDst *[]ast.JoinClause) error {
@@ -155,23 +184,58 @@ func (p *Parser) parseDeleteSources(dst *[]ast.TableReference, joinsDst *[]ast.J
 }
 
 // parseDeleteHistory parses the rest of MariaDB's DELETE HISTORY FROM table
-// [BEFORE SYSTEM_TIME point]; the current token is HISTORY. HISTORY is kept as
+// [PARTITION (partition_list)] [BEFORE SYSTEM_TIME [TIMESTAMP | TRANSACTION] expr];
+// the current token is HISTORY. HISTORY is kept as
 // a statement modifier.
 func (p *Parser) parseDeleteHistory(stmt *ast.DeleteStatement, x *ast.DMLTargetFields) (ast.Statement, error) {
 	x.Modifiers = append(x.Modifiers, "HISTORY")
 	p.advance() // Consume HISTORY
 	p.advance() // Consume FROM
+	from, noted := p.currentPos, p.hasLostDelimiter
 	name, quote, err := p.parseQualifiedNameQuoted()
 	if err != nil {
 		return nil, err
 	}
 	stmt.TableName, stmt.TableNameQuote = name, quote
+	if p.hasLostDelimiter != noted {
+		stmt.SetTableNameDots(p.recoverNameDots(from))
+	}
+	var history ast.DeleteHistoryOptions
+	if p.isType(models.TokenTypePartition) {
+		p.advance() // Consume PARTITION
+		if !p.matchType(models.TokenTypeLParen) {
+			return nil, p.expectedError("(")
+		}
+		for {
+			if !p.isIdentifier() && !p.isNonReservedKeyword() {
+				return nil, p.expectedError("partition name")
+			}
+			partition := p.parseColumnName()
+			if partition == nil {
+				return nil, p.expectedError("partition name")
+			}
+			history.Partitions = append(history.Partitions, partition)
+			if !p.matchType(models.TokenTypeComma) {
+				break
+			}
+		}
+		if !p.matchType(models.TokenTypeRParen) {
+			return nil, p.expectedError(")")
+		}
+	}
 	if p.isUnquotedWord("BEFORE") && p.peekValueIs(1, "SYSTEM_TIME") {
 		p.advance() // Consume BEFORE
 		p.advance() // Consume SYSTEM_TIME
-		if stmt.BeforeSystemTime, err = p.parseTemporalPointExpression(); err != nil {
+		if p.isUnquotedWord("TIMESTAMP") || p.isUnquotedWord("TRANSACTION") {
+			history.BeforeSystemTimeUnit = strings.ToUpper(p.currentToken.Token.Value)
+			p.advance()
+		}
+		if stmt.BeforeSystemTime, err = p.parseExpression(); err != nil {
 			return nil, err
 		}
+	}
+	if len(history.Partitions) > 0 || history.BeforeSystemTimeUnit != "" {
+		x.History = &history
 	}
 	stmt.Extras = finishDMLExtras(x)
 	return stmt, nil

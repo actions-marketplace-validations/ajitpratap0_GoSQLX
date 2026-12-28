@@ -33,7 +33,10 @@
 //   - Migration happens call-site by call-site as scheduled for v2.0.
 package dialect
 
-import "strings"
+import (
+	"slices"
+	"strings"
+)
 
 // Dialect is a typed SQL dialect identifier. The zero value is Unknown
 // (empty string), which means "no dialect specified" and selects the
@@ -87,12 +90,60 @@ const (
 	// Generic represents standard/ANSI SQL with no dialect-specific
 	// features. It is distinct from Unknown: Generic explicitly means
 	// "parse standard SQL only"; Unknown means "no choice has been made".
+	// Standard SQL here includes constructs the standard itself defines,
+	// such as table-valued functions in FROM (SQL:2003 TABLE(...)); it
+	// excludes dialect-only operators like PostgreSQL's <->.
 	Generic Dialect = "generic"
 )
 
+// aliasNames is the one table of alternative dialect names: Parse and
+// keywords.ResolveDialect (the resolver every surface uses) both read it.
+// Keys are lower case.
+//
+// The table is the union of every alias any entry point accepted before the
+// resolvers were unified (v1.18): the CLI --dialect aliases (postgres, pg,
+// mssql, tsql, sql-server, sqlite3) and the aliases of dialect.Parse, which
+// SplitStatements, Tokenizer.SetDialect, parser.WithDialect and the
+// transpiler used (ch, bq, ansi, standard, plsql, pl/sql, sql_server).
+// Removing an entry rejects a name that was accepted before, so do not.
+var aliasNames = map[string]Dialect{
+	"postgres":   PostgreSQL,
+	"pg":         PostgreSQL,
+	"mssql":      SQLServer,
+	"tsql":       SQLServer,
+	"sql-server": SQLServer,
+	"sql_server": SQLServer,
+	"sqlite3":    SQLite,
+	"plsql":      Oracle,
+	"pl/sql":     Oracle,
+	"ch":         ClickHouse,
+	"bq":         BigQuery,
+	"ansi":       Generic,
+	"standard":   Generic,
+}
+
+// AliasOf returns the dialect an alternative name such as "pg" or "mssql"
+// stands for, and false when name is not an alias. Matching is
+// case-insensitive and ignores surrounding whitespace.
+func AliasOf(name string) (Dialect, bool) {
+	d, ok := aliasNames[strings.ToLower(strings.TrimSpace(name))]
+	return d, ok
+}
+
+// AliasNames returns the accepted alternative dialect names, sorted.
+func AliasNames() []string {
+	names := make([]string, 0, len(aliasNames))
+	for n := range aliasNames {
+		names = append(names, n)
+	}
+	slices.Sort(names)
+	return names
+}
+
 // Parse normalises a free-form dialect string to a typed Dialect. The match
-// is case-insensitive and tolerates a short list of well-known aliases
-// ("postgres" -> PostgreSQL, "mssql" -> SQLServer). Unknown strings map to
+// is case-insensitive, ignores surrounding whitespace and accepts the
+// aliases of AliasNames ("postgres" -> PostgreSQL, "mssql" -> SQLServer),
+// the same names keywords.ResolveDialect accepts. Unknown strings map to
 // Unknown.
 //
 // Empty input returns Unknown.
@@ -100,32 +151,40 @@ func Parse(s string) Dialect {
 	if s == "" {
 		return Unknown
 	}
-	switch strings.ToLower(strings.TrimSpace(s)) {
-	case "postgresql", "postgres", "pg":
+	// A canonical name as written (the common case: callers pass the
+	// constants) needs no case folding or trimming.
+	if d := Dialect(s); d.IsValid() {
+		return d
+	}
+	n := strings.ToLower(strings.TrimSpace(s))
+	switch n {
+	case "postgresql":
 		return PostgreSQL
 	case "mysql":
 		return MySQL
 	case "mariadb":
 		return MariaDB
-	case "sqlserver", "mssql", "tsql", "sql_server", "sql-server":
+	case "sqlserver":
 		return SQLServer
-	case "oracle", "plsql", "pl/sql":
+	case "oracle":
 		return Oracle
-	case "sqlite", "sqlite3":
+	case "sqlite":
 		return SQLite
 	case "snowflake":
 		return Snowflake
-	case "clickhouse", "ch":
+	case "clickhouse":
 		return ClickHouse
-	case "bigquery", "bq":
+	case "bigquery":
 		return BigQuery
 	case "redshift":
 		return Redshift
-	case "generic", "ansi", "standard":
+	case "generic":
 		return Generic
-	default:
-		return Unknown
 	}
+	if d, ok := aliasNames[n]; ok {
+		return d
+	}
+	return Unknown
 }
 
 // String satisfies fmt.Stringer. Returns the canonical lowercase dialect
@@ -155,7 +214,7 @@ type Capabilities struct {
 	// --- Query clauses ---
 
 	// SupportsQualify indicates QUALIFY clause support
-	// (Snowflake, BigQuery, Databricks, DuckDB).
+	// (Snowflake, BigQuery, ClickHouse, Databricks, DuckDB).
 	SupportsQualify bool
 
 	// SupportsArrayJoin indicates ARRAY JOIN clause support (ClickHouse).
@@ -178,7 +237,7 @@ type Capabilities struct {
 	SupportsMatchRecognize bool
 
 	// SupportsPivotUnpivot indicates PIVOT / UNPIVOT support
-	// (Oracle 11g+, SQL Server, Snowflake, Databricks).
+	// (Oracle 11g+, SQL Server, Snowflake, BigQuery, Redshift, Databricks).
 	SupportsPivotUnpivot bool
 
 	// SupportsWindowIgnoreNulls indicates IGNORE NULLS / RESPECT NULLS in
@@ -192,7 +251,7 @@ type Capabilities struct {
 	// --- Row limiting ---
 
 	// SupportsTop indicates TOP N row limiting
-	// (SQL Server, Snowflake, Sybase).
+	// (SQL Server, Snowflake, Redshift, ClickHouse, Sybase).
 	SupportsTop bool
 
 	// SupportsLimitOffset indicates LIMIT / OFFSET row limiting
@@ -251,7 +310,7 @@ type Capabilities struct {
 	// --- String and pattern matching ---
 
 	// SupportsILike indicates case-insensitive LIKE via the ILIKE operator
-	// (PostgreSQL, Snowflake, DuckDB, Redshift).
+	// (PostgreSQL, Snowflake, ClickHouse, DuckDB, Redshift).
 	SupportsILike bool
 
 	// --- Operators ---
@@ -263,6 +322,13 @@ type Capabilities struct {
 	// dialect treats || as concatenation.
 	PipesAsLogicalOr bool
 
+	// SupportsDistanceOp indicates the pg_trgm / pgvector distance
+	// operators <-> and <#>. It is PostgreSQL-only syntax, not standard SQL, so the
+	// generic dialect rejects it; the permissive no-dialect default accepts
+	// it to match the parser's pre-typed-dialect PostgreSQL-ish behaviour
+	// (same precedent as SupportsILike).
+	SupportsDistanceOp bool
+
 	// --- Expressions ---
 
 	// SupportsCompositeFieldAccess indicates field selection on a
@@ -271,6 +337,17 @@ type Capabilities struct {
 	// (PostgreSQL composite types, BigQuery STRUCT values). Dialects without
 	// composite row values (MySQL, MariaDB, SQL Server, SQLite, ...) reject it.
 	SupportsCompositeFieldAccess bool
+
+	// --- Table references ---
+
+	// SupportsTableFunction indicates table-valued function calls in the
+	// FROM / JOIN list: `SELECT * FROM generate_series(1, 3) AS t(x)`.
+	// Standard SQL since SQL:2003 (the TABLE multiset value constructor),
+	// and every dialect ships its own function family (PostgreSQL unnest,
+	// SQL Server STRING_SPLIT / OPENJSON, SQLite json_each, Oracle
+	// TABLE(...), MySQL JSON_TABLE, ClickHouse numbers, Snowflake FLATTEN),
+	// so every dialect accepts the shape.
+	SupportsTableFunction bool
 }
 
 // Capabilities returns the capability matrix for d.
@@ -296,6 +373,8 @@ func (d Dialect) Capabilities() Capabilities {
 			SupportsDoubleQuoteIdentifier: true,
 			SupportsILike:                 true,
 			SupportsCompositeFieldAccess:  true, // (row).field
+			SupportsDistanceOp:            true, // pg_trgm / pgvector <->
+			SupportsTableFunction:         true, // unnest, generate_series, ...
 		}
 
 	case MySQL:
@@ -306,6 +385,7 @@ func (d Dialect) Capabilities() Capabilities {
 			SupportsBacktickQuoting:       true,
 			SupportsDoubleQuoteIdentifier: true, // when ANSI_QUOTES is set
 			PipesAsLogicalOr:              true, // unless PIPES_AS_CONCAT is set
+			SupportsTableFunction:         true, // JSON_TABLE
 		}
 
 	case MariaDB:
@@ -318,6 +398,7 @@ func (d Dialect) Capabilities() Capabilities {
 			SupportsBacktickQuoting:       true,
 			SupportsDoubleQuoteIdentifier: true,
 			PipesAsLogicalOr:              true, // unless PIPES_AS_CONCAT is set
+			SupportsTableFunction:         true, // JSON_TABLE
 		}
 
 	case SQLServer:
@@ -330,6 +411,7 @@ func (d Dialect) Capabilities() Capabilities {
 			SupportsCompoundReturning:     true, // OUTPUT clause
 			SupportsBracketQuoting:        true,
 			SupportsDoubleQuoteIdentifier: true, // with QUOTED_IDENTIFIER ON
+			SupportsTableFunction:         true, // STRING_SPLIT, OPENJSON
 		}
 
 	case Oracle:
@@ -344,6 +426,7 @@ func (d Dialect) Capabilities() Capabilities {
 			SupportsReturning:             true,
 			SupportsMaterializedView:      true,
 			SupportsDoubleQuoteIdentifier: true,
+			SupportsTableFunction:         true, // TABLE(...)
 		}
 
 	case SQLite:
@@ -352,6 +435,7 @@ func (d Dialect) Capabilities() Capabilities {
 			SupportsMerge:                 false, // SQLite has no MERGE
 			SupportsReturning:             true,  // 3.35+
 			SupportsDoubleQuoteIdentifier: true,
+			SupportsTableFunction:         true, // json_each, json_tree
 			// SQLite also accepts bracket and backtick quoting for MySQL/
 			// SQL Server compatibility, but that is a tokenizer-level detail
 			// and not currently gated in the parser.
@@ -372,10 +456,14 @@ func (d Dialect) Capabilities() Capabilities {
 			SupportsMaterializedView:      true,
 			SupportsDoubleQuoteIdentifier: true,
 			SupportsILike:                 true,
+			SupportsTableFunction:         true, // FLATTEN, GENERATOR
 		}
 
 	case ClickHouse:
 		return Capabilities{
+			SupportsQualify:               true, // 23.x+
+			SupportsTop:                   true, // SELECT TOP n
+			SupportsILike:                 true,
 			SupportsArrayJoin:             true,
 			SupportsPrewhere:              true,
 			SupportsSample:                true,
@@ -384,6 +472,7 @@ func (d Dialect) Capabilities() Capabilities {
 			SupportsMaterializedView:      true,
 			SupportsBacktickQuoting:       true,
 			SupportsDoubleQuoteIdentifier: true,
+			SupportsTableFunction:         true, // numbers, remote, file, s3, url
 		}
 
 	case BigQuery:
@@ -398,10 +487,13 @@ func (d Dialect) Capabilities() Capabilities {
 			SupportsBacktickQuoting:       true,
 			SupportsDoubleQuoteIdentifier: true,
 			SupportsCompositeFieldAccess:  true, // (struct_expr).field
+			SupportsTableFunction:         true, // UNNEST, TABLE
 		}
 
 	case Redshift:
 		return Capabilities{
+			SupportsTop:                   true, // SELECT TOP n
+			SupportsPivotUnpivot:          true, // PIVOT / UNPIVOT
 			SupportsSample:                true,
 			SupportsWindowIgnoreNulls:     true,
 			SupportsLimitOffset:           true,
@@ -409,6 +501,7 @@ func (d Dialect) Capabilities() Capabilities {
 			SupportsMaterializedView:      true,
 			SupportsDoubleQuoteIdentifier: true,
 			SupportsILike:                 true,
+			SupportsTableFunction:         true, // PG-compatible family
 		}
 
 	case Generic:
@@ -420,6 +513,7 @@ func (d Dialect) Capabilities() Capabilities {
 			SupportsReturning:             false, // RETURNING is PG/Oracle, not ANSI
 			SupportsDoubleQuoteIdentifier: true,
 			SupportsCompositeFieldAccess:  true, // SQL:1999 <field reference>
+			SupportsTableFunction:         true, // SQL:2003 TABLE multiset
 		}
 
 	case Unknown:
@@ -437,6 +531,8 @@ func (d Dialect) Capabilities() Capabilities {
 			SupportsDoubleQuoteIdentifier: true,
 			SupportsILike:                 true,
 			SupportsCompositeFieldAccess:  true, // PostgreSQL-ish default
+			SupportsDistanceOp:            true, // PostgreSQL-ish default
+			SupportsTableFunction:         true, // PostgreSQL-ish default
 		}
 	}
 }

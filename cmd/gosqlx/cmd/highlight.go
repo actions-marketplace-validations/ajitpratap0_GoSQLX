@@ -17,17 +17,20 @@ package cmd
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"html"
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 
 	"github.com/spf13/cobra"
 	"golang.org/x/term"
 
+	"github.com/ajitpratap0/GoSQLX/cmd/gosqlx/internal/cmdutil"
 	"github.com/ajitpratap0/GoSQLX/pkg/highlight"
 	"github.com/ajitpratap0/GoSQLX/pkg/sql/keywords"
 )
@@ -123,7 +126,7 @@ func highlightRun(cmd *cobra.Command, args []string) error {
 		return WriteOutput([]byte(highlight.CSS(cfg.theme, "")), outputFile, cmd.OutOrStdout())
 	}
 
-	input, err := readHighlightInput(args)
+	input, err := readHighlightInput(cmd, args)
 	if err != nil {
 		return err
 	}
@@ -162,7 +165,7 @@ func newHighlightConfig(format, theme, dialect, color string, standalone bool) (
 // readHighlightInput reads the SQL to highlight from stdin ("-" or piped with
 // no argument), a file, or an inline query, applying the shared size, path
 // and binary-content checks.
-func readHighlightInput(args []string) (*InputResult, error) {
+func readHighlightInput(cmd *cobra.Command, args []string) (*InputResult, error) {
 	if len(args) == 0 || args[0] == "-" {
 		if !ShouldReadFromStdin(args) {
 			return nil, fmt.Errorf("no input provided: specify file path, SQL query, or pipe via stdin")
@@ -177,7 +180,15 @@ func readHighlightInput(args []string) (*InputResult, error) {
 		return &InputResult{Type: InputTypeSQL, Content: content, Source: "stdin"}, nil
 	}
 
-	input, err := GetInputSource(args[0])
+	maxFileSize, err := cmdutil.MaxFileSizeFor(args[0], configWarnings(cmd))
+	if err != nil {
+		return nil, err
+	}
+	input, err := DetectAndReadInputLimit(args[0], maxFileSize)
+	if errors.Is(err, ErrEmptyFile) {
+		// An empty file is empty input, as zero-byte stdin: nothing to highlight.
+		return &InputResult{Type: InputTypeFile, Content: nil, Source: args[0]}, nil
+	}
 	if err != nil {
 		return nil, fmt.Errorf("failed to read input: %w", err)
 	}
@@ -186,7 +197,7 @@ func readHighlightInput(args []string) (*InputResult, error) {
 
 // renderHighlight highlights sql and renders it in cfg.format. tty reports
 // whether the output is an interactive terminal; getenv supplies NO_COLOR and
-// COLORTERM. The result always ends with a newline.
+// COLORTERM. A non-empty result always ends with a newline.
 func renderHighlight(sql string, input *InputResult, cfg highlightConfig, tty bool, getenv func(string) string) ([]byte, error) {
 	var opts []highlight.Option
 	if cfg.dialect != "" {
@@ -217,7 +228,8 @@ func renderHighlight(sql string, input *InputResult, cfg highlightConfig, tty bo
 		return nil, fmt.Errorf("invalid format %q", cfg.format)
 	}
 
-	if !bytes.HasSuffix(buf.Bytes(), []byte("\n")) {
+	// Empty input renders as nothing, not as a blank line (as format does).
+	if buf.Len() > 0 && !bytes.HasSuffix(buf.Bytes(), []byte("\n")) {
 		buf.WriteByte('\n')
 	}
 	return buf.Bytes(), nil
@@ -307,10 +319,7 @@ func writeHighlightJSON(w io.Writer, sql string, spans []highlight.Span) error {
 	out := make([]highlightJSONSpan, 0, len(spans))
 	for _, s := range spans {
 		// Index of the last line starting at or before s.Start.
-		line := sort.Search(len(starts), func(i int) bool { return starts[i] > s.Start }) - 1
-		if line < 0 {
-			line = 0
-		}
+		line := max(sort.Search(len(starts), func(i int) bool { return starts[i] > s.Start })-1, 0)
 		out = append(out, highlightJSONSpan{
 			Start:    s.Start,
 			End:      s.End,
@@ -340,12 +349,7 @@ func isTerminalWriter(w io.Writer) bool {
 }
 
 func containsString(list []string, s string) bool {
-	for _, v := range list {
-		if v == s {
-			return true
-		}
-	}
-	return false
+	return slices.Contains(list, s)
 }
 
 func init() {
@@ -353,7 +357,7 @@ func init() {
 
 	highlightCmd.Flags().StringVarP(&highlightOutputFormat, "format", "f", highlightFormatANSI, "output format: ansi, html, json, css")
 	highlightCmd.Flags().StringVar(&highlightTheme, "theme", "dark", "color theme: "+strings.Join(highlight.ThemeNames(), ", "))
-	highlightCmd.Flags().StringVar(&highlightDialect, "dialect", "", "SQL dialect: generic, postgresql, mysql, mariadb, sqlserver, oracle, sqlite, snowflake, bigquery, redshift, clickhouse (default: generic keyword set)")
+	highlightCmd.Flags().StringVar(&highlightDialect, "dialect", "", dialectFlagUsage("default: generic keyword set"))
 	highlightCmd.Flags().StringVar(&highlightColor, "color", highlightColorAuto, "ANSI coloring: auto, always, never (ansi format only)")
 	highlightCmd.Flags().BoolVar(&highlightStandalone, "standalone", false, "emit a complete HTML document with an inline stylesheet (html format only)")
 }

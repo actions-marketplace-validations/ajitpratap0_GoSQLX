@@ -14,7 +14,12 @@
 
 package keywords
 
-import "strings"
+import (
+	"math/bits"
+	"sync"
+	"unicode"
+	"unicode/utf8"
+)
 
 // dialectHint represents a keyword or pattern that suggests a specific SQL dialect,
 // along with a weight indicating how strongly it suggests that dialect.
@@ -95,13 +100,196 @@ var dialectHints = []dialectHint{
 	{pattern: "VACUUM", dialect: DialectSQLite, weight: 4},
 }
 
+const (
+	dialectOracleIndex = iota
+	dialectSnowflakeIndex
+	dialectPostgreSQLIndex
+	dialectMySQLIndex
+	dialectSQLServerIndex
+	dialectMariaDBIndex
+	dialectSQLiteIndex
+	dialectCount
+)
+
+// dialectPriority defines score indices and tie-breaking order.
+var dialectPriority = [dialectCount]SQLDialect{
+	dialectOracleIndex:     DialectOracle,
+	dialectSnowflakeIndex:  DialectSnowflake,
+	dialectPostgreSQLIndex: DialectPostgreSQL,
+	dialectMySQLIndex:      DialectMySQL,
+	dialectSQLServerIndex:  DialectSQLServer,
+	dialectMariaDBIndex:    DialectMariaDB,
+	dialectSQLiteIndex:     DialectSQLite,
+}
+
+// The automaton is built lazily from the hint table. Each output bit identifies
+// one weighted hint, including duplicate patterns with different dialects.
+//
+// States are stored premultiplied: a state value is node*detectorStride, so the
+// transition lookup is trans[state+class] with no multiply on the dependent
+// load chain, and the outputs of a state are detectorOutputs[state>>detectorShift].
+const matcherClasses = 30
+
+const (
+	detectorShift  = 5
+	detectorStride = 1 << detectorShift
+)
+
+// Compile-time guard: a class count above the stride would alias transitions
+// into the next node's row.
+const _ = uint(detectorStride - matcherClasses)
+
+const (
+	classOther      = 0
+	classDigit      = 27
+	classUnderscore = 28
+	classSpace      = 29
+)
+
+// Per-byte flag bits. detFlagWord drives the word-boundary logic; the others
+// are OR-accumulated over the input into the quoting-style scores.
+// detFlagColonPair is never stored in the table: it is derived from two
+// consecutive colon bytes.
+const (
+	detFlagWord = 1 << iota
+	detFlagTick
+	detFlagLeft
+	detFlagRight
+	detFlagColon
+	detFlagColonPair = 1 << 7
+)
+
+type matcherHint struct {
+	length  int
+	dialect int
+	weight  int
+}
+
+var detectorOnce sync.Once
+
+// detectorByteClass maps a byte to its matcher class and detectorByteFlags to
+// its flag bits. Both fold ASCII case. Entries 128-255 are never read (bytes
+// >= 0x80 take the rune-decoding path and look up the folded ASCII rune); the
+// 256-entry size lets the compiler drop bounds checks on a byte index.
+var (
+	detectorByteClass [256]uint8
+	detectorByteFlags [256]uint8
+)
+var detectorTransitions []uint16
+var detectorOutputs []uint64
+var detectorHints []matcherHint
+
+func buildDetector() {
+	for c := 0; c < utf8.RuneSelf; c++ {
+		upper := byte(c)
+		if upper >= 'a' && upper <= 'z' {
+			upper -= 'a' - 'A'
+		}
+		switch {
+		case upper >= 'A' && upper <= 'Z':
+			detectorByteClass[c] = upper - 'A' + 1
+		case upper >= '0' && upper <= '9':
+			detectorByteClass[c] = classDigit
+		case upper == '_':
+			detectorByteClass[c] = classUnderscore
+		case upper == ' ':
+			detectorByteClass[c] = classSpace
+		}
+		if isWordChar(byte(c)) {
+			detectorByteFlags[c] |= detFlagWord
+		}
+	}
+	detectorByteFlags['`'] |= detFlagTick
+	detectorByteFlags['['] |= detFlagLeft
+	detectorByteFlags[']'] |= detFlagRight
+	detectorByteFlags[':'] |= detFlagColon
+
+	// An upper bound on trie nodes allows building without growing the scratch table.
+	maxNodes := 1 + 2*len("NVL")
+	for _, h := range dialectHints {
+		maxNodes += len(h.pattern)
+	}
+	if maxNodes*detectorStride > 1<<16 {
+		panic("dialect detector exceeds uint16 state capacity")
+	}
+	transitions := make([]uint16, maxNodes*matcherClasses)
+	outputs := make([]uint64, maxNodes)
+	fail := make([]uint16, maxNodes)
+	detectorHints = make([]matcherHint, 0, len(dialectHints)+2)
+	nodes := 1
+	add := func(pattern string, dialect, weight int) {
+		id := len(detectorHints)
+		if id >= 64 {
+			panic("dialect detector hints exceed 64-bit bitset capacity")
+		}
+		detectorHints = append(detectorHints, matcherHint{len(pattern), dialect, weight})
+		node := 0
+		for i := 0; i < len(pattern); i++ {
+			class := detectorByteClass[pattern[i]]
+			if class == classOther || class == classDigit {
+				panic("unsupported dialect hint byte")
+			}
+			index := node*matcherClasses + int(class)
+			next := transitions[index]
+			if next == 0 {
+				next = uint16(nodes)
+				nodes++
+				transitions[index] = next
+			}
+			node = int(next)
+		}
+		outputs[node] |= uint64(1) << id
+	}
+	for _, h := range dialectHints {
+		for i, d := range dialectPriority {
+			if h.dialect == d {
+				add(h.pattern, i, h.weight)
+				break
+			}
+		}
+	}
+	add("NVL", dialectOracleIndex, 1)
+	add("NVL", dialectSnowflakeIndex, 1)
+	queue := make([]uint16, 0, nodes)
+	for c := range matcherClasses {
+		if n := transitions[c]; n != 0 {
+			queue = append(queue, n)
+		}
+	}
+	for head := 0; head < len(queue); head++ {
+		n := int(queue[head])
+		f := int(fail[n])
+		outputs[n] |= outputs[f]
+		for c := range matcherClasses {
+			index := n*matcherClasses + c
+			child := transitions[index]
+			if child != 0 {
+				fail[child] = transitions[f*matcherClasses+c]
+				queue = append(queue, child)
+			} else {
+				transitions[index] = transitions[f*matcherClasses+c]
+			}
+		}
+	}
+	detectorTransitions = make([]uint16, nodes*detectorStride)
+	for n := range nodes {
+		for c := range matcherClasses {
+			detectorTransitions[n*detectorStride+c] = transitions[n*matcherClasses+c] << detectorShift
+		}
+	}
+	detectorOutputs = make([]uint64, nodes)
+	copy(detectorOutputs, outputs)
+}
+
 // DetectDialect attempts to identify the SQL dialect from SQL text.
 // It analyzes the SQL string for dialect-specific keywords and patterns,
 // returning the most likely dialect based on weighted keyword analysis.
 //
 // The detection uses a scoring system where each dialect-specific keyword
 // contributes a weight to its dialect's score. The dialect with the highest
-// total score wins. If no dialect-specific patterns are found, DialectGeneric
+// total score wins. Each hint contributes at most once. Ties are resolved in
+// the order Oracle, Snowflake, PostgreSQL, MySQL, SQL Server, MariaDB, SQLite.
+// If no dialect-specific patterns are found, DialectGeneric
 // is returned.
 //
 // Detection heuristics include:
@@ -135,81 +323,93 @@ func DetectDialect(sql string) SQLDialect {
 	if sql == "" {
 		return DialectGeneric
 	}
-
-	upper := strings.ToUpper(sql)
-	scores := make(map[SQLDialect]int)
-
-	// Check keyword-based hints
-	for _, hint := range dialectHints {
-		if containsWord(upper, hint.pattern) {
-			scores[hint.dialect] += hint.weight
+	scores := dialectScores(sql)
+	best := 0
+	result := DialectGeneric
+	for i, score := range scores {
+		if score > best {
+			best = score
+			result = dialectPriority[i]
 		}
 	}
-
-	// Syntactic checks for identifier quoting styles
-	if strings.Contains(sql, "`") {
-		scores[DialectMySQL] += 3
-	}
-	if strings.Contains(sql, "[") && strings.Contains(sql, "]") {
-		scores[DialectSQLServer] += 3
-	}
-	if strings.Contains(sql, "::") {
-		scores[DialectPostgreSQL] += 3
-	}
-
-	// NVL is shared between Oracle and Snowflake, so only add a small weight
-	if containsWord(upper, "NVL") {
-		scores[DialectOracle] += 1
-		scores[DialectSnowflake] += 1
-	}
-
-	// Find the dialect with the highest score
-	bestDialect := DialectGeneric
-	bestScore := 0
-	for dialect, score := range scores {
-		if score > bestScore {
-			bestScore = score
-			bestDialect = dialect
-		}
-	}
-
-	return bestDialect
+	return result
 }
 
-// containsWord checks if the uppercase SQL string contains the given pattern
-// as a whole word (not as a substring of another word). The pattern is expected
-// to already be uppercase.
-//
-// A word boundary is defined as either:
-//   - The start or end of the string
-//   - A non-alphanumeric, non-underscore character
-func containsWord(upper string, pattern string) bool {
-	idx := 0
-	patLen := len(pattern)
-	for {
-		pos := strings.Index(upper[idx:], pattern)
-		if pos == -1 {
-			return false
+// dialectScores streams uppercase characters through the matcher. Non-ASCII
+// uppercase runes cannot occur in an ASCII hint; non-ASCII runes that do not
+// fold to ASCII get class 0 and flags 0, which preserves both matching and
+// byte boundaries.
+// ASCII bytes take a table-driven fast path; only non-ASCII bytes decode a rune
+// (a few fold to ASCII under unicode.ToUpper, e.g. U+017F to 'S').
+func dialectScores(sql string) (scores [dialectCount]int) {
+	detectorOnce.Do(buildDetector)
+	var seen, pending, history uint64
+	var flagAcc, prevFlags uint8
+	state := 0
+	trans := detectorTransitions
+	// A match remains pending until the following byte establishes its end boundary.
+	for i := 0; i <= len(sql); {
+		var cls, fl uint8
+		if i < len(sql) {
+			c := sql[i]
+			i++
+			if c < utf8.RuneSelf {
+				cls, fl = detectorByteClass[c], detectorByteFlags[c]
+			} else {
+				r, n := utf8.DecodeRuneInString(sql[i-1:])
+				i += n - 1
+				if r = unicode.ToUpper(r); r < utf8.RuneSelf {
+					cls, fl = detectorByteClass[r], detectorByteFlags[r]
+				}
+			}
+			flagAcc |= fl &^ detFlagWord
+			if fl&prevFlags&detFlagColon != 0 {
+				flagAcc |= detFlagColonPair
+			}
+			prevFlags = fl
+		} else {
+			i++ // Feed a non-word sentinel to flush the final pending match.
 		}
-		absPos := idx + pos
-
-		// Check word boundary before the pattern
-		beforeOK := absPos == 0 || !isWordChar(upper[absPos-1])
-
-		// Check word boundary after the pattern
-		endPos := absPos + patLen
-		afterOK := endPos >= len(upper) || !isWordChar(upper[endPos])
-
-		if beforeOK && afterOK {
-			return true
+		word := fl&detFlagWord != 0
+		if !word {
+			for pending != 0 {
+				id := bits.TrailingZeros64(pending)
+				bit := uint64(1) << id
+				if seen&bit == 0 {
+					h := detectorHints[id]
+					scores[h.dialect] += h.weight
+					seen |= bit
+				}
+				pending &^= bit
+			}
+		} else {
+			pending = 0
 		}
-
-		// Move past this occurrence and continue searching
-		idx = absPos + 1
-		if idx >= len(upper) {
-			return false
+		state = int(trans[state+int(cls)])
+		out := detectorOutputs[state>>detectorShift] &^ seen
+		for out != 0 {
+			id := bits.TrailingZeros64(out)
+			bit := uint64(1) << id
+			if history&(uint64(1)<<(detectorHints[id].length-1)) == 0 {
+				pending |= bit
+			}
+			out &^= bit
+		}
+		history <<= 1
+		if word {
+			history |= 1
 		}
 	}
+	if flagAcc&detFlagTick != 0 {
+		scores[dialectMySQLIndex] += 3
+	}
+	if flagAcc&detFlagLeft != 0 && flagAcc&detFlagRight != 0 {
+		scores[dialectSQLServerIndex] += 3
+	}
+	if flagAcc&detFlagColonPair != 0 {
+		scores[dialectPostgreSQLIndex] += 3
+	}
+	return
 }
 
 // isWordChar returns true if the byte is an alphanumeric character or underscore.

@@ -6,7 +6,7 @@ Welcome! This guide will get you parsing SQL in under 5 minutes. No prior experi
 
 ## Step 1: Install GoSQLX (30 seconds)
 
-**Requirements**: Go 1.26+
+**Requirements**: Go 1.27+
 
 ### Option A: Install CLI Tool (Recommended)
 ```bash
@@ -21,7 +21,7 @@ go get github.com/ajitpratap0/GoSQLX
 **Verify installation:**
 ```bash
 # Check Go version
-go version  # Should show Go 1.26+
+go version  # Should show Go 1.27+
 
 # If you installed CLI:
 gosqlx --version
@@ -53,11 +53,11 @@ echo "SELECT COUNT(*) FROM orders GROUP BY status" | gosqlx analyze
 ```
 
 **Available CLI Commands:**
-- `validate` - Ultra-fast SQL validation with security scanning
+- `validate` - Ultra-fast SQL validation (syntax; use `lint --security` or `analyze --security` for the security scanner)
 - `format` - High-performance SQL formatting with style options
 - `analyze` - Advanced SQL analysis with complexity metrics
 - `parse` - AST structure inspection (JSON/text output)
-- `lint` - Check SQL code for style issues (rules L001-L010; all 30 rules run through the Go library with `gosqlx.Lint`)
+- `lint` - Check SQL style with L001-L010 by default. Use `gosqlx lint --profile full` for all 30 rules.
 - `transpile` - Convert SQL between dialects (MySQL ↔ PostgreSQL, PostgreSQL → SQLite)
 - `optimize` - Run optimization advisor (OPT-001 through OPT-020)
 - `action` - GitHub Actions integration with annotations
@@ -70,7 +70,7 @@ echo "SELECT COUNT(*) FROM orders GROUP BY status" | gosqlx analyze
 **More CLI examples:**
 ```bash
 # Security scanning for SQL injection
-gosqlx validate --security query.sql
+gosqlx analyze --security query.sql
 
 # Lint SQL files with auto-fix
 gosqlx lint --auto-fix queries/*.sql
@@ -78,8 +78,8 @@ gosqlx lint --auto-fix queries/*.sql
 # Start LSP server for VSCode/Neovim
 gosqlx lsp --log /tmp/lsp.log
 
-# Format with configuration
-gosqlx format --config .gosqlx.yml query.sql
+# Format with configuration (.gosqlx.yml in the current or home directory is read automatically)
+gosqlx format query.sql
 ```
 
 See [CLI Guide](CLI_GUIDE.md) for complete documentation.
@@ -148,9 +148,9 @@ func ValidateUserQuery(sql string) error {
 
     // With security scanning
     scanner := security.NewScanner()
-    result := scanner.Scan(sql)
-    if len(result.Threats) > 0 {
-        return fmt.Errorf("security threats detected: %v", result.Threats)
+    result := scanner.ScanSQL(sql)
+    if !result.IsClean() {
+        return fmt.Errorf("security findings: %v", result.Findings)
     }
 
     return nil
@@ -197,26 +197,22 @@ func ValidateCodeStyle(sql string) error {
     gosqlx validate migrations/*.sql
 
     # Check security
-    gosqlx validate --security queries/*.sql
+    gosqlx lint --security queries/*.sql
 
     # Enforce style
     gosqlx lint --fail-on-warn migrations/*.sql queries/*.sql
 
     # Format check
-    gosqlx format --check --diff queries/*.sql
+    gosqlx format --check queries/*.sql
 ```
 
 ### IDE Integration with LSP
 ```bash
-# Start LSP server for VSCode/Neovim
+# Start the LSP server for Neovim, Emacs and other editors
 gosqlx lsp --log /tmp/lsp.log
-
-# Or in VSCode settings.json
-{
-  "sql.lsp.command": "gosqlx",
-  "sql.lsp.args": ["lsp"]
-}
 ```
+
+For VS Code, install the [GoSQLX extension](https://gosqlx.dev/vscode/), which starts the server for you. Other editors are covered in the [LSP Guide](LSP_GUIDE.md).
 
 ---
 
@@ -251,7 +247,7 @@ gosqlx lsp --log /tmp/lsp.log
 
 - **Expanded Dialects:**
   - Snowflake at 100% QA pass (87/87: MATCH_RECOGNIZE, @stage, SAMPLE, QUALIFY, VARIANT, time-travel)
-  - ClickHouse 83% QA pass at v1.14.0, up from 53% (nested types, parametric aggregates, WITH FILL, CODEC); now 83/83 as of v1.15.0
+  - ClickHouse at 100% QA pass (83/83: nested types, parametric aggregates, WITH FILL, CODEC)
   - MariaDB with SEQUENCE, temporal tables, CONNECT BY
 
 - **IDE Integration:**
@@ -317,18 +313,18 @@ gosqlx validate "your SQL here"
 ## Feature Highlights
 
 ### Production-Ready Performance
-- **~0.6 µs** to parse a window-function query (parse stage only, Apple M4, Go 1.27; see `performance_baselines.json`)
+- **~0.5 µs** to parse a window-function query (parse stage only, Apple M4, Go 1.27; see `performance_baselines.json`)
 - **Zero race conditions** - validated with comprehensive concurrent testing
 
 ### SQL Compliance
 - **~80-85% SQL-99 compliance** including window functions, CTEs, set operations
-- **Snowflake at 100%** of the QA corpus (87/87); **ClickHouse at 100%** (83/83 as of v1.15.0)
+- **Snowflake at 100%** of the QA corpus (87/87); **ClickHouse at 100%** (83/83)
 - **Multi-dialect support** - PostgreSQL, MySQL, MariaDB, SQL Server, Oracle, SQLite, Snowflake, ClickHouse
 - **Full Unicode support** for international SQL processing
 
 ### Enterprise Features
 - **Thread-safe** - Race-free codebase confirmed through extensive testing
-- **Memory efficient** - 60-80% memory reduction with object pooling
+- **Memory efficient** - object pooling reduces allocations
 - **Security scanning** - Built-in SQL injection detection
 - **IDE integration** - LSP server for VSCode, Neovim, and other editors
 - **Code quality** - 30 linter rules for consistent SQL style

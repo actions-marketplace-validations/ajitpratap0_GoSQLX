@@ -16,8 +16,11 @@ package cmd
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"maps"
+	"slices"
 	"strings"
 
 	"gopkg.in/yaml.v3"
@@ -36,6 +39,8 @@ type CLIParserOptions struct {
 	Format     string
 	Verbose    bool
 	Dialect    string
+	// MaxFileSize is the largest file to read, in bytes; 0 means 10MB.
+	MaxFileSize int64
 }
 
 // Parser provides SQL parsing functionality with injectable output
@@ -66,11 +71,22 @@ func (p *Parser) Parse(input string) (*ParserResult, error) {
 	result := &ParserResult{}
 
 	// Use robust input detection with security checks
-	inputResult, err := DetectAndReadInput(input)
+	inputResult, err := DetectAndReadInputLimit(input, p.Opts.MaxFileSize)
 	if err != nil {
+		if errors.Is(err, ErrEmptyFile) {
+			// An empty file is valid input with zero statements.
+			return p.ParseContent(nil)
+		}
 		result.Error = fmt.Errorf("input processing failed: %w", err)
 		return result, result.Error
 	}
+	return p.ParseContent(inputResult.Content)
+}
+
+// ParseContent parses SQL text that is already in memory (stdin): it is SQL by
+// definition, so no file-or-SQL detection is applied to it.
+func (p *Parser) ParseContent(content []byte) (*ParserResult, error) {
+	result := &ParserResult{}
 
 	// Acquire a tokenizer for the configured dialect (pooled for the default)
 	tkz, releaseTkz, err := tokenizerForDialect(p.Opts.Dialect)
@@ -81,7 +97,7 @@ func (p *Parser) Parse(input string) (*ParserResult, error) {
 	defer releaseTkz()
 
 	// Tokenize
-	tokens, err := tkz.Tokenize(inputResult.Content)
+	tokens, err := tkz.Tokenize(content)
 	if err != nil {
 		result.Error = fmt.Errorf("tokenization failed: %w", err)
 		return result, result.Error
@@ -94,9 +110,11 @@ func (p *Parser) Parse(input string) (*ParserResult, error) {
 		return result, nil
 	}
 
-	if !hasStatementTokens(tokens) {
-		result.Error = errNoStatements
-		return result, result.Error
+	// Empty, whitespace-only, comment-only and lone-';' input is valid and
+	// has zero statements: report an empty AST rather than an error.
+	if !hasStatementTokens(tokens, tkz.Comments) {
+		result.AST = ast.NewAST()
+		return result, nil
 	}
 
 	// Parse to AST with proper error handling for memory management
@@ -151,7 +169,7 @@ func (p *Parser) displayTokens(tokens []models.TokenWithSpan) error {
 	case "json":
 		encoder := json.NewEncoder(p.Out)
 		encoder.SetIndent("", "  ")
-		return encoder.Encode(map[string]interface{}{
+		return encoder.Encode(map[string]any{
 			"tokens": tokenList,
 			"count":  len(tokenList),
 		})
@@ -162,7 +180,7 @@ func (p *Parser) displayTokens(tokens []models.TokenWithSpan) error {
 				fmt.Fprintf(p.Err, "Warning: failed to close YAML encoder: %v\n", err)
 			}
 		}()
-		return encoder.Encode(map[string]interface{}{
+		return encoder.Encode(map[string]any{
 			"tokens": tokenList,
 			"count":  len(tokenList),
 		})
@@ -184,8 +202,8 @@ func (p *Parser) displayTokens(tokens []models.TokenWithSpan) error {
 
 // StatementDisplay represents a simplified statement for display
 type StatementDisplay struct {
-	Type    string                 `json:"type" yaml:"type"`
-	Details map[string]interface{} `json:"details,omitempty" yaml:"details,omitempty"`
+	Type    string         `json:"type" yaml:"type"`
+	Details map[string]any `json:"details,omitempty" yaml:"details,omitempty"`
 }
 
 // displayAST displays AST structure
@@ -196,10 +214,10 @@ func (p *Parser) displayAST(result *ParserResult) error {
 	}
 
 	type ASTDisplay struct {
-		Type       string                 `json:"type" yaml:"type"`
-		Statements []StatementDisplay     `json:"statements" yaml:"statements"`
-		TokenCount int                    `json:"token_count" yaml:"token_count"`
-		Metadata   map[string]interface{} `json:"metadata" yaml:"metadata"`
+		Type       string             `json:"type" yaml:"type"`
+		Statements []StatementDisplay `json:"statements" yaml:"statements"`
+		TokenCount int                `json:"token_count" yaml:"token_count"`
+		Metadata   map[string]any     `json:"metadata" yaml:"metadata"`
 	}
 
 	var statements []StatementDisplay
@@ -215,8 +233,8 @@ func (p *Parser) displayAST(result *ParserResult) error {
 		Type:       "AST",
 		Statements: statements,
 		TokenCount: len(result.Tokens),
-		Metadata: map[string]interface{}{
-			"parser_version": "2.0.0-alpha",
+		Metadata: map[string]any{
+			"parser_version": Version,
 			"sql_compliance": "~80-85% SQL-99",
 			"features":       []string{"CTEs", "Window Functions", "JOINs", "Set Operations"},
 		},
@@ -240,10 +258,9 @@ func (p *Parser) displayAST(result *ParserResult) error {
 		fmt.Fprintf(p.Out, "\nStatements:\n")
 		for i, stmt := range display.Statements {
 			fmt.Fprintf(p.Out, "  [%d] %s\n", i+1, stmt.Type)
-			if stmt.Details != nil {
-				for key, value := range stmt.Details {
-					fmt.Fprintf(p.Out, "      %s: %v\n", key, value)
-				}
+			// Map order is random; print the details in key order.
+			for _, key := range slices.Sorted(maps.Keys(stmt.Details)) {
+				fmt.Fprintf(p.Out, "      %s: %v\n", key, stmt.Details[key])
 			}
 		}
 		return nil
@@ -323,7 +340,7 @@ func convertStatement(stmt ast.Statement) StatementDisplay {
 	}
 
 	// Add basic details based on statement type
-	details := make(map[string]interface{})
+	details := make(map[string]any)
 
 	switch s := stmt.(type) {
 	case *ast.SelectStatement:
@@ -388,8 +405,9 @@ type ParserFlags struct {
 // ParserOptionsFromConfig creates CLIParserOptions from config and CLI flags
 func ParserOptionsFromConfig(cfg *config.Config, flagsChanged map[string]bool, flags ParserFlags) CLIParserOptions {
 	opts := CLIParserOptions{
-		Format:  cfg.Output.Format,
-		Verbose: cfg.Output.Verbose,
+		Format:      cfg.Output.Format,
+		MaxFileSize: cfg.Validation.Security.MaxFileSize,
+		Verbose:     cfg.Output.Verbose,
 	}
 
 	// Override with CLI flags if explicitly set

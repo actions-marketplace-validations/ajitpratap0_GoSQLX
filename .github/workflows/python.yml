@@ -10,13 +10,18 @@ on:
       - 'go.sum'
       - '.github/workflows/python.yml'
   pull_request:
-    branches: [ main ]
+    branches: [ main, 'release/**' ]
     paths:
       - 'pkg/**'
       - 'python/**'
       - 'go.mod'
       - 'go.sum'
       - '.github/workflows/python.yml'
+  # Nightly full matrix, including macOS, which pull requests and pushes skip. Catches runner-image
+  # and Python drift between pushes that touch the bindings.
+  schedule:
+    - cron: '43 3 * * *'
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -33,16 +38,18 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ ubuntu-latest, macos-latest ]
+        # macOS runs nightly only: GitHub often has no arm64 macOS runner free and cancels the
+        # job ("not acquired by Runner of type hosted"), which turned commits on main red.
+        os: ${{ fromJSON((github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && '["ubuntu-latest","macos-latest"]' || '["ubuntu-latest"]') }}
         python-version: [ '3.10', '3.13' ]
 
     steps:
-    - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
     - name: Set up Go
-      uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+      uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
       with:
-        go-version: '1.26'
+        go-version: '1.27'
         check-latest: true
 
     - name: Set up Python
@@ -69,8 +76,8 @@ jobs:
 
     - name: Install pygosqlx
       run: |
-        python -m pip install --upgrade pip
-        python -m pip install -e "python[dev]"
+        python -m pip install --require-hashes -r python/requirements-dev.txt
+        python -m pip install --no-deps -e python
 
     - name: Smoke test (version() twice must not double-free)
       run: python -c "import pygosqlx as p; a = p.version(); b = p.version(); assert a == b, (a, b); print('libgosqlx', a, 'pygosqlx', p.__version__)"

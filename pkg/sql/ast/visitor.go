@@ -29,6 +29,8 @@
 
 package ast
 
+import "sync"
+
 // Visitor defines an interface for traversing the AST using the visitor pattern.
 //
 // The Visitor interface enables systematic traversal of the Abstract Syntax Tree
@@ -97,6 +99,10 @@ type Visitor interface {
 // Walk performs a depth-first traversal of the Abstract Syntax Tree starting
 // from the given node. It uses the Visitor interface to allow custom processing
 // at each node.
+//
+// In a hand-built tree, a Node holding a typed nil pointer is still visited.
+// Return a nil visitor for that node to prune it before reading its children.
+// Descending into a typed nil can panic if Children has a value receiver.
 //
 // Traversal Algorithm:
 //  1. Call v.Visit(node) for the current node
@@ -173,32 +179,157 @@ func Walk(v Visitor, node Node) error {
 	if node == nil {
 		return nil
 	}
+	if isLeaf(node) {
+		// A leaf has no children to buffer: skip the pool.
+		visitor, err := v.Visit(node)
+		if err != nil || visitor == nil {
+			return err
+		}
+		_, err = visitor.Visit(nil)
+		return err
+	}
+	w := getWalker()
+	defer putWalker(w)
+	return w.walk(v, node)
+}
 
+// isLeaf reports whether n is one of the childless node types that make up
+// most of a parsed tree. A typed nil is not a leaf here: it takes the general
+// path, where its value-receiver Children() panics as it always has.
+func isLeaf(n Node) bool {
+	switch t := n.(type) {
+	case *Identifier:
+		return t != nil
+	case *LiteralValue:
+		return t != nil
+	}
+	return false
+}
+
+// walker holds the child buffer of one Walk or Inspect call. Every level of
+// the traversal appends its node's children to the end of buf, visits them by
+// index, and truncates buf back, so the whole walk shares one growing slice
+// instead of allocating a []Node per visited node. high is the largest length
+// buf reached: slots below it may still hold nodes and are cleared before the
+// walker returns to the pool.
+type walker struct {
+	buf  []Node
+	high int
+}
+
+// maxPooledWalkerBuf caps the buffer capacity kept in walkerPool so that one
+// pathological tree does not pin a large backing array.
+const maxPooledWalkerBuf = 16384
+
+var walkerPool = sync.Pool{
+	New: func() any { return &walker{buf: make([]Node, 0, 64)} },
+}
+
+func getWalker() *walker {
+	w, ok := walkerPool.Get().(*walker)
+	if !ok {
+		w = &walker{buf: make([]Node, 0, 64)}
+	}
+	return w
+}
+
+// putWalker clears every slot the walk wrote, so no AST stays reachable from
+// the pool, and returns w to the pool unless its buffer grew too large. It
+// runs deferred, so it also cleans up after a visitor error or panic.
+func putWalker(w *walker) {
+	if cap(w.buf) > maxPooledWalkerBuf {
+		return
+	}
+	clear(w.buf[:w.high])
+	w.buf, w.high = w.buf[:0], 0
+	walkerPool.Put(w)
+}
+
+// children appends node's children to w.buf and returns the bounds of the
+// appended range.
+func (w *walker) children(node Node) (start, end int) {
+	start = len(w.buf)
+	w.buf = appendChildren(w.buf, node)
+	end = len(w.buf)
+	if end > w.high {
+		w.high = end
+	}
+	return start, end
+}
+
+// walk is the recursive body of Walk. Children are read from w.buf by index
+// on every step because the recursive calls append beyond end and may move
+// the backing array.
+func (w *walker) walk(v Visitor, node Node) error {
 	visitor, err := v.Visit(node)
 	if err != nil {
 		return err
 	}
-
 	if visitor == nil {
 		return nil
 	}
 
-	for _, child := range childrenOf(node) {
-		if err := Walk(visitor, child); err != nil {
-			return err
+	start, end := w.children(node)
+	for i := start; i < end; i++ {
+		child := w.buf[i]
+		switch {
+		case child == nil:
+		case isLeaf(child):
+			// Inline walk of a childless node: no recursion, no buffer.
+			cv, err := visitor.Visit(child)
+			if err != nil {
+				return err
+			}
+			if cv != nil {
+				if _, err := cv.Visit(nil); err != nil {
+					return err
+				}
+			}
+		default:
+			if err := w.walk(visitor, child); err != nil {
+				return err
+			}
 		}
 	}
+	w.buf = w.buf[:start]
 
 	_, err = visitor.Visit(nil)
 	return err
 }
 
-// childrenOf returns n's children for Walk. For value-receiver nodes whose
-// Children() must address their own fields (JoinClause, WindowFrame,
-// MergeStatement, Insert, Delete, Update, FunctionDesc, TriggerReferencing,
-// TriggerExecBody) it uses the pointer-receiver childrenInPlace so the stored
-// struct is neither heap-copied nor detached from the AST (#557, #617). A concrete
-// type switch is used because it is a cheap type-word compare.
+// inspect is walk specialised for Inspect: it calls f directly instead of
+// going through the Inspector visitor, with the same order and pruning.
+func (w *walker) inspect(f func(Node) bool, node Node) {
+	if !f(node) {
+		return
+	}
+
+	start, end := w.children(node)
+	for i := start; i < end; i++ {
+		child := w.buf[i]
+		switch {
+		case child == nil:
+		case isLeaf(child):
+			if f(child) {
+				f(nil)
+			}
+		default:
+			w.inspect(f, child)
+		}
+	}
+	w.buf = w.buf[:start]
+
+	f(nil)
+}
+
+// childrenOf returns n's children in the order Walk visits them; Walk and
+// Inspect read them through appendChildren, which yields the same nodes into a
+// shared buffer. For value-receiver nodes whose Children() must address their
+// own fields (JoinClause, WindowFrame, MergeStatement, Insert, Delete, Update,
+// FunctionDesc, TriggerReferencing, TriggerExecBody) it uses the
+// pointer-receiver childrenInPlace so the stored struct is neither heap-copied
+// nor detached from the AST (#557, #617). A concrete type switch is used
+// because it is a cheap type-word compare.
 func childrenOf(n Node) []Node {
 	switch t := n.(type) {
 	case *JoinClause:
@@ -218,6 +349,10 @@ func childrenOf(n Node) []Node {
 	case *TriggerReferencing:
 		return t.childrenInPlace()
 	case *TriggerExecBody:
+		return t.childrenInPlace()
+	case *ExecStatement:
+		return t.childrenInPlace()
+	case *CreateRoutineStatement:
 		return t.childrenInPlace()
 	}
 	return n.Children()
@@ -268,6 +403,9 @@ func (f Inspector) Visit(node Node) (Visitor, error) {
 // Inspect is a convenience wrapper around Walk that allows AST traversal using
 // a simple function instead of implementing the full Visitor interface. It's
 // ideal for one-off traversals and simple node inspection tasks.
+//
+// As with Walk, prune typed nil pointers in hand-built trees by returning
+// false for those nodes. A nil interface marks the end of a subtree.
 //
 // Traversal Behavior:
 //   - Calls f(node) for each node in depth-first order
@@ -349,7 +487,20 @@ func (f Inspector) Visit(node Node) (Visitor, error) {
 //
 // See also: Walk(), Inspector, Visitor
 func Inspect(node Node, f func(Node) bool) {
-	_ = Walk(Inspector(f), node)
+	// Equivalent to Walk(Inspector(f), node): f(node), then the children when
+	// it returns true, then f(nil).
+	if node == nil {
+		return
+	}
+	if isLeaf(node) {
+		if f(node) {
+			f(nil)
+		}
+		return
+	}
+	w := getWalker()
+	defer putWalker(w)
+	w.inspect(f, node)
 }
 
 // VisitFunc is a function type that can be used to implement custom visitors

@@ -29,7 +29,7 @@ go get github.com/ajitpratap0/GoSQLX
 ```
 
 ### Minimum Go Version
-Go 1.26 or later is required.
+Go 1.27 or later is required.
 
 ### Import Packages
 
@@ -69,7 +69,7 @@ func main() {
 ### More Simple API Examples
 
 ```go
-// Validate SQL without full parsing
+// Validate SQL syntax; the parser builds and releases an AST
 if err := gosqlx.Validate("SELECT * FROM users"); err != nil {
     fmt.Println("Invalid SQL:", err)
 }
@@ -198,6 +198,64 @@ func BatchProcess(queries []string) ([][]models.TokenWithSpan, error) {
     
     return results, nil
 }
+```
+
+### Splitting SQL Scripts
+
+`gosqlx.SplitStatements(sql, dialect)` splits a script into statements so you can
+parse, validate or execute them one at a time. It ignores semicolons inside
+strings, quoted identifiers and comments, and returns segments without the
+terminating `;`; skip the empty ones.
+
+It also keeps compound
+statements whole (`BEGIN ... END` bodies of triggers, procedures and functions,
+`CASE ... END`, T-SQL `BEGIN TRY`, PostgreSQL `BEGIN ATOMIC`, Oracle `DECLARE`
+sections) and honours client batch separators, which it removes from the
+output: a line holding only `GO [n]` for `sqlserver`, `DELIMITER` for `mysql` and
+`mariadb`, and a line holding only `/` for `oracle`. Backslash escapes in strings
+follow the dialect you pass.
+
+```go
+package main
+
+import (
+	"fmt"
+	"log"
+	"strings"
+
+	"github.com/ajitpratap0/GoSQLX/pkg/gosqlx"
+	"github.com/ajitpratap0/GoSQLX/pkg/sql/keywords"
+)
+
+func main() {
+	script := `CREATE TABLE audit (n INT);
+DELIMITER //
+CREATE TRIGGER trg AFTER INSERT ON t FOR EACH ROW
+BEGIN
+  UPDATE audit SET n = n + 1;
+END//
+DELIMITER ;
+SELECT n FROM audit;`
+
+	for i, stmt := range gosqlx.SplitStatements(script, "mysql") {
+		stmt = strings.TrimSpace(stmt)
+		if stmt == "" {
+			continue
+		}
+		if _, err := gosqlx.ParseWithDialect(stmt, keywords.DialectMySQL); err != nil {
+			log.Fatalf("statement %d: %v", i+1, err)
+		}
+		fmt.Printf("%d: %s\n", i+1, strings.SplitN(stmt, "\n", 2)[0])
+	}
+}
+```
+
+Output:
+
+```text
+1: CREATE TABLE audit (n INT)
+2: CREATE TRIGGER trg AFTER INSERT ON t FOR EACH ROW
+3: SELECT n FROM audit
 ```
 
 ### Concurrent Processing
@@ -353,6 +411,140 @@ sql := `SELECT * FROM orders o
 sql := `SELECT * FROM employees e
         WHERE salary > (SELECT AVG(salary) FROM employees WHERE dept = e.dept)`
 ```
+
+### Checking SELECT references against a catalog
+
+With a populated `*schema.Catalog` from `pkg/schema`, opt in to checking
+schema-qualified tables and correlated references in scalar, IN and EXISTS
+subqueries. For example, given `public.users(id)` and `sales.orders(id)`:
+
+```go
+v := schema.NewScopedCatalogValidator(cat)
+issues, err := v.Validate(`SELECT u.id FROM public.users u
+    WHERE EXISTS (SELECT 1 FROM sales.orders o WHERE o.id = u.id)`)
+if err != nil {
+    return err // parse failure
+}
+for _, issue := range issues {
+    fmt.Println(issue.Severity, issue.Message)
+}
+```
+
+For a caller-owned AST, use `v.ValidateAST(tree)` or
+`schema.ValidateQueryScoped(tree, cat)`. Keep the catalog and tree read-only
+during validation. An alias hides the original table name, and the nearest
+matching alias wins.
+
+The scoped validator checks nonrecursive common table expressions (CTEs)
+in declaration order. Each body can reference earlier CTEs and visible outer
+queries. A bare table name resolves to the nearest visible CTE first, then
+uses `Catalog.ResolveTable`. A schema-qualified name always uses the catalog.
+
+```sql
+WITH users AS (SELECT id AS order_id FROM sales.orders),
+     recent(k) AS (SELECT order_id FROM users)
+SELECT r.k, u.id FROM recent r JOIN public.users u ON r.k = u.id
+```
+
+Here `users` exposes only `order_id`, while `public.users` retains `id`.
+A complete CTE column list overrides output names by position. Otherwise,
+the validator uses SELECT aliases and direct column names. Duplicate CTE
+declarations and lists longer than a known projection are errors. Shorter
+lists, duplicate or unnamed outputs, wildcards and unsupported CTE bodies
+produce incomplete-validation warnings. These CTE names still shadow
+catalog tables.
+
+Checks cover SELECT expressions, JOIN ON, JOIN USING, WHERE, GROUP BY, HAVING and ORDER BY.
+For `users u JOIN orders o USING (id)`, both inputs must supply exactly one
+`id`. The joined result exposes a single bare `id`, while `u.id` and `o.id`
+retain their original bindings. A later join can make the bare name ambiguous
+again. NATURAL joins and USING chains mixed with commas or parenthesized
+right inputs produce an incomplete-validation warning.
+
+Grouping checks compare direct column references in the current query. Outer
+references are constant within a correlated subquery. The validator does not
+prove that grouping expressions are equivalent or infer functional dependencies.
+
+An incomplete-validation warning means some references could not be checked.
+This applies to recursive or scalar WITH queries, set operations, derived outputs,
+unsupported sources and explicit column alias lists such as
+`users AS u(uid)`. In that example the validator reserves `u` but cannot
+verify which columns it exposes. Dialect-specific clauses and complex ambiguity
+rules are outside these checks. INSERT, UPDATE and DELETE use the existing
+catalog validator. An empty diagnostic list does not guarantee database acceptance.
+
+### Tracing SELECT output columns
+
+With the same catalog, `schema.TraceSelectLineage` identifies the physical
+columns used by each output. This query returns two outputs named `k`. Only
+the first depends on `public.users.id`. The join condition is checked, but
+`sales.orders.id` does not contribute to either output value.
+
+```go
+tree, err := gosqlx.Parse(`SELECT u.id + 1 AS k, 42 AS k FROM public.users u
+    JOIN sales.orders o ON o.id = u.id`)
+if err != nil {
+    return err
+}
+defer ast.ReleaseAST(tree)
+report := schema.TraceSelectLineage(tree, cat)
+for _, output := range report.Outputs {
+    fmt.Println(output.Ordinal, output.Name, output.Resolved, output.Inputs)
+}
+if !report.Complete {
+    fmt.Println(report.Diagnostics)
+}
+```
+
+The function borrows the tree and catalog read-only. It supports a single
+SELECT with literals, columns, aliases, parentheses and simple arithmetic
+over physical tables. Simple JOIN ON and WHERE predicates can use comparisons,
+AND, OR, NOT, LIKE and null checks. Other forms such as IN and BETWEEN are
+outside this subset. Function calls, including COUNT and COALESCE, and
+window expressions produce unresolved outputs. Check the diagnostic for
+the output ordinal or the failing predicate clause.
+
+Inputs
+use catalog spelling and appear once per output in first-use order. A resolved
+constant has no inputs. An unresolved output has no partial inputs. Wildcards
+and unsupported query shapes return diagnostics without output ordinals.
+Qualify a physical column when another projection uses its name as an alias.
+Dialects can bind that bare name differently, so the report marks it unresolved.
+The traversal limits are 128 levels and 4,096 visits per expression.
+Use `Complete` to check the whole report and `Resolved` for individual outputs.
+Predicate dependencies are excluded, so this report alone cannot establish
+whether dropping a column is safe.
+
+### Tracing JOIN ON and WHERE dependencies
+
+Use `schema.TraceSelectDependencies` when you also need to know which
+columns determine whether a row appears. It embeds the same `LineageReport`
+and uses the same SELECT subset, diagnostics and traversal limits.
+
+```go
+tree, err := gosqlx.Parse(`SELECT u.id FROM public.users u
+    JOIN sales.orders o ON o.id = u.id WHERE o.id > 0`)
+if err != nil {
+    return err
+}
+defer ast.ReleaseAST(tree)
+deps := schema.TraceSelectDependencies(tree, cat)
+if deps.Complete {
+    fmt.Println(deps.Outputs[0].Inputs) // public.users.id
+    fmt.Println(deps.JoinOn[0].Inputs)  // sales.orders.id, public.users.id
+    fmt.Println(deps.Where.Inputs)      // sales.orders.id
+}
+```
+
+Each `JoinOn` entry corresponds to one join in source order. A later table
+cannot resolve a reference in an earlier join. Inputs are deduplicated
+within each clause in first-use order. A missing WHERE yields a nil
+`Where`. A constant predicate such as `WHERE 1 = 1` is resolved with no
+inputs. An unresolved predicate also has no inputs, but its `Resolved`
+flag is false. Inspect individual flags and diagnostics when `Complete`
+is false. Unsupported query shapes, including wildcard projections,
+return neither output nor predicate lists. A complete report describes
+only this query and catalog, so check other consumers before a migration.
 
 ### Window Functions (SQL-99)
 
@@ -987,6 +1179,23 @@ func LintSQL(sql string) error {
 }
 ```
 
+`gosqlx.Lint` and
+`gosqlx.LintWithDialect` return an error for SQL that does not tokenize or parse.
+The error wraps `gosqlx.ErrTokenize` or `gosqlx.ErrSyntax`, and the result is
+still returned with the violations of the text and token rules, so the function
+above reports invalid SQL instead of calling it clean. To keep those violations,
+check for the two errors before returning:
+
+```go
+result, err := gosqlx.Lint("SELEC 1")
+if errors.Is(err, gosqlx.ErrSyntax) || errors.Is(err, gosqlx.ErrTokenize) {
+    fmt.Println("invalid SQL:", err)
+    // result is not nil here and may still hold text-rule violations
+}
+```
+
+`gosqlx lint` on the command line exits 1 for such input.
+
 ### Rule Categories
 
 | Category | Rules | Examples |
@@ -1319,7 +1528,8 @@ gosqlx validate query1.sql query2.sql query3.sql
 
 ### Format Command
 
-Format SQL with intelligent indentation:
+Format SQL with consistent indentation. The formatter keeps comments and optimizer
+hints, and `--no-uppercase` writes every keyword in lower case; see the [CLI Guide](CLI_GUIDE.md#comments-hints-and-keyword-case).
 
 ```bash
 # Format and print to stdout
@@ -1343,12 +1553,9 @@ Example formatting:
 SELECT u.id,u.name,o.total FROM users u JOIN orders o ON u.id=o.user_id WHERE u.active=true
 
 # After:
-SELECT
-  u.id,
-  u.name,
-  o.total
+SELECT u.id, u.name, o.total
 FROM users u
-JOIN orders o ON u.id = o.user_id
+INNER JOIN orders o ON u.id = o.user_id
 WHERE u.active = true
 ```
 
@@ -1370,14 +1577,17 @@ gosqlx analyze --format json query.sql
 Example output:
 
 ```
-SQL Analysis Results:
-  Query Type: SELECT
-  Table Count: 3
-  Join Count: 2
-  Subquery Count: 1
-  Complexity: Medium
-  Estimated Execution: Fast
+SQL Analysis Report
+Summary:
+   Overall Score: 92/100 (Grade: A)
+   Issues: 1 (Critical: 0, High: 0, Medium: 1, Low: 0)
+   Query Size: 43 characters, 1 statements, 1 lines
+Security Analysis: no security issues detected
+Performance Analysis: [MEDIUM] SELECT without WHERE clause may scan entire table
+Complexity Metrics: Overall: MEDIUM (Score: 9.5), JOINs: 0, Nesting: 3, Functions: 1
 ```
+
+`analyze` takes one file or query per run.
 
 ### Parse Command
 
@@ -1390,8 +1600,8 @@ gosqlx parse query.sql
 # Parse with JSON format
 gosqlx parse --format json query.sql
 
-# Parse with pretty-printed JSON
-gosqlx parse -f json --pretty query.sql
+# JSON output is always indented; extract one statement with jq
+gosqlx parse -f json query.sql | jq '.results.ast.statements[0]'
 
 # Parse and save to file
 gosqlx parse -f json -o output.json query.sql
@@ -1409,19 +1619,21 @@ gosqlx lint query.sql
 gosqlx lint *.sql
 ```
 
-### Security Scan Command
+### Security Scan
 
-Scan for SQL injection patterns:
+There is no `gosqlx security` subcommand. Scan for SQL injection patterns with
+`analyze --security` (report) or `lint --security` (style rules plus the scanner;
+findings exit non-zero), or call `security.ScanSQL` from Go:
 
 ```bash
-# Scan SQL file
-gosqlx security scan query.sql
+# Security-focused analysis of a SQL file
+gosqlx analyze --security query.sql
 
-# Scan with severity threshold
-gosqlx security scan --severity high user_input.sql
+# Same, as a JSON report
+gosqlx analyze --security -f json -o report.json query.sql
 
-# Scan and output JSON report
-gosqlx security scan --format json --output report.json query.sql
+# Style rules plus the security scanner (non-zero exit on findings)
+gosqlx lint --security user_input.sql
 ```
 
 ### LSP Command
@@ -1441,33 +1653,19 @@ gosqlx lsp --log /tmp/lsp.log --verbose
 Create `.gosqlx.yml` in your project root:
 
 ```yaml
-# SQL dialect
-dialect: postgresql
-
-# Formatting options
-formatting:
+format:
   indent: 2
   uppercase_keywords: true
   max_line_length: 80
 
-# Linting configuration
-linting:
-  enabled: true
-  rules:
-    L001: true
-    L002: true
-    L003: true
+validate:
+  dialect: postgresql
+  recursive: true
+  pattern: "*.sql"
 
-# Security scanning
-security:
-  enabled: true
-  severity_threshold: medium
-
-# LSP configuration
-lsp:
-  diagnostics_enabled: true
-  completion_enabled: true
-  hover_enabled: true
+output:
+  format: auto
+  verbose: false
 ```
 
 For complete configuration documentation, see [Configuration](CONFIGURATION.md).
@@ -1494,7 +1692,7 @@ gosqlx format -i migrations/*.sql
 gosqlx lint migrations/*.sql
 
 # 3. Security scan
-gosqlx security scan migrations/*.sql
+gosqlx lint --security migrations/*.sql
 
 # 4. Validate syntax
 gosqlx validate migrations/*.sql
@@ -1510,10 +1708,10 @@ echo "Validating SQL files..."
 gosqlx validate sql/*.sql || exit 1
 
 echo "Running linter..."
-gosqlx lint sql/*.sql || exit 1
+gosqlx lint --fail-on-warn sql/*.sql || exit 1
 
 echo "Security scan..."
-gosqlx security scan --severity high sql/*.sql || exit 1
+gosqlx lint --security sql/*.sql || exit 1
 
 echo "All checks passed!"
 ```
@@ -2105,15 +2303,15 @@ func BenchmarkTokenization(b *testing.B) {
 12. **Use configuration files** (`.gosqlx.yml`) for consistent team settings
 
 ### Performance
-13. **Benchmark critical paths** to ensure performance (target: 1M+ ops/sec)
+13. **Benchmark critical paths** to ensure performance
 14. **Use concurrent processing** for independent queries
 15. **Monitor with metrics** package for production observability
-16. **Leverage object pooling** for 60-80% memory reduction
+16. **Leverage object pooling** to reduce allocations
 
 ### CI/CD Integration
 17. **Validate SQL** in CI/CD pipelines with `gosqlx validate`
 18. **Format SQL** consistently with `gosqlx format -i`
-19. **Security scan** all SQL files with `gosqlx security scan`
+19. **Security scan** all SQL files with `gosqlx lint --security` or `gosqlx analyze --security`
 20. **Lint SQL** files to catch style issues early
 
 ### PostgreSQL-Specific
@@ -2134,16 +2332,16 @@ Example comprehensive workflow:
 
 ```bash
 # 1. Format all SQL files
-gosqlx format -i sql/**/*.sql
+gosqlx format -i sql/*.sql
 
-# 2. Run linter with configuration
-gosqlx lint sql/**/*.sql
+# 2. Run linter (style rules L001-L010)
+gosqlx lint sql/*.sql
 
-# 3. Security scan with high severity threshold
-gosqlx security scan --severity high sql/**/*.sql
+# 3. Security scan
+gosqlx lint --security sql/*.sql
 
 # 4. Validate all files
-gosqlx validate sql/**/*.sql
+gosqlx validate sql/*.sql
 
 # 5. Run Go tests with race detection
 go test -race ./...

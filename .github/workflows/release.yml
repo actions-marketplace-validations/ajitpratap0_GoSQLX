@@ -9,17 +9,11 @@ permissions:
   contents: read
 
 jobs:
-  release:
-    name: Release
+  version-check:
+    name: Check tag matches gosqlx.Version
     runs-on: ubuntu-latest
-    permissions:
-      contents: write # GoReleaser creates the GitHub release and uploads assets
-      actions: write  # dispatch downstream workflows (GITHUB_TOKEN release events start no workflows)
-    
     steps:
-    - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-      with:
-        fetch-depth: 0
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
     # The CLI's unstamped --version and the LSP report gosqlx.Version, so a
     # tag must match the Version const in pkg/gosqlx. Fail before building.
@@ -38,21 +32,85 @@ jobs:
         fi
         echo "tag ${TAG} matches gosqlx.Version ${src}"
 
+  # Same sharding as the Race Detector job in test.yml (scripts/race-shard.sh):
+  # one unsharded `task test:race` on a 4-vCPU runner starves the heavy race
+  # packages and can cross the 120s per-package timeout, which would stop the
+  # release after the tag is pushed.
+  race-shard:
+    name: Race Detector (shard ${{ matrix.shard }}/6)
+    needs: version-check
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5]
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
     - name: Set up Go
-      uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+      uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
       with:
-        go-version: '1.26'
+        go-version: '1.27'
+        check-latest: true
+
+    - name: Get dependencies
+      shell: bash
+      run: for i in 1 2 3; do go mod download && exit 0; echo "go mod download failed (attempt $i), retrying"; sleep $((i * 15)); done; exit 1
+
+    - name: Install Task
+      run: go install github.com/go-task/task/v3/cmd/task@v3.54.0
+
+    # pkg/cbinding is excluded (CGO); the release job runs it.
+    - name: Run tests with race detector
+      run: task test:race:shard SHARD=${{ matrix.shard }} SHARDS=6
+
+  # The race shards sample corpus sweeps and skip timing-ratio and script
+  # tests under -race; run those packages in full without it, as the Tests
+  # workflow does, so a release is validated by the same checks.
+  race-sampled-full:
+    name: Race-sampled tests (full, no race)
+    needs: version-check
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+    - name: Set up Go
+      uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+      with:
+        go-version: '1.27'
+        check-latest: true
+
+    - name: Get dependencies
+      shell: bash
+      run: for i in 1 2 3; do go mod download && exit 0; echo "go mod download failed (attempt $i), retrying"; sleep $((i * 15)); done; exit 1
+
+    - name: Run race-sampled packages without the race detector
+      run: bash scripts/race-sampled-full.sh
+
+  release:
+    name: Release
+    needs: [race-shard, race-sampled-full]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write # GoReleaser creates the GitHub release and uploads assets
+      actions: write  # dispatch downstream workflows (GITHUB_TOKEN release events start no workflows)
+    
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        fetch-depth: 0
+
+    - name: Set up Go
+      uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+      with:
+        go-version: '1.27'
         check-latest: true
 
     - name: Install Task
       run: go install github.com/go-task/task/v3/cmd/task@v3.54.0
 
-    # Runs the pure-Go test suite via Taskfile (test:race excludes pkg/cbinding
-    # because it requires CGO). We run cbinding tests separately below with
-    # CGO_ENABLED=1 so the tagged release is validated against both build modes.
-    - name: Run tests (race, no CGO)
-      run: task test:race
-
+    # The pure-Go race suite ran in the race-shard jobs; cbinding needs CGO
+    # and is validated here so the tagged release covers both build modes.
     - name: Run cbinding tests (CGO)
       env:
         CGO_ENABLED: '1'
@@ -77,16 +135,16 @@ jobs:
         echo "current=${TAG} previous=${prev:-<none>}"
 
     - name: Run GoReleaser
-      uses: goreleaser/goreleaser-action@e435ccd777264be153ace6237001ef4d979d3a7a # v6.4.0
+      uses: goreleaser/goreleaser-action@a4f02ab5355a589de60d917a659ce617ed19b3de # v7.3.0
       with:
         distribution: goreleaser
-        version: latest
+        version: '~> v2'
         args: release --clean
       env:
         GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
     - name: Upload assets
-      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
       with:
         name: dist
         path: dist/
@@ -99,6 +157,19 @@ jobs:
         GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         TAG: ${{ github.ref_name }}
       run: gh workflow run glama-sync.yml --repo "$GITHUB_REPOSITORY" --ref main -f tag="$TAG"
+
+    # Publish the MCP server image only after the tests and GoReleaser have
+    # passed. Stable tags also move X.Y and latest; a prerelease gets only its
+    # own tag. Releases are tagged on main in version order, so the tag being
+    # released is the newest one.
+    - name: Dispatch container image publish
+      env:
+        GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        TAG: ${{ github.ref_name }}
+      run: |
+        latest=false
+        [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] && latest=true
+        gh workflow run container.yml --repo "$GITHUB_REPOSITORY" --ref main -f tag="$TAG" -f latest="$latest"
 
     - name: Dispatch MCP Registry publish
       env:

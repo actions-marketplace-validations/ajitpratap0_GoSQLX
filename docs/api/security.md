@@ -34,6 +34,9 @@ const (
 type PatternType string
 
 const (
+    PatternInputTooLarge  PatternType = "INPUT_TOO_LARGE"
+    PatternUnionInjection PatternType = "UNION_INJECTION"
+    PatternUnionGeneric   PatternType = "UNION_GENERIC"
     PatternTautology     PatternType = "TAUTOLOGY"
     PatternComment       PatternType = "COMMENT_BYPASS"
     PatternStackedQuery  PatternType = "STACKED_QUERY"
@@ -52,8 +55,8 @@ type Finding struct {
     Pattern     PatternType // Pattern type detected
     Description string      // Description of the finding
     Risk        string      // Risk explanation
-    Line        int         // Line number (if available)
-    Column      int         // Column number (if available)
+    Line        int         // 1-based line of the finding
+    Column      int         // 1-based column of the finding
     SQL         string      // SQL snippet (if available)
     Suggestion  string      // Fix suggestion
 }
@@ -89,12 +92,20 @@ scanner, err := security.NewScannerWithSeverity(security.SeverityHigh)
 ```
 
 ### `(s *Scanner) Scan(ast *ast.AST) *ScanResult`
-Scan parsed AST for security issues.
+Scan the full parsed AST, including nested queries, CTEs, expressions, joins,
+DML conditions and table functions. Statements retained as raw text (such as
+utility statements and unsupported statements) are checked through `ScanSQL`.
+A nil AST returns an empty result. Findings carry the position of the AST node
+(or of the statement when the node has none) and `Scan` applies the same rules
+as `ScanSQL`, including stacked statements.
 
 ```go
 scanner := security.NewScanner()
-ast, _ := gosqlx.Parse(sql)
-result := scanner.Scan(ast)
+tree, err := gosqlx.Parse(sql)
+if err != nil {
+    log.Fatal(err)
+}
+result := scanner.Scan(tree)
 
 for _, finding := range result.Findings {
     fmt.Printf("[%s] %s: %s\n", finding.Severity, finding.Pattern, finding.Description)
@@ -102,7 +113,28 @@ for _, finding := range result.Findings {
 ```
 
 ### `(s *Scanner) ScanSQL(sql string) *ScanResult`
-Scan raw SQL string for injection patterns (useful for patterns not in AST).
+Scan the complete raw SQL input for patterns, including comments and statements
+that may not be represented as expression nodes in the AST. The input is
+tokenized, so strings, quoted identifiers and comments never match as code, and
+predicates made of constants are folded (`1=1`, `2>1`, `'x' LIKE 'x'`,
+`1 BETWEEN 0 AND 2`, `1 IN (1)`). Matching combines the raw view with
+comment-normalised views that account for backslash escape modes, nested block
+comments, MySQL/MariaDB comments and executable comments. This method has no
+dialect parameter and considers multiple lexical interpretations. Input that
+is a fragment of a statement (`' OR '1'='1`, `admin'--`) is analysed as if it
+started inside a string literal. Each finding has a 1-based `Line` and `Column`
+in the input.
+
+Recognised dollar-quoted string bodies (`$$...$$` and `$tag$...$tag$`) are
+excluded from matching when their openers occur outside strings, identifiers
+and comments. This reduces findings on literal content; use the AST scan as
+well when dialect-specific structure matters.
+
+Inputs larger than `MaxScanInputSize` (10 MiB, measured in bytes) are not scanned.
+They produce one `PatternInputTooLarge` finding with `SeverityCritical`, even
+when a minimum-severity filter is configured. `IsClean()` is false and
+`HasCritical()` is true for this result. Inputs within the limit are scanned
+in full, without prefix truncation.
 
 ```go
 scanner := security.NewScanner()
@@ -120,16 +152,19 @@ Returns true if no findings exist.
 
 ## Detection Patterns
 
-The scanner detects 8 pattern types:
+The scanner reports the following pattern categories:
 
-1. **Tautologies** - Always-true conditions (e.g., `1=1`, `'a'='a'`)
-2. **Comment Bypasses** - SQL comment-based injection (`--`, `/**/`, `#`)
-3. **UNION-Based Injection** - Data extraction via UNION SELECT
-4. **Stacked Queries** - Destructive statements after semicolon (`;DROP`, `;DELETE`)
+1. **Tautologies** - A constant-true predicate joined by `OR` (`OR 1=1`, `OR 2>1`, `OR TRUE`, `OR 'a' LIKE 'a'`; CRITICAL) or the whole `WHERE`/`HAVING` condition (`DELETE FROM t WHERE 1=1` is CRITICAL; on a `SELECT` it is MEDIUM, as in `WHERE 'a'='a'` or `HAVING 1=1`, except a numeric `WHERE 1=1` that is the whole condition or the leading `AND` term, which is not reported). `SET c = c + 1` and `JOIN ... ON 1=1` are not reported
+2. **Comment Bypasses** - A comment that truncates a statement mid-clause or follows a quote (`WHERE id = '1'--`); a comment after a complete statement is not reported
+3. **UNION-Based Injection** - `UNION SELECT` with an injection fingerprint; a plain `UNION` is not reported
+4. **Stacked Queries** - A statement after the first that is one of `DROP`, `DELETE`, `TRUNCATE`, `UPDATE`, `INSERT`, `ALTER`, `EXEC`, `EXECUTE`, `COPY`, `SYSTEM`, `UNLOAD`, `EXPORT`, `ATTACH`, `PRAGMA`, `GRANT`, `REVOKE`, `REPLACE`, `MERGE`, `CALL`, `LOAD`, `VACUUM`, `WAITFOR`, `SET ROLE`, `CREATE ROLE`/`USER`/`LOGIN` and similar (CRITICAL). Other statements (a second `SELECT`, `CREATE TABLE`, `SET`) are not reported. `BEGIN ... END` blocks, procedure and trigger bodies and `;` in strings or comments are not stacked
 5. **Time-Based Blind** - Time delay functions (SLEEP, WAITFOR DELAY, pg_sleep, BENCHMARK)
-6. **Out-of-Band** - Data exfiltration (xp_cmdshell, LOAD_FILE, UTL_HTTP)
+6. **Out-of-Band** - Data exfiltration and file access (xp_cmdshell, LOAD_FILE, UTL_HTTP, pg_read_file, lo_import, load_extension, ClickHouse `url`/`s3`/`remote` with a non-literal first argument)
 7. **Dangerous Functions** - Dynamic SQL execution (EXEC, sp_executesql, PREPARE FROM)
-8. **Boolean-Based** - Conditional logic exploitation
+8. **Boolean-Based** - Blind extraction such as `ASCII(SUBSTRING((SELECT ...), 1, 1)) > 64`
+9. **UNION Injection Fingerprints** (`PatternUnionInjection`) - Raw-SQL UNION whose branch is NULL-padded or reads a system catalog or server metadata; CRITICAL severity
+10. **Generic UNION** (`PatternUnionGeneric`) - Raw-SQL UNION whose branch is a column-count probe (`SELECT 1,2,3`) or selects a credential column; HIGH severity and may be legitimate SQL requiring review
+11. **Input Too Large** (`PatternInputTooLarge`) - Input exceeded the scan limit and was not inspected
 
 **Example:**
 ```go
@@ -141,23 +176,25 @@ result := scanner.ScanSQL(sql)
 // Finding: TAUTOLOGY, Severity: CRITICAL
 
 // Detect UNION injection
-sql := "SELECT * FROM products WHERE id = 1 UNION SELECT NULL, username, password FROM users"
+sql = "SELECT * FROM products WHERE id = 1 UNION SELECT NULL, NULL, NULL"
 result = scanner.ScanSQL(sql)
-// Finding: UNION_BASED, Severity: CRITICAL
+// Finding: UNION_INJECTION, Severity: CRITICAL (NULL-padded columns)
 
 // Detect time-based injection
-sql := "SELECT * FROM orders WHERE id = 1; SELECT SLEEP(5)"
+sql = "SELECT * FROM orders WHERE id = 1; SELECT SLEEP(5)"
 result = scanner.ScanSQL(sql)
 // Finding: TIME_BASED, Severity: HIGH
 
 // Clean SQL
-sql := "SELECT * FROM users WHERE id = $1"
+sql = "SELECT * FROM users WHERE id = $1"
 result = scanner.ScanSQL(sql)
 // result.IsClean() == true
 ```
 
 **Performance:**
-- Pre-compiled regex patterns for performance
+- Single-pass tokenizer with pooled buffers; function-name patterns are pre-compiled and literal-prefiltered
 - Thread-safe pattern compilation (sync.Once)
 - Precise system table matching (avoids false positives)
-- 100% detection rate on common injection patterns
+
+Findings are heuristics for review, not proof that SQL is safe or malicious.
+Use parameterised queries for untrusted values.

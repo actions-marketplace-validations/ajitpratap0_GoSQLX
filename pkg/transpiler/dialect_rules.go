@@ -15,6 +15,8 @@
 package transpiler
 
 import (
+	"sync"
+
 	"github.com/ajitpratap0/GoSQLX/pkg/sql/dialect"
 	"github.com/ajitpratap0/GoSQLX/pkg/sql/keywords"
 	"github.com/ajitpratap0/GoSQLX/pkg/transpiler/rules"
@@ -27,8 +29,9 @@ type dialectPair struct {
 var ruleRegistry = map[dialectPair][]RewriteRule{}
 
 func init() {
+	// Pair rules are written for a canonical dialect pair: MariaDB is a MySQL
+	// family dialect, so a MariaDB source or target uses the MySQL rules.
 	register(keywords.DialectMySQL, keywords.DialectPostgreSQL,
-		rules.MySQLAutoIncrementToSerial,
 		rules.MySQLBacktickToDoubleQuote,
 		rules.MySQLLimitCommaToOffset,
 		rules.MySQLBooleanToPgBool,
@@ -36,12 +39,19 @@ func init() {
 	register(keywords.DialectPostgreSQL, keywords.DialectMySQL,
 		rules.PgSerialToAutoIncrement,
 		rules.PgDoubleQuoteToBacktick,
-		rules.PgILikeToLower,
 	)
 	register(keywords.DialectPostgreSQL, keywords.DialectSQLite,
 		rules.PgSerialToIntegerPK,
 		rules.PgArrayToJSON,
 	)
+}
+
+// family folds MariaDB into MySQL for pair-rule lookup.
+func family(d keywords.SQLDialect) keywords.SQLDialect {
+	if d == keywords.DialectMariaDB {
+		return keywords.DialectMySQL
+	}
+	return d
 }
 
 func register(from, to keywords.SQLDialect, rs ...RewriteRule) {
@@ -50,16 +60,65 @@ func register(from, to keywords.SQLDialect, rs ...RewriteRule) {
 }
 
 // RulesFor returns the registered rewrite rules for a dialect pair.
-// Returns nil (empty) for unregistered or same-dialect pairs.
+// Cross-dialect pairs include common row-limit rules; same-dialect pairs return nil.
 // Exported for testing.
 func RulesFor(from, to keywords.SQLDialect) []RewriteRule {
+	return buildRules(from, to, true)
+}
+
+type rulesKey struct {
+	from, to keywords.SQLDialect
+	pipes    bool
+}
+
+// rulesCache is immutable after rulesCacheOnce publishes it. Only the nine
+// supported dialects are cached; arbitrary caller strings cannot grow it.
+var (
+	rulesCacheOnce sync.Once
+	rulesCache     map[rulesKey][]RewriteRule
+)
+
+func rulesForSource(from, to keywords.SQLDialect, pipes bool) []RewriteRule {
+	rulesCacheOnce.Do(func() {
+		dialects := [...]keywords.SQLDialect{
+			keywords.DialectGeneric, keywords.DialectMySQL, keywords.DialectPostgreSQL,
+			keywords.DialectSQLite, keywords.DialectSQLServer, keywords.DialectOracle,
+			keywords.DialectSnowflake, keywords.DialectClickHouse, keywords.DialectMariaDB,
+		}
+		rulesCache = make(map[rulesKey][]RewriteRule, len(dialects)*len(dialects)*2)
+		for _, f := range dialects {
+			for _, t := range dialects {
+				for _, p := range [...]bool{false, true} {
+					rulesCache[rulesKey{f, t, p}] = buildRules(f, t, p)
+				}
+			}
+		}
+	})
+	if rs, ok := rulesCache[rulesKey{from, to, pipes}]; ok {
+		// Callers must never mutate the shared slice. rowLimitRule keeps all
+		// mutable traversal state per invocation, so its closure is safe to share.
+		return rs
+	}
+	return buildRules(from, to, pipes)
+}
+
+func buildRules(from, to keywords.SQLDialect, pipes bool) []RewriteRule {
 	if from == to {
 		return nil
 	}
-	rs := ruleRegistry[dialectPair{from, to}]
+	var rs []RewriteRule
+	if ff, ft := family(from), family(to); ff != ft {
+		// Never append into the registry's backing array.
+		rs = append(rs, ruleRegistry[dialectPair{ff, ft}]...)
+	}
+	// The row-limit pass walks every node anyway; it also feeds the dialect
+	// plan's scanner and then applies the plan, so the plan adds no traversal.
+	rs = append(rs, rowLimitRule(from, to, rules.NewPlan(from, to)))
+	if !pipes {
+		return rs
+	}
 	if r := pipesRule(from, to); r != nil {
-		// Full slice expression: never append into the registry's array.
-		return append(rs[:len(rs):len(rs)], r)
+		return append(rs, r)
 	}
 	return rs
 }
@@ -73,14 +132,11 @@ func pipesRule(from, to keywords.SQLDialect) RewriteRule {
 	toOr := dialect.Parse(string(to)).Capabilities().PipesAsLogicalOr
 	switch {
 	case !fromOr && toOr:
-		return rules.PgConcatToMySQLConcat
+		return rules.PgConcatToConcatFor(to)
 	case fromOr && !toOr:
-		return rules.PipesOrToKeywordOr
+		return rules.PipesOrForTarget(to)
+	case !fromOr && to == keywords.DialectSQLServer:
+		return rules.ConcatToSQLServerPlus
 	}
 	return nil
-}
-
-// rulesFor is the internal version used by Transpile.
-func rulesFor(from, to keywords.SQLDialect) []RewriteRule {
-	return RulesFor(from, to)
 }

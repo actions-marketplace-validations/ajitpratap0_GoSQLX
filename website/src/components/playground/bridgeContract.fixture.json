@@ -20,7 +20,11 @@
         "column": 1,
         "suggestion": "suggestion"
       }
-    ]
+    ],
+    "error_count": 0,
+    "warning_count": 1,
+    "info_count": 0,
+    "passed": false
   },
   "analyze": {
     "parse_error": "parse error",
@@ -76,5 +80,13 @@
         "category": "keyword"
       }
     ]
+  },
+  "format": {
+    "result": "SELECT 1",
+    "error": "format error"
+  },
+  "transpile": {
+    "result": "SELECT 1",
+    "error": "transpile error"
   }
 }

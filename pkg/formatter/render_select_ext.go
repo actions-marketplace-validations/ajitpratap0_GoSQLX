@@ -21,23 +21,45 @@
 package formatter
 
 import (
+	"reflect"
 	"strconv"
 	"strings"
 
 	"github.com/ajitpratap0/GoSQLX/pkg/sql/ast"
 )
 
-// noSelectExtras is the read-only stand-in selectExtras returns for a
-// statement without Extras. Nothing may write through it.
-var noSelectExtras ast.SelectExtras
+// Read-only views of the optional dialect metadata. The DialectExtras
+// accessors return a copy of the whole struct, which the renderers would pay
+// once per field they read; these return the node's own metadata, or a
+// shared zero value when it has none. Never write through the result.
+var (
+	zeroSelectExtras ast.SelectExtras
+	zeroInsertExtras ast.InsertDialectFields
+	zeroDMLExtras    ast.DMLTargetFields
+)
 
-// selectExtras returns s.Extras, or a read-only empty SelectExtras when it is
-// nil, so the renderers can read the rarer clauses without nil checks.
+// dmlExtras returns the optional UPDATE / DELETE dialect fields, read-only.
+func dmlExtras(x *ast.DMLTargetFields) *ast.DMLTargetFields {
+	if x != nil {
+		return x
+	}
+	return &zeroDMLExtras
+}
+
+// selectExtras returns the optional SELECT dialect clauses, read-only.
 func selectExtras(s *ast.SelectStatement) *ast.SelectExtras {
 	if s.Extras != nil {
 		return s.Extras
 	}
-	return &noSelectExtras
+	return &zeroSelectExtras
+}
+
+// insertExtras returns the optional INSERT dialect fields, read-only.
+func insertExtras(i *ast.InsertStatement) *ast.InsertDialectFields {
+	if i.Extras != nil {
+		return i.Extras
+	}
+	return &zeroInsertExtras
 }
 
 // writeSelectPrologue writes the MySQL select modifiers and the TOP clause,
@@ -49,6 +71,10 @@ func writeSelectPrologue(sb *strings.Builder, s *ast.SelectStatement, f *nodeFor
 			sb.WriteString(" ")
 		}
 	}
+	if t := ast.SelectAsText(selectExtras(s).SelectAs); t != "" {
+		sb.WriteString(f.kw(t))
+		sb.WriteString(" ")
+	}
 	if s.Top == nil || s.Top.Count == nil {
 		return
 	}
@@ -56,10 +82,10 @@ func writeSelectPrologue(sb *strings.Builder, s *ast.SelectStatement, f *nodeFor
 	sb.WriteString(" ")
 	if ast.TopNeedsParens(s.Top) {
 		sb.WriteString("(")
-		sb.WriteString(FormatExpression(s.Top.Count, f.opts))
+		sb.WriteString(formatExpression(s.Top.Count, f.opts))
 		sb.WriteString(")")
 	} else {
-		sb.WriteString(FormatExpression(s.Top.Count, f.opts))
+		sb.WriteString(formatExpression(s.Top.Count, f.opts))
 	}
 	if s.Top.IsPercent {
 		sb.WriteString(" ")
@@ -79,11 +105,11 @@ func selectIntoSQL(in *ast.SelectInto, f *nodeFormatter) string {
 	sb.WriteString(" ")
 	switch in.Kind {
 	case ast.SelectIntoVariables:
-		sb.WriteString(exprListSQL(in.Targets))
+		sb.WriteString(f.exprListSQL(in.Targets))
 	case ast.SelectIntoOutfile, ast.SelectIntoDumpfile:
 		sb.WriteString(f.kw(in.Kind))
 		sb.WriteString(" ")
-		sb.WriteString(exprSQL(in.File))
+		sb.WriteString(f.exprSQL(in.File))
 		if in.Kind == ast.SelectIntoOutfile {
 			if in.CharacterSet != "" {
 				sb.WriteString(" ")
@@ -93,6 +119,30 @@ func selectIntoSQL(in *ast.SelectInto, f *nodeFormatter) string {
 			}
 			writeIntoFileOptions(&sb, "FIELDS", in.FieldsOptions, f)
 			writeIntoFileOptions(&sb, "LINES", in.LinesOptions, f)
+			if in.AndStdout {
+				sb.WriteString(" ")
+				sb.WriteString(f.kw("AND STDOUT"))
+			}
+			if in.Append {
+				sb.WriteString(" ")
+				sb.WriteString(f.kw("APPEND"))
+			}
+			if in.Truncate {
+				sb.WriteString(" ")
+				sb.WriteString(f.kw("TRUNCATE"))
+			}
+			if in.Compression != nil {
+				sb.WriteString(" ")
+				sb.WriteString(f.kw("COMPRESSION"))
+				sb.WriteString(" ")
+				sb.WriteString(f.exprSQL(in.Compression))
+				if in.CompressionLevel != nil {
+					sb.WriteString(" ")
+					sb.WriteString(f.kw("LEVEL"))
+					sb.WriteString(" ")
+					sb.WriteString(f.exprSQL(in.CompressionLevel))
+				}
+			}
 		}
 	default:
 		if t := ast.SelectIntoTemporaryText(in.Temporary); t != "" {
@@ -123,7 +173,7 @@ func writeIntoFileOptions(sb *strings.Builder, clause string, opts []ast.IntoFil
 		sb.WriteString(" ")
 		sb.WriteString(f.kw(kw))
 		sb.WriteString(" ")
-		sb.WriteString(exprSQL(o.Value))
+		sb.WriteString(f.exprSQL(o.Value))
 	}
 }
 
@@ -140,7 +190,7 @@ func arrayJoinSQL(a *ast.ArrayJoinClause, f *nodeFormatter) string {
 		if i > 0 {
 			sb.WriteString(", ")
 		}
-		sb.WriteString(exprSQL(e.Expr))
+		sb.WriteString(f.exprSQL(e.Expr))
 		if e.Alias != "" {
 			sb.WriteString(" ")
 			sb.WriteString(f.kw("AS"))
@@ -154,17 +204,21 @@ func arrayJoinSQL(a *ast.ArrayJoinClause, f *nodeFormatter) string {
 // groupBySQL renders the GROUP BY clause with its modifiers, or "" when the
 // statement has none.
 func groupBySQL(s *ast.SelectStatement, f *nodeFormatter) string {
-	m := s.DialectExtras().GroupByModifiers
+	m := selectExtras(s).GroupByModifiers
 	if len(s.GroupBy) == 0 && !m.All {
 		return ""
 	}
 	var sb strings.Builder
 	sb.WriteString(f.kw("GROUP BY"))
 	sb.WriteString(" ")
+	if m.Distinct {
+		sb.WriteString(f.kw("DISTINCT"))
+		sb.WriteString(" ")
+	}
 	if m.All {
 		sb.WriteString(f.kw("ALL"))
 	} else {
-		sb.WriteString(exprListSQL(s.GroupBy))
+		sb.WriteString(f.exprListSQL(s.GroupBy))
 	}
 	switch {
 	case m.WithRollup:
@@ -188,13 +242,17 @@ func writeHierarchical(sb *strings.Builder, s *ast.SelectStatement, f *nodeForma
 		sb.WriteString(f.clauseSep())
 		sb.WriteString(f.kw("QUALIFY"))
 		sb.WriteString(" ")
-		sb.WriteString(FormatExpression(s.Qualify, f.opts))
+		sb.WriteString(formatExpression(s.Qualify, f.opts))
 	}
-	if s.StartWith != nil {
+	startAfter := s.ConnectBy != nil && s.ConnectBy.StartWithAfter
+	writeStart := func() {
 		sb.WriteString(f.clauseSep())
 		sb.WriteString(f.kw("START WITH"))
 		sb.WriteString(" ")
-		sb.WriteString(FormatExpression(s.StartWith, f.opts))
+		sb.WriteString(formatExpression(s.StartWith, f.opts))
+	}
+	if s.StartWith != nil && !startAfter {
+		writeStart()
 	}
 	if s.ConnectBy != nil {
 		sb.WriteString(f.clauseSep())
@@ -204,8 +262,39 @@ func writeHierarchical(sb *strings.Builder, s *ast.SelectStatement, f *nodeForma
 			sb.WriteString(f.kw("NOCYCLE"))
 			sb.WriteString(" ")
 		}
-		sb.WriteString(FormatExpression(s.ConnectBy.Condition, f.opts))
+		sb.WriteString(formatExpression(s.ConnectBy.Condition, f.opts))
 	}
+	if s.StartWith != nil && startAfter {
+		writeStart()
+	}
+	if s.Extras != nil && s.Extras.Model != nil && s.Extras.Model.Text != "" {
+		// The Oracle MODEL clause is kept as written (see ast.ModelClause).
+		sb.WriteString(f.clauseSep())
+		sb.WriteString(f.kw("MODEL"))
+		sb.WriteString(" ")
+		sb.WriteString(s.Extras.Model.Text)
+	}
+}
+
+// writeOffsetClause writes the OFFSET clause, preceded by a clause separator.
+// It keeps ROWS when it was written or a FETCH clause follows.
+func writeOffsetClause(sb *strings.Builder, s *ast.SelectStatement, f *nodeFormatter) {
+	sb.WriteString(f.clauseSep())
+	sb.WriteString(f.kw("OFFSET"))
+	sb.WriteString(" ")
+	sb.WriteString(offsetValueSQL(s, f))
+	if selectExtras(s).OffsetRows || s.Fetch != nil {
+		sb.WriteString(" ")
+		sb.WriteString(f.kw(ast.OffsetRowsKeyword(s)))
+	}
+}
+
+// offsetValueSQL renders the OFFSET value: Offset, else OffsetExpr.
+func offsetValueSQL(s *ast.SelectStatement, f *nodeFormatter) string {
+	if s.Offset != nil {
+		return strconv.Itoa(*s.Offset)
+	}
+	return f.exprSQL(selectExtras(s).OffsetExpr)
 }
 
 // writeLimitOffsetClauses writes LIMIT BY, LIMIT and OFFSET, each preceded by
@@ -216,55 +305,102 @@ func writeLimitOffsetClauses(sb *strings.Builder, s *ast.SelectStatement, f *nod
 		sb.WriteString(f.clauseSep())
 		sb.WriteString(f.kw("LIMIT"))
 		sb.WriteString(" ")
-		sb.WriteString(exprSQL(lb.Count))
-		if lb.Offset != nil {
+		if lb.Comma && lb.Offset != nil {
+			sb.WriteString(f.exprSQL(lb.Offset))
+			sb.WriteString(", ")
+		}
+		sb.WriteString(f.exprSQL(lb.Count))
+		if lb.Offset != nil && !lb.Comma {
 			sb.WriteString(" ")
 			sb.WriteString(f.kw("OFFSET"))
 			sb.WriteString(" ")
-			sb.WriteString(exprSQL(lb.Offset))
+			sb.WriteString(f.exprSQL(lb.Offset))
 		}
 		sb.WriteString(" ")
 		sb.WriteString(f.kw("BY"))
 		sb.WriteString(" ")
-		sb.WriteString(exprListSQL(lb.Exprs))
+		sb.WriteString(f.exprListSQL(lb.Exprs))
+	}
+	// The order written wins: MySQL LIMIT offset, count (LimitComma) and
+	// PostgreSQL OFFSET m LIMIT n (OffsetFirst) are kept as written. Without
+	// either, two bind parameters written offset first are kept in that
+	// order for the dialects with LIMIT offset, count (limitCommaOperands),
+	// since parameters are bound in text order.
+	both := s.HasLimit() && s.HasOffset()
+	comma := selectExtras(s).LimitComma && both
+	offsetFirst := selectExtras(s).OffsetFirst && both && !comma
+	if !comma && !offsetFirst {
+		_, _, comma = limitCommaOperands(s, f.opts.Dialect)
+	}
+	if offsetFirst {
+		// PostgreSQL OFFSET m LIMIT n, in the order written.
+		writeOffsetClause(sb, s, f)
 	}
 	if s.HasLimit() {
 		sb.WriteString(f.clauseSep())
 		sb.WriteString(f.kw("LIMIT"))
 		sb.WriteString(" ")
+		if comma {
+			// MySQL LIMIT offset, count, as written.
+			sb.WriteString(offsetValueSQL(s, f))
+			sb.WriteString(", ")
+		}
 		switch {
 		case s.Limit != nil:
 			sb.WriteString(strconv.Itoa(*s.Limit))
-		case s.DialectExtras().LimitExpr != nil:
-			sb.WriteString(exprSQL(s.DialectExtras().LimitExpr))
+		case selectExtras(s).LimitExpr != nil:
+			sb.WriteString(f.exprSQL(selectExtras(s).LimitExpr))
 		default:
 			sb.WriteString(f.kw("ALL"))
 		}
-		if s.DialectExtras().LimitWithTies {
+		if selectExtras(s).LimitWithTies {
 			sb.WriteString(" ")
 			sb.WriteString(f.kw("WITH TIES"))
 		}
 	}
-	if s.HasOffset() {
-		sb.WriteString(f.clauseSep())
-		sb.WriteString(f.kw("OFFSET"))
-		sb.WriteString(" ")
-		if s.Offset != nil {
-			sb.WriteString(strconv.Itoa(*s.Offset))
-		} else {
-			sb.WriteString(exprSQL(s.DialectExtras().OffsetExpr))
-		}
-		if s.DialectExtras().OffsetRows || s.Fetch != nil {
-			sb.WriteString(" ")
-			sb.WriteString(f.kw(ast.OffsetRowsKeyword(s)))
-		}
+	if s.HasOffset() && !comma && !offsetFirst {
+		writeOffsetClause(sb, s, f)
 	}
 	if x := s.Extras; x != nil && x.RowsExamined != nil {
 		sb.WriteString(f.clauseSep())
 		sb.WriteString(f.kw("ROWS EXAMINED"))
 		sb.WriteString(" ")
-		sb.WriteString(exprSQL(x.RowsExamined))
+		sb.WriteString(f.exprSQL(x.RowsExamined))
 	}
+	if x := s.Extras; x != nil && x.Procedure != nil {
+		sb.WriteString(f.clauseSep())
+		sb.WriteString(f.kw("PROCEDURE"))
+		sb.WriteString(" ")
+		sb.WriteString(f.exprSQL(x.Procedure))
+	}
+}
+
+// limitCommaOperands returns the OFFSET and LIMIT values of a statement that
+// must be written LIMIT offset, count: both are placeholders, the offset
+// came first in the source (MySQL, MariaDB and SQLite LIMIT ?, ?), and the
+// dialect accepts the comma form or, like generic, keeps parameters as
+// written. Placeholders bind in text order, so writing
+// LIMIT count OFFSET offset would bind them the other way round.
+func limitCommaOperands(s *ast.SelectStatement, dialect string) (offset, count ast.Expression, ok bool) {
+	switch dialect {
+	case "mysql", "mariadb", "sqlite", "generic":
+	default:
+		return nil, nil, false
+	}
+	x := s.Extras
+	if x == nil || s.Limit != nil || s.Offset != nil || x.LimitWithTies || x.OffsetRows || s.Fetch != nil {
+		return nil, nil, false
+	}
+	o, ok1 := x.OffsetExpr.(*ast.LiteralValue)
+	c, ok2 := x.LimitExpr.(*ast.LiteralValue)
+	if !ok1 || !ok2 || o == nil || c == nil || o.Type != "placeholder" || c.Type != "placeholder" {
+		return nil, nil, false
+	}
+	op, cp := o.SourcePos(), c.SourcePos()
+	if op.Line == 0 || cp.Line == 0 || cp.Line < op.Line || (cp.Line == op.Line && cp.Column <= op.Column) {
+		return nil, nil, false
+	}
+	return o, c, true
 }
 
 // forOutputSQL renders " FOR JSON|XML|BROWSE ..." (with a leading space), or
@@ -284,7 +420,7 @@ func forOutputSQL(fo *ast.ForOutputClause, f *nodeFormatter) string {
 		sb.WriteString(f.kw(mode))
 		if fo.ModeArg != nil {
 			sb.WriteString("(")
-			sb.WriteString(exprSQL(fo.ModeArg))
+			sb.WriteString(f.exprSQL(fo.ModeArg))
 			sb.WriteString(")")
 		}
 	}
@@ -297,7 +433,7 @@ func forOutputSQL(fo *ast.ForOutputClause, f *nodeFormatter) string {
 		sb.WriteString(f.kw(name))
 		if o.Arg != nil {
 			sb.WriteString("(")
-			sb.WriteString(exprSQL(o.Arg))
+			sb.WriteString(f.exprSQL(o.Arg))
 			sb.WriteString(")")
 		}
 	}
@@ -327,7 +463,7 @@ func queryHintsSQL(hints []ast.QueryHint, f *nodeFormatter) string {
 			} else {
 				sb.WriteString(" ")
 			}
-			sb.WriteString(exprSQL(h.Value))
+			sb.WriteString(f.exprSQL(h.Value))
 		}
 		if h.HasArgs {
 			sb.WriteString(" (")
@@ -335,7 +471,7 @@ func queryHintsSQL(hints []ast.QueryHint, f *nodeFormatter) string {
 				if j > 0 {
 					sb.WriteString(", ")
 				}
-				sb.WriteString(exprSQL(a.Expr))
+				sb.WriteString(f.exprSQL(a.Expr))
 				if a.Unknown {
 					sb.WriteString(" ")
 					sb.WriteString(f.kw("UNKNOWN"))
@@ -401,7 +537,7 @@ func interpolateSQL(c *ast.InterpolateClause, f *nodeFormatter) string {
 			sb.WriteString(" ")
 			sb.WriteString(f.kw("AS"))
 			sb.WriteString(" ")
-			sb.WriteString(exprSQL(it.Expr))
+			sb.WriteString(f.exprSQL(it.Expr))
 		}
 	}
 	sb.WriteString(")")
@@ -422,7 +558,7 @@ func normalizeLimitForDialect(s *ast.SelectStatement, dialect string) {
 		s.Extras = &x
 		s.Extras.LimitAll = false
 	}
-	if s.Limit == nil && s.DialectExtras().LimitExpr == nil {
+	if s.Limit == nil && selectExtras(s).LimitExpr == nil {
 		return
 	}
 	newFetch := func(fetchType string) *ast.FetchClause {
@@ -431,7 +567,7 @@ func normalizeLimitForDialect(s *ast.SelectStatement, dialect string) {
 			v := int64(*s.Limit)
 			fc.FetchValue = &v
 		} else {
-			fc.FetchExpr = s.DialectExtras().LimitExpr
+			fc.FetchExpr = selectExtras(s).LimitExpr
 		}
 		return fc
 	}
@@ -449,7 +585,7 @@ func normalizeLimitForDialect(s *ast.SelectStatement, dialect string) {
 			v := int64(*s.Offset)
 			fc.OffsetValue = &v
 			s.Offset = nil
-		case s.DialectExtras().OffsetExpr == nil && defaultZero:
+		case selectExtras(s).OffsetExpr == nil && defaultZero:
 			var zero int64
 			fc.OffsetValue = &zero
 		}
@@ -467,7 +603,7 @@ func normalizeLimitForDialect(s *ast.SelectStatement, dialect string) {
 			moveOffset(s.Fetch, true)
 		} else {
 			// Simple TOP N
-			var count ast.Expression = s.DialectExtras().LimitExpr
+			var count ast.Expression = selectExtras(s).LimitExpr
 			if s.Limit != nil {
 				count = &ast.LiteralValue{Value: *s.Limit, Type: "int"}
 			}
@@ -483,4 +619,91 @@ func normalizeLimitForDialect(s *ast.SelectStatement, dialect string) {
 		moveOffset(s.Fetch, false)
 		clearLimit()
 	}
+}
+
+// tableSubqueryForDialect uses the same renderer as a top-level statement so
+// derived tables and JOIN operands receive target-dialect row-limit syntax.
+func tableSubqueryForDialect(s ast.Statement, f *nodeFormatter) string {
+	if f.opts.Dialect == "" {
+		return f.tableSubquerySQL(s)
+	}
+	return dialectSubquerySQL(s, f.opts)
+}
+
+// dialectSubquerySQL takes options by value so callers' closures need not
+// capture (and heap-allocate) the node formatter.
+func dialectSubquerySQL(s ast.Statement, parent ast.FormatOptions) string {
+	opts := nestedOpts(parent)
+	opts.NewlinePerClause = false
+	return formatStatement(s, opts)
+}
+
+// selectColumnsForDialect preserves expression SQL's parentheses and aliases
+// while routing embedded scalar queries through target-dialect rendering.
+// Only expressions containing a query need copying; the caller's AST stays intact.
+func selectColumnsForDialect(columns []ast.Expression, f *nodeFormatter) string {
+	plain := f.exprListSQL(columns)
+	// A scalar subquery always renders a SELECT keyword; without one the
+	// plain rendering is already correct and costs nothing extra.
+	if f.opts.Dialect == "" || !containsFoldASCII(plain, "select") {
+		return plain
+	}
+	hasQuery := false
+	visit := func(n ast.Node) bool {
+		if _, ok := n.(*ast.SubqueryExpression); ok {
+			hasQuery = true
+		}
+		return !hasQuery
+	}
+	queries := make([]bool, len(columns))
+	for i, column := range columns {
+		hasQuery = false
+		ast.Inspect(column, visit)
+		queries[i] = hasQuery
+	}
+	rendered := make([]string, len(columns))
+	for i, column := range columns {
+		if !queries[i] {
+			rendered[i] = f.exprSQL(column)
+			continue
+		}
+		value := copyRenderValue(reflect.ValueOf(column), make(map[uintptr]reflect.Value))
+		copy, ok := value.Interface().(ast.Expression)
+		if !ok {
+			rendered[i] = f.exprSQL(column)
+			continue
+		}
+		opts := f.opts
+		ast.Inspect(copy, func(n ast.Node) bool {
+			query, ok := n.(*ast.SubqueryExpression)
+			if !ok {
+				return true
+			}
+			query.Subquery = &ast.UtilityStatement{Text: dialectSubquerySQL(query.Subquery, opts)}
+			return false
+		})
+		rendered[i] = f.exprSQL(copy)
+	}
+	return strings.Join(rendered, ", ")
+}
+
+// containsFoldASCII reports whether s contains the lower-case ASCII word sub,
+// ignoring ASCII case, without allocating.
+func containsFoldASCII(s, sub string) bool {
+	for i := 0; i+len(sub) <= len(s); i++ {
+		j := 0
+		for ; j < len(sub); j++ {
+			c := s[i+j]
+			if 'A' <= c && c <= 'Z' {
+				c += 'a' - 'A'
+			}
+			if c != sub[j] {
+				break
+			}
+		}
+		if j == len(sub) {
+			return true
+		}
+	}
+	return false
 }

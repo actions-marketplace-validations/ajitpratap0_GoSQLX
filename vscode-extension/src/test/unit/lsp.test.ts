@@ -1,6 +1,5 @@
+import { describe as suite, test } from 'node:test';
 import * as assert from 'assert';
-import * as path from 'path';
-import * as os from 'os';
 
 /**
  * LSP Communication Tests for GoSQLX extension.

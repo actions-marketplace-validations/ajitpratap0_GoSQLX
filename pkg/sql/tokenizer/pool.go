@@ -16,8 +16,11 @@ package tokenizer
 
 import (
 	"bytes"
+	"math/bits"
 	"sync"
 
+	"github.com/ajitpratap0/GoSQLX/internal/alignedpool"
+	"github.com/ajitpratap0/GoSQLX/internal/poolstats"
 	"github.com/ajitpratap0/GoSQLX/pkg/metrics"
 	"github.com/ajitpratap0/GoSQLX/pkg/models"
 	sqldialect "github.com/ajitpratap0/GoSQLX/pkg/sql/dialect"
@@ -53,15 +56,13 @@ const maxRetainedTokBuf = 4096
 //   - 60-80% reduction in allocations
 //   - 95%+ pool hit rate in production workloads
 //   - Zero-allocation instance reuse when pool is warm
-var tokenizerPool = sync.Pool{
-	New: func() interface{} {
-		t, err := New()
-		if err != nil {
-			panic("gosqlx: failed to initialize tokenizer pool: " + err.Error())
-		}
-		return t
-	},
-}
+var tokenizerPool = alignedpool.New(func() any {
+	t, err := New()
+	if err != nil {
+		panic("gosqlx: failed to initialize tokenizer pool: " + err.Error())
+	}
+	return t
+})
 
 // GetTokenizer retrieves a Tokenizer instance from the pool.
 //
@@ -94,7 +95,7 @@ func GetTokenizer() *Tokenizer {
 
 	// Record pool metrics
 	metrics.RecordPoolGet(true) // Assume from pool (New() creates if empty)
-	metrics.RecordNamedPoolGet("tokenizer")
+	poolstats.Tokenizer.Get()
 
 	return t
 }
@@ -136,12 +137,18 @@ func PutTokenizer(t *Tokenizer) {
 		// is a plain field, so restoring it is a single assignment.
 		t.dialect = keywords.DialectPostgreSQL
 		t.strEscape = sqldialect.StringEscapeStrict
+		t.legacyBigQuery = false
+		// The logger is configuration like the dialect, so it is cleared here
+		// for the same reason.
+		t.traceToken = nil
+		t.keepExecComments = false
+		t.legacyLexing = false
 
 		tokenizerPool.Put(t)
 
 		// Record pool return
 		metrics.RecordPoolPut()
-		metrics.RecordNamedPoolPut("tokenizer")
+		poolstats.Tokenizer.Put()
 	}
 }
 
@@ -160,7 +167,6 @@ func PutTokenizer(t *Tokenizer) {
 //     copy it first if it must outlive those
 //   - Resets position tracking to initial values
 //   - Preserves lineStarts capacity up to 8192 entries (avoids reallocation); a larger slice is dropped
-//   - Clears debug logger reference
 //
 // State After Reset:
 //   - pos: Line 1, Column 0, Index 0
@@ -174,7 +180,7 @@ func PutTokenizer(t *Tokenizer) {
 //   - dialect: preserved (Reset also runs at the start of every
 //     Tokenize call, so the configured dialect must persist; the pool restores
 //     the default dialect in PutTokenizer instead)
-//   - logger: nil (must be set again if needed)
+//   - logger: preserved, like the dialect; PutTokenizer clears it
 //   - position column cursor: invalidated
 //
 // Performance: By preserving slice capacity, subsequent Tokenize() calls
@@ -205,7 +211,6 @@ func (t *Tokenizer) Reset() {
 
 	// Reset position tracking
 	t.pos = NewPosition(1, 0)
-	t.lineStart = Position{}
 
 	// Keep the lineStarts backing array for reuse up to maxRetainedLineStarts
 	// entries; a larger one (an input with many lines) is dropped so the pool
@@ -221,13 +226,13 @@ func (t *Tokenizer) Reset() {
 	// Invalidate the toSQLPosition line hint: it is only valid for the
 	// input and lineStarts it was built on.
 	t.posCacheLine = 0
+	t.curLi, t.curLS, t.nextLS = 0, 0, 0
 	t.tokStart = models.Location{}
 	t.inlLine, t.inlScan, t.inlCode = 0, 0, false
 
-	// Don't reset the dialect here: Reset also runs at the start of every
-	// Tokenize call, where the configured dialect must persist across calls.
-	// Dialect is restored to the default in PutTokenizer, at the pool boundary.
-	t.logger = nil
+	// Don't reset the dialect or the logger here: Reset also runs at the start
+	// of every Tokenize call, where both must persist across calls.
+	// PutTokenizer restores them at the pool boundary.
 
 	// Zero the used Comments (their Text is a substring of the previous
 	// input, which would otherwise stay pinned by the pooled tokenizer) and
@@ -243,16 +248,118 @@ func (t *Tokenizer) Reset() {
 	}
 	t.emitted = 0
 
+	// Executable comments, like Comments, hold substrings of the previous
+	// input.
+	clear(t.ExecutableComments)
+	t.ExecutableComments = t.ExecutableComments[:0]
+	t.inExec = false
+	t.execStart = 0
+
 	// Zero the scratch tokens and the Words handed out from the scratch slab
 	// (their strings belong to the previous input) and keep the backing
-	// arrays unless the token slice has grown large. useWordSlab never grows
-	// wordSlab past maxRetainedWordSlab.
-	if cap(t.tokBuf) > maxRetainedTokBuf {
-		t.tokBuf = nil
-	} else {
+	// arrays unless they have grown large. A large one that fits the shared
+	// caps goes, zeroed, to the shared pool for the next large script on any
+	// tokenizer; a larger one is dropped.
+	switch c := cap(t.tokBuf); {
+	case c <= maxRetainedTokBuf:
 		clear(t.tokBuf)
 		t.tokBuf = t.tokBuf[:0]
+	case c <= maxSharedTokBuf:
+		clear(t.tokBuf)
+		putSharedTokBuf(t.tokBuf[:0])
+		t.tokBuf = nil
+	default:
+		t.tokBuf = nil
 	}
 	clear(t.wordSlab[:t.wordSlabUsed])
 	t.wordSlabUsed = 0
+	if cap(t.wordSlab) > maxRetainedWordSlab {
+		// useWordSlab only borrows slabs this large from sharedWordSlabs, and
+		// never above maxSharedWordSlab.
+		putSharedWordSlab(t.wordSlab[:0])
+		t.wordSlab = nil
+	}
+}
+
+// maxSharedTokBuf is the largest scratch token slice capacity (in tokens,
+// about 4.5 MiB at 72 B per token) that Reset hands to sharedTokBufs instead
+// of dropping. Scratch calls whose estimate exceeds maxRetainedTokBuf borrow
+// from it, so a stream of scripts larger than about 25 KB reuses one buffer
+// instead of allocating and zeroing a new multi-megabyte slice per call.
+const maxSharedTokBuf = 64 << 10
+
+// maxSharedWordSlab is the largest Word slab (in Words, 32 B each on 64-bit
+// platforms, so 2 MiB) shared through sharedWordSlabs.
+const maxSharedWordSlab = 64 << 10
+
+// sharedClasses is the number of power-of-two size classes of the shared
+// pools: class c holds slabs whose capacity is at least 1<<c and below 2<<c,
+// and the largest shared capacity is 64<<10 (class 16).
+const sharedClasses = 17
+
+// sharedTokBufs and sharedWordSlabs hold the large scratch buffers that
+// outgrew the per-tokenizer retention caps, as *[]T with length 0 and every
+// element zero (the tokBuf and wordSlab invariants), so a slab taken from
+// them never keeps a previous caller's SQL alive. They are sync.Pools, one per
+// size class, so a request never pops a slab that is too small only to put it
+// back (which would make alternating script sizes allocate on every call). The
+// garbage collector empties them when idle, so they need no size bound.
+var (
+	sharedTokBufs   [sharedClasses]sync.Pool
+	sharedWordSlabs [sharedClasses]sync.Pool
+)
+
+// putClass is the class a slab of capacity c is filed under: the largest class
+// whose minimum capacity c still meets.
+func putClass(c int) int { return bits.Len(uint(c)) - 1 }
+
+// takeClass is the smallest class whose every slab has capacity of at least n.
+func takeClass(n int) int { return bits.Len(uint(n - 1)) }
+
+// putSharedTokBuf adds buf, which must have length 0, be all zero up to its
+// capacity and fit maxSharedTokBuf, to sharedTokBufs.
+func putSharedTokBuf(buf []models.TokenWithSpan) {
+	if cap(buf) == 0 {
+		return
+	}
+	sharedTokBufs[putClass(cap(buf))].Put(&buf)
+}
+
+// takeSharedTokBuf returns an empty, all-zero token slice with capacity of at
+// least n for a scratch call, borrowed from sharedTokBufs when one of a large
+// enough class is pooled and freshly allocated otherwise. n must exceed
+// maxRetainedTokBuf.
+func takeSharedTokBuf(n int) []models.TokenWithSpan {
+	cl := takeClass(n)
+	if cl >= sharedClasses {
+		return make([]models.TokenWithSpan, 0, n)
+	}
+	if p, ok := sharedTokBufs[cl].Get().(*[]models.TokenWithSpan); ok {
+		return (*p)[:0]
+	}
+	// Round up to the class size so the slab is reusable by every request of
+	// its class.
+	return make([]models.TokenWithSpan, 0, 1<<cl)
+}
+
+// putSharedWordSlab adds slab, which must have length 0, be all zero up to
+// its capacity and fit maxSharedWordSlab, to sharedWordSlabs.
+func putSharedWordSlab(slab []models.Word) {
+	if cap(slab) == 0 {
+		return
+	}
+	sharedWordSlabs[putClass(cap(slab))].Put(&slab)
+}
+
+// takeSharedWordSlab is takeSharedTokBuf for Word slabs. n must exceed
+// maxRetainedWordSlab.
+func takeSharedWordSlab(n int) []models.Word {
+	cl := takeClass(n)
+	if cl >= sharedClasses {
+		return make([]models.Word, 0, n)
+	}
+	if p, ok := sharedWordSlabs[cl].Get().(*[]models.Word); ok {
+		return (*p)[:0]
+	}
+	return make([]models.Word, 0, 1<<cl)
 }

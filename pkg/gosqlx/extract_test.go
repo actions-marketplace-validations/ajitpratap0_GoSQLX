@@ -15,6 +15,7 @@
 package gosqlx
 
 import (
+	"slices"
 	"sort"
 	"testing"
 
@@ -42,12 +43,7 @@ func stringSlicesEqual(a, b []string) bool {
 
 // Helper function to check if a string is in a slice
 func contains(slice []string, item string) bool {
-	for _, s := range slice {
-		if s == item {
-			return true
-		}
-	}
-	return false
+	return slices.Contains(slice, item)
 }
 
 func TestExtractTables_SimpleSelect(t *testing.T) {
@@ -134,8 +130,8 @@ func TestExtractTables_WithRecursiveCTE(t *testing.T) {
 	if !contains(tables, "employees") {
 		t.Errorf("Expected to find 'employees' table, got: %v", tables)
 	}
-	if !contains(tables, "org_chart") {
-		t.Errorf("Expected to find 'org_chart' CTE reference, got: %v", tables)
+	if contains(tables, "org_chart") {
+		t.Errorf("CTE name 'org_chart' must not be listed as a table, got: %v", tables)
 	}
 }
 

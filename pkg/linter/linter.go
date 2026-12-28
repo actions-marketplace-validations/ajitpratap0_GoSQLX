@@ -20,7 +20,11 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/ajitpratap0/GoSQLX/internal/emptyinput"
+	"github.com/ajitpratap0/GoSQLX/internal/stackgrow"
+	"github.com/ajitpratap0/GoSQLX/internal/tokscratch"
 	"github.com/ajitpratap0/GoSQLX/pkg/models"
+	"github.com/ajitpratap0/GoSQLX/pkg/sql/ast"
 	"github.com/ajitpratap0/GoSQLX/pkg/sql/keywords"
 	"github.com/ajitpratap0/GoSQLX/pkg/sql/parser"
 	"github.com/ajitpratap0/GoSQLX/pkg/sql/tokenizer"
@@ -156,29 +160,25 @@ func (l *Linter) Rules() []Rule {
 //
 // This affects dialect-specific syntax such as the MySQL/SQLite `?` positional
 // parameter placeholder or MySQL `LIMIT offset, count`.
-func (l *Linter) SetDialect(dialect keywords.SQLDialect) {
-	l.dialect = dialect
-}
-
-// acquireTokenizerAndParser returns a tokenizer, a release function for it, and
-// a parser configured for the linter's dialect.
 //
-// For the default dialect a pooled tokenizer is used (and returned to the pool
-// via the release function). For an explicit dialect a fresh, non-pooled
-// tokenizer is created so dialect-specific keyword state can't leak into pooled
-// tokenizers used by other callers. The caller owns releasing the parser via
-// (*parser.Parser).Release.
-func (l *Linter) acquireTokenizerAndParser() (*tokenizer.Tokenizer, func(), *parser.Parser) {
-	if l.dialect == "" || l.dialect == keywords.DialectUnknown {
-		tkz := tokenizer.GetTokenizer()
-		return tkz, func() { tokenizer.PutTokenizer(tkz) }, parser.NewParser()
+// Rules that implement DialectAware (such as L007) are replaced by copies bound
+// to the dialect, so their Fix methods, which Rules() exposes, apply the same
+// dialect. The rules slice passed to New is not modified.
+func (l *Linter) SetDialect(dialect keywords.SQLDialect) {
+	// Aliases and other casings (pg, MSSQL) resolve to the canonical name;
+	// an unknown name is kept as given.
+	if d, err := keywords.ResolveDialect(string(dialect)); err == nil {
+		dialect = d
 	}
-	if tkz, err := tokenizer.NewWithDialect(l.dialect); err == nil {
-		return tkz, func() {}, parser.NewParser(parser.WithDialect(string(l.dialect)))
+	l.dialect = dialect
+	bound := make([]Rule, len(l.rules))
+	for i, r := range l.rules {
+		if da, ok := r.(DialectAware); ok {
+			r = da.WithDialect(dialect)
+		}
+		bound[i] = r
 	}
-	// Fall back to the pooled default if the dialect tokenizer can't be built.
-	tkz := tokenizer.GetTokenizer()
-	return tkz, func() { tokenizer.PutTokenizer(tkz) }, parser.NewParser()
+	l.rules = bound
 }
 
 // LintFile lints a single SQL file.
@@ -228,6 +228,12 @@ func (l *Linter) LintFile(filename string) FileResult {
 // only text-based rules execute. If parsing fails, token-based rules still run.
 // This allows partial linting of syntactically invalid SQL.
 //
+// For every rule set, AST, node and token resources are borrowed only during
+// each Rule.Check call. Rules must materialize independent values or deep
+// copies and join asynchronous work before returning (see Rule.Check).
+// Resources remain alive through all checks, then are released even if a rule
+// returns an error or panics. Returned violations and syntax errors remain valid.
+//
 // Returns a FileResult containing violations. The Error field is only set if
 // a rule execution fails. Tokenization and parsing failures are recorded in
 // TokenizeError and ParseError (see FileResult.SyntaxError).
@@ -238,6 +244,21 @@ func (l *Linter) LintFile(filename string) FileResult {
 //	result := linter.LintString(sql, "<stdin>")
 //	fmt.Printf("Found %d violations\n", len(result.Violations))
 func (l *Linter) LintString(sql string, filename string) FileResult {
+	stackgrow.Reserve()
+	// Both pools reset dialect state when objects are returned. Keep them until
+	// every rule has finished using the tokens and AST.
+	tkz := tokenizer.GetTokenizer()
+	defer tokenizer.PutTokenizer(tkz)
+	// Executable comments (/*! .. */) stay comments: this code reproduces or
+	// classifies the source text and must not unwrap them.
+	tkz.KeepExecutableComments(true)
+	p := parser.GetParser()
+	defer parser.PutParser(p)
+	if l.dialect != "" && l.dialect != keywords.DialectUnknown {
+		tkz.SetDialect(l.dialect)
+		p.ApplyOptions(parser.WithDialect(string(l.dialect)))
+	}
+
 	result := FileResult{
 		Filename:   filename,
 		Violations: []Violation{},
@@ -245,33 +266,28 @@ func (l *Linter) LintString(sql string, filename string) FileResult {
 
 	// Create linting context
 	ctx := NewContext(sql, filename)
+	// Deferred before ReleaseAST below, so it runs after it: the node list is
+	// recycled once every rule has returned and the tree is gone.
+	defer ctx.releaseNodes()
 
 	// Attempt tokenization (best effort - some rules don't need it).
-	//
-	// For a non-default dialect use a fresh tokenizer/parser: the tokenizer
-	// pool's Reset does not clear dialect/keyword state, so a pooled tokenizer
-	// configured for a dialect would leak that state to later callers.
-	tkz, releaseTkz, p := l.acquireTokenizerAndParser()
-	defer releaseTkz()
-
-	tokens, tokenErr := tkz.TokenizeString(sql)
+	tokens, tokenErr := tokscratch.String(tkz, sql)
 	if tokenErr == nil {
 		ctx.WithTokens(tokens)
 
-		if hasStatementTokens(tokens) {
+		// Empty, whitespace-only and comment-only content has no statements:
+		// nothing to parse, and not a syntax error.
+		if hasStatementTokens(tokens, tkz.Comments) {
 			// Attempt parsing with position tracking (best effort - some rules are token-only)
-			defer p.Release()
 			astObj, parseErr := p.ParseFromModelTokens(tokens)
+			if astObj != nil {
+				defer ast.ReleaseAST(astObj)
+			}
 			ctx.WithAST(astObj, parseErr)
 			result.ParseError = parseErr
-		} else {
-			// Empty, whitespace-only and comment-only content has no
-			// statements: nothing to parse, and not a syntax error.
-			p.Release()
 		}
 	} else {
 		result.TokenizeError = tokenErr
-		p.Release()
 	}
 
 	// Run all rules
@@ -287,15 +303,13 @@ func (l *Linter) LintString(sql string, filename string) FileResult {
 	return result
 }
 
-// hasStatementTokens reports whether tokens holds anything besides the
-// end-of-input marker.
-func hasStatementTokens(tokens []models.TokenWithSpan) bool {
-	for i := range tokens {
-		if tokens[i].Token.Type != models.TokenTypeEOF {
-			return true
-		}
-	}
-	return false
+// hasStatementTokens reports whether the input holds anything to parse besides
+// the end-of-input marker and statement terminators (lone ';' has no
+// statements). A MySQL/MariaDB executable comment (/*! ... */) next to bare
+// terminators counts as content, because the tokenizer skips the comment but
+// the server runs it.
+func hasStatementTokens(tokens []models.TokenWithSpan, comments []models.Comment) bool {
+	return emptyinput.HasStatementTokens(tokens, comments)
 }
 
 // LintFiles lints multiple files in batch.

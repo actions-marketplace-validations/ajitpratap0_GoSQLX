@@ -15,7 +15,7 @@ Pick one of three setups:
 Install a specific release so that a new GoSQLX version cannot change your CI results overnight:
 
 ```bash
-go install github.com/ajitpratap0/GoSQLX/cmd/gosqlx@v1.16.0
+go install github.com/ajitpratap0/GoSQLX/cmd/gosqlx@v1.20.0
 ```
 
 Bump the version deliberately, in its own pull request, the same way you would bump any other linter.
@@ -42,9 +42,9 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with:
-          go-version: '1.26'
+          go-version: '1.27'
       - name: Install gosqlx
-        run: go install github.com/ajitpratap0/GoSQLX/cmd/gosqlx@v1.16.0
+        run: go install github.com/ajitpratap0/GoSQLX/cmd/gosqlx@v1.20.0
       - name: Validate and lint SQL
         run: gosqlx action --files '**/*.sql' --severity warning
       - name: Check formatting
@@ -66,15 +66,19 @@ A failing run prints annotations such as:
 
 followed by a summary and a non-zero exit status.
 
-The GoSQLX repository also publishes a composite action, `ajitpratap0/GoSQLX@v1`, that installs the CLI for you. Its `validate` and `format-check` inputs cover syntax and formatting:
+The GoSQLX repository also publishes a composite action, `ajitpratap0/GoSQLX@v1`, that installs the CLI for you. Its `validate`, `lint` and `format-check` inputs cover syntax, style rules and formatting:
 
 ```yaml
       - uses: ajitpratap0/GoSQLX@v1
         with:
           files: '**/*.sql'
           validate: true
+          lint: true
+          severity: error   # the default, warning, also fails on warnings
           format-check: true
 ```
+
+`lint: true` runs `gosqlx lint` on each file and fails the build at the `severity` input. Before v1.19.0 the lint step was advisory and never failed; with the default `severity: warning` it now fails on warnings too. With `gosqlx-version` pinned to v1.18.2 or earlier, `gosqlx lint` fails a file on any violation, so `severity: error` still fails on warnings. See [ACTION_README.md](../../ACTION_README.md#lint-severity).
 
 ## Any CI system
 
@@ -82,13 +86,14 @@ The same checks are three commands that exit with a non-zero status on failure:
 
 ```bash
 gosqlx validate -r --dialect postgresql ./sql      # syntax
-gosqlx lint -r ./sql                               # style rules L001 to L010
+gosqlx lint --fail-on-warn -r ./sql                # style rules L001 to L010
 gosqlx format --check $(git ls-files '*.sql')      # formatting
 ```
 
 Useful flags:
 
-- `validate --dialect` and `lint --dialect` select the SQL dialect: `postgresql`, `mysql`, `mariadb`, `sqlserver`, `oracle`, `sqlite`, `snowflake` or `clickhouse`.
+- `validate --dialect` and `lint --dialect` select the SQL dialect: `generic`, `postgresql`, `mysql`, `mariadb`, `sqlserver`, `oracle`, `sqlite`, `snowflake`, `bigquery`, `redshift` or `clickhouse`.
+- `lint` exits 1 on an error-severity violation or a syntax error. Warnings, such as L007 keyword case, fail the run only with `--fail-on-warn`, and info rules (L005, L006, L008, L010) never do. From v1.19.0 this holds for files too; earlier releases failed a file on any violation.
 - `lint --security` also runs the SQL injection scanner; see [Detect SQL injection in Go](detect-sql-injection-in-go.md).
 - `lint --max-length 120` sets the line length for rule L005.
 - `validate --output-format sarif --output-file results.sarif` writes SARIF for code scanning dashboards.
@@ -100,7 +105,7 @@ The same commands work as a pre-commit hook, which catches problems before they 
 # .git/hooks/pre-commit
 files=$(git diff --cached --name-only --diff-filter=ACM -- '*.sql')
 [ -z "$files" ] && exit 0
-gosqlx validate $files && gosqlx lint $files
+gosqlx validate $files && gosqlx lint --fail-on-warn $files
 ```
 
 ## A Go test with all 30 rules
@@ -179,7 +184,7 @@ To apply only some rules or change their settings, build a linter from `pkg/lint
 Turning on every rule at once on a large SQL directory usually produces hundreds of findings. A gradual path:
 
 1. Start with validation only (`gosqlx validate`). Broken SQL is never intentional.
-2. Add `gosqlx format --check` after one pull request that runs `gosqlx format -i` over the whole tree. Note that the formatter drops SQL comments; see [Format SQL in Go](format-sql-in-go.md#comments-are-not-preserved).
+2. Add `gosqlx format --check` after one pull request that runs `gosqlx format -i` over the whole tree. Releases before v1.17.0 drop SQL comments when formatting; v1.17.0 keeps them. See [Format SQL in Go](format-sql-in-go.md#comments-and-optimizer-hints).
 3. Enable lint rules a few at a time with `--rules`, fixing existing findings as you go. `gosqlx lint --auto-fix` fixes the whitespace and keyword-case rules automatically.
 
 ## Next steps

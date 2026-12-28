@@ -16,6 +16,8 @@ package ast
 
 import (
 	"fmt"
+
+	"github.com/ajitpratap0/GoSQLX/pkg/models"
 )
 
 // IndexType represents the indexing method used by an index
@@ -116,6 +118,10 @@ type AlterStatement struct {
 	// NameQuote records the delimiters of Name when they must be kept
 	// (see NameQuote).
 	NameQuote NameQuote
+	nameDots  NameDots
+	// Wait is the MariaDB lock-wait clause written after the table name:
+	// "WAIT n" (n decimal digits) or "NOWAIT"; empty when absent.
+	Wait string
 }
 
 func (a *AlterStatement) statementNode() {}
@@ -194,6 +200,10 @@ type AlterTableOperation struct {
 	// MODIFY (SQL Server ADD a INT, b INT; Oracle ADD (a INT, b INT)); it is
 	// nil for a single column. ColumnDef is its first element.
 	ColumnDefs []*ColumnDef
+	// Period is the PERIOD FOR SYSTEM_TIME (start, end) that ends a SQL
+	// Server ADD list (ADD vf ..., vt ..., PERIOD FOR SYSTEM_TIME (vf, vt));
+	// nil when absent.
+	Period *PeriodDefinition
 	// Parenthesized is true when the column definitions are wrapped in
 	// parentheses (Oracle / MySQL ADD (...), MODIFY (...)).
 	Parenthesized bool
@@ -233,11 +243,35 @@ type AlterTableOperation struct {
 	// ALTER COLUMN ... [SET DATA] TYPE.
 	DataType string
 	Using    Expression
+	// Collate is the COLLATE collation of ALTER COLUMN ... [SET DATA] TYPE t
+	// COLLATE c (PostgreSQL); CollateQuote records its delimiters (see
+	// NameQuote), which PostgreSQL needs to keep (COLLATE "C").
+	Collate      string
+	CollateQuote NameQuote
+	collateDots  NameDots
 	// Assignments, PartitionExpr and Where describe a ClickHouse UPDATE or
 	// DELETE mutation.
 	Assignments   []UpdateExpression
 	PartitionExpr Expression
 	Where         Expression
+
+	// Structured MySQL partition actions; Keyword identifies the action.
+	Partitioning         *PartitionBy
+	PartitionDefinitions []PartitionDefinition
+	PartitionNames       []*Ident
+	// PartitionAll is true when the action names ALL partitions.
+	PartitionAll bool
+	// PartitionCount is n of COALESCE PARTITION n and ADD PARTITION
+	// PARTITIONS n.
+	PartitionCount Expression
+	// ExchangeTable and Validation describe EXCHANGE PARTITION p WITH TABLE
+	// t [WITH | WITHOUT VALIDATION]; Validation is "", "WITH" or "WITHOUT".
+	ExchangeTable ObjectName
+	Validation    string
+
+	// Pos is the source position of the action's first word (zero when
+	// built by code).
+	Pos models.Location
 }
 
 func (a *AlterTableOperation) alterOperationNode() {}
@@ -260,6 +294,9 @@ func (a AlterTableOperation) Children() []Node {
 	}
 	if a.Constraint != nil {
 		children = append(children, a.Constraint)
+	}
+	if a.Period != nil {
+		children = append(children, a.Period)
 	}
 	if a.ProjectionSelect != nil {
 		children = append(children, a.ProjectionSelect)
@@ -305,13 +342,15 @@ const (
 	UpdateMutation
 	// DeleteMutation is the ClickHouse DELETE [IN PARTITION p] WHERE cond.
 	DeleteMutation
+	// AlterPartitioning is a structured MySQL partition action.
+	AlterPartitioning
 )
 
 // RoleOption represents an option in ROLE statement
 type RoleOption struct {
 	Name  string
 	Type  RoleOptionType
-	Value interface{} // Can be bool or Expression depending on Type
+	Value any // Can be bool or Expression depending on Type
 }
 
 // RoleOptionType identifies which role attribute is being set.
@@ -442,6 +481,7 @@ type AlterPolicyOperation struct {
 	Table string
 	// TableQuote records the delimiters of Table (see NameQuote).
 	TableQuote NameQuote
+	tableDots  NameDots
 	NewName    string
 	// NewNameQuote records the delimiters of NewName.
 	NewNameQuote NameQuote

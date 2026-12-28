@@ -86,8 +86,6 @@ func runCLI(t *testing.T, stdin *string, args ...string) cliResult {
 	return cliResult{stdout: out.String(), stderr: errOut.String(), err: err}
 }
 
-func str(s string) *string { return &s }
-
 func writeTemp(t *testing.T, name, content string) string {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), name)
@@ -107,8 +105,8 @@ func TestCLI_LintExitsNonZeroOnSyntaxErrors(t *testing.T) {
 		args    []string
 		wantErr bool
 	}{
-		{"stdin syntax error", str("SELEC FROM"), []string{"lint"}, true},
-		{"stdin valid", str("SELECT id FROM users"), []string{"lint"}, false},
+		{"stdin syntax error", new("SELEC FROM"), []string{"lint"}, true},
+		{"stdin valid", new("SELECT id FROM users"), []string{"lint"}, false},
 		{"file syntax error", nil, []string{"lint", bad}, true},
 		{"file valid", nil, []string{"lint", good}, false},
 		{"inline syntax error", nil, []string{"lint", "SELECT FROM WHERE ("}, true},
@@ -141,7 +139,7 @@ func TestCLI_LintAutoFixJudgesTheFixedText(t *testing.T) {
 		t.Fatalf("file not fixed: %q", got)
 	}
 
-	res = runCLI(t, str("SELECT id FROM users  \n"), "lint", "--auto-fix")
+	res = runCLI(t, new("SELECT id FROM users  \n"), "lint", "--auto-fix")
 	if res.err != nil {
 		t.Fatalf("stdin lint --auto-fix: %v\n%s", res.err, res.stdout)
 	}
@@ -161,20 +159,22 @@ func TestCLI_NoStatementsIsNotAnError(t *testing.T) {
 		}
 	}
 	// Comment-only stdin is the same: valid, and format echoes it.
-	res := runCLI(t, str("-- keep me\n"), "format")
+	res := runCLI(t, new("-- keep me\n"), "format")
 	if res.err != nil || strings.TrimSpace(res.stdout) != "-- keep me" {
 		t.Fatalf("format of a comment-only stdin = %q, %v", res.stdout, res.err)
 	}
-	if res = runCLI(t, str("-- keep me\n"), "validate"); res.err != nil {
+	if res = runCLI(t, new("-- keep me\n"), "validate"); res.err != nil {
 		t.Fatalf("validate of a comment-only stdin: %v", res.err)
 	}
-	// parse and analyze need a statement to show; they say so.
+	// parse is valid with zero statements; analyze prints an empty report
+	// (gosqlx.Analyze's rule).
 	path := writeTemp(t, "c.sql", "-- only a comment\n")
-	for _, cmd := range []string{"parse", "analyze"} {
-		res := runCLI(t, nil, cmd, path)
-		if res.err == nil || !strings.Contains(res.err.Error(), "no SQL statements") {
-			t.Errorf("%s of a comment-only file: err = %v, want a 'no SQL statements' error", cmd, res.err)
-		}
+	if res = runCLI(t, nil, "parse", path); res.err != nil {
+		t.Errorf("parse of a comment-only file: %v", res.err)
+	}
+	res = runCLI(t, nil, "analyze", path)
+	if res.err != nil || !strings.Contains(res.stdout, "0 statements") {
+		t.Errorf("analyze of a comment-only file: %q, %v; want an empty report", res.stdout, res.err)
 	}
 }
 
@@ -193,32 +193,54 @@ func TestCLI_DialectAliases(t *testing.T) {
 	if res.err == nil || !strings.Contains(res.err.Error(), "unknown SQL dialect") {
 		t.Fatalf("unknown dialect: err = %v", res.err)
 	}
-	// Case handling for canonical names is unchanged.
-	if res = runCLI(t, nil, "validate", "--dialect", "MySQL", "SELECT 1"); res.err == nil {
-		t.Fatal(`--dialect MySQL accepted; names are case-sensitive`)
+	// Names are case-insensitive on every command (keywords.ResolveDialect).
+	if res = runCLI(t, nil, "validate", "--dialect", "MySQL", "SELECT 1"); res.err != nil {
+		t.Fatalf("--dialect MySQL rejected: %v", res.err)
+	}
+}
+
+// Blank inline input gets one verdict in every dialect and output format:
+// it holds no statements, so it is valid, as an empty file or stdin (#1051).
+func TestCLI_ValidateBlankInputParity(t *testing.T) {
+	tests := []struct {
+		name string
+		args []string
+	}{
+		{name: "default", args: []string{"validate", ""}},
+		{name: "postgresql dialect", args: []string{"validate", "--dialect", "postgresql", ""}},
+		{name: "json", args: []string{"validate", "-f", "json", ""}},
+		{name: "mysql dialect json", args: []string{"validate", "--dialect", "mysql", "-f", "json", ""}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			res := runCLI(t, nil, tt.args...)
+			if res.err != nil {
+				t.Fatalf("%v failed for blank input: %v; want it valid with no statements", tt.args, res.err)
+			}
+		})
 	}
 }
 
 func TestCLI_FormatNoUppercase(t *testing.T) {
-	res := runCLI(t, str("SELECT a FROM t"), "format", "--no-uppercase")
+	res := runCLI(t, new("SELECT a FROM t"), "format", "--no-uppercase")
 	if res.err != nil {
 		t.Fatal(res.err)
 	}
 	if got := strings.ToLower(res.stdout); got != res.stdout {
 		t.Fatalf("--no-uppercase output has upper-case keywords: %q", res.stdout)
 	}
-	res = runCLI(t, str("select a from t"), "format")
+	res = runCLI(t, new("select a from t"), "format")
 	if !strings.Contains(res.stdout, "SELECT") {
 		t.Fatalf("default output is not upper case: %q", res.stdout)
 	}
-	res = runCLI(t, str("select a from t"), "format", "--uppercase", "--no-uppercase")
+	res = runCLI(t, new("select a from t"), "format", "--uppercase", "--no-uppercase")
 	if res.err == nil {
 		t.Fatal("--uppercase together with --no-uppercase was accepted")
 	}
 }
 
 func TestCLI_FormatKeepsCommentsAndHints(t *testing.T) {
-	res := runCLI(t, str("SELECT /*+ hint */ a FROM t -- note\n"), "format")
+	res := runCLI(t, new("SELECT /*+ hint */ a FROM t -- note\n"), "format")
 	if res.err != nil {
 		t.Fatal(res.err)
 	}
@@ -270,21 +292,21 @@ func TestCLI_FormatKeepsByteOrderMark(t *testing.T) {
 }
 
 func TestCLI_ValidateStdinIsNamedStdin(t *testing.T) {
-	res := runCLI(t, str("SELECT 1"), "validate")
+	res := runCLI(t, new("SELECT 1"), "validate")
 	if res.err != nil {
 		t.Fatal(res.err)
 	}
 	if !strings.Contains(res.stdout, "<stdin>") || strings.Contains(res.stdout, os.TempDir()) {
 		t.Fatalf("stdin result is not labelled <stdin>:\n%s", res.stdout)
 	}
-	res = runCLI(t, str("SELEC"), "validate")
+	res = runCLI(t, new("SELEC"), "validate")
 	if res.err == nil || !strings.Contains(res.stderr+res.stdout, "<stdin>") {
 		t.Fatalf("invalid stdin not reported under <stdin>: err=%v\n%s%s", res.err, res.stdout, res.stderr)
 	}
 }
 
 func TestCLI_ErrorsAreNotPrintedByCobraAndUsageIsSilent(t *testing.T) {
-	res := runCLI(t, str("SELEC"), "validate")
+	res := runCLI(t, new("SELEC"), "validate")
 	if res.err == nil {
 		t.Fatal("expected a validation failure")
 	}
@@ -302,7 +324,7 @@ func TestCLI_ErrorsAreNotPrintedByCobraAndUsageIsSilent(t *testing.T) {
 }
 
 func TestCLI_ValidateQuietFailsSilently(t *testing.T) {
-	res := runCLI(t, str("SELEC"), "validate", "--quiet")
+	res := runCLI(t, new("SELEC"), "validate", "--quiet")
 	if res.err == nil || !IsSilentError(res.err) {
 		t.Fatalf("quiet validation failure: err = %v, want a silent error", res.err)
 	}

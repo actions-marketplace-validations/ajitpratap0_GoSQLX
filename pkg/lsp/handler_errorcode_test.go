@@ -20,6 +20,8 @@ import (
 
 	"github.com/ajitpratap0/GoSQLX/pkg/errors"
 	"github.com/ajitpratap0/GoSQLX/pkg/models"
+	"github.com/ajitpratap0/GoSQLX/pkg/sql/ast"
+	"github.com/ajitpratap0/GoSQLX/pkg/sql/parser"
 )
 
 // TestCreateDiagnosticFromError_WithStructuredError tests that error codes
@@ -38,7 +40,7 @@ func TestCreateDiagnosticFromError_WithStructuredError(t *testing.T) {
 
 	content := "SELECT * FROM users\nWHERE id = 1\nAND name = 'test'\nORDER BY created_at\nSELECT invalid syntax"
 
-	diag := createDiagnosticFromError(content, strings.Split(content, "\n"), structuredErr, 0)
+	diag := createDiagnosticFromError(content, strings.Split(content, "\n"), structuredErr, 0, false)
 
 	// Verify error code is included
 	if diag.Code == nil {
@@ -90,7 +92,7 @@ func TestCreateDiagnosticFromError_WithPlainError(t *testing.T) {
 
 	content := "SELECT FROM users"
 
-	diag := createDiagnosticFromError(content, strings.Split(content, "\n"), plainErr, 0)
+	diag := createDiagnosticFromError(content, strings.Split(content, "\n"), plainErr, 0, false)
 
 	// Verify error code is included for plain structured errors
 	if diag.Code == nil {
@@ -143,7 +145,7 @@ func TestCreateDiagnosticFromError_EdgeCases(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			diag := createDiagnosticFromError(tt.content, strings.Split(tt.content, "\n"), tt.err, tt.defaultLine)
+			diag := createDiagnosticFromError(tt.content, strings.Split(tt.content, "\n"), tt.err, tt.defaultLine, false)
 
 			if tt.expectCode {
 				if diag.Code == nil {
@@ -157,6 +159,32 @@ func TestCreateDiagnosticFromError_EdgeCases(t *testing.T) {
 			}
 			if diag.Range.Start.Character < 0 {
 				t.Errorf("Character should be >= 0, got %d", diag.Range.Start.Character)
+			}
+		})
+	}
+}
+
+// Actual parser errors retain their code and message while pointing at BY.
+func TestCompoundSpansDiagnostic(t *testing.T) {
+	for _, tc := range []struct {
+		sql, message string
+		start, end   int
+	}{
+		{"INSERT INTO t (group by) VALUES (1)", "expected ), got BY", 21, 24},
+		{"UPDATE t SET order by = 1", "expected =, got BY", 19, 21},
+	} {
+		t.Run(tc.sql, func(t *testing.T) {
+			a, err := parser.ParseBytes([]byte(tc.sql))
+			ast.ReleaseAST(a)
+			if err == nil {
+				t.Fatal("expected parse error")
+			}
+			diag := createDiagnosticFromError(tc.sql, strings.Split(tc.sql, "\n"), err, 0, false)
+			if diag.Range.Start != (Position{Line: 0, Character: tc.start}) || diag.Range.End != (Position{Line: 0, Character: tc.end}) {
+				t.Errorf("diagnostic range = %+v, want (0,%d)..(0,%d)", diag.Range, tc.start, tc.end)
+			}
+			if diag.Message != tc.message || diag.Code != string(errors.ErrCodeExpectedToken) || diag.Severity != SeverityError || diag.Source != "gosqlx" {
+				t.Errorf("diagnostic metadata changed: %+v", diag)
 			}
 		})
 	}

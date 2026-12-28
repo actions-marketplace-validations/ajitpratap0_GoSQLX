@@ -21,6 +21,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ajitpratap0/GoSQLX/internal/scaletest"
 	"github.com/ajitpratap0/GoSQLX/pkg/sql/token"
 	"github.com/ajitpratap0/GoSQLX/pkg/sql/tokenizer"
 )
@@ -122,14 +123,12 @@ func TestParseContext_CancelledContext(t *testing.T) {
 
 // TestParseContext_Timeout verifies that timeout is respected
 func TestParseContext_Timeout(t *testing.T) {
-	// Use a short timeout and wait well beyond it to guarantee expiry.
-	// Windows has ~15.6ms timer granularity, so 1ns+10ms is unreliable there.
-	// Using 1ms timeout + 100ms sleep ensures the context is expired on all platforms.
 	ctx, cancel := context.WithTimeout(context.Background(), 1*time.Millisecond)
 	defer cancel()
 
-	// Wait long enough for the deadline to expire on all platforms (including Windows)
-	time.Sleep(100 * time.Millisecond)
+	// Wait for the context itself: a fixed sleep can end before the timer has
+	// fired on a coarse clock (Windows).
+	<-ctx.Done()
 
 	sql := "SELECT * FROM users"
 	tokens := tokenizeSQL(t, sql)
@@ -240,9 +239,12 @@ func TestParseContext_MultipleCallsWithSameParser(t *testing.T) {
 	}
 }
 
-// TestParseContext_CancellationResponseTime verifies fast cancellation (< 100ms requirement)
+// TestParseContext_CancellationResponseTime verifies that cancellation is
+// honoured promptly. The context turns cancelled after a fixed number of
+// polls instead of after a sleep, so the check does not depend on scheduler
+// load: the parser must unwind at the first check that reports cancellation
+// rather than keep parsing the remaining columns.
 func TestParseContext_CancellationResponseTime(t *testing.T) {
-	// Create a complex query with many columns to ensure parsing takes time
 	columns := make([]string, 100)
 	for i := range columns {
 		columns[i] = "column" + strings.Repeat(string(rune('a'+i%26)), 2)
@@ -250,32 +252,16 @@ func TestParseContext_CancellationResponseTime(t *testing.T) {
 	sql := "SELECT " + strings.Join(columns, ", ") + " FROM users WHERE id = 1"
 	tokens := tokenizeSQL(t, sql)
 
-	ctx, cancel := context.WithCancel(context.Background())
-
-	// Start parsing in goroutine
-	done := make(chan bool)
-	go func() {
-		p := NewParser()
-		defer p.Release()
-		_, _ = p.ParseContext(ctx, tokens)
-		done <- true
-	}()
-
-	// Wait a bit then cancel
-	time.Sleep(10 * time.Millisecond)
-	cancelTime := time.Now()
-	cancel()
-
-	// Wait for completion
-	<-done
-	responseTime := time.Since(cancelTime)
-
-	// Verify cancellation response time is < 100ms
-	if responseTime > 100*time.Millisecond {
-		t.Errorf("Cancellation response time %v exceeds 100ms requirement", responseTime)
+	// Entry check, statement check, then one check per parsed expression.
+	ctx := scaletest.NewTrippingContext(5)
+	p := NewParser()
+	defer p.Release()
+	if _, err := p.ParseContext(ctx, tokens); !errors.Is(err, context.Canceled) {
+		t.Fatalf("err = %v, want context.Canceled", err)
 	}
-
-	t.Logf("Cancellation response time: %v", responseTime)
+	if n := ctx.PollsAfterTrip(); n != 1 {
+		t.Errorf("%d context checks after cancellation, want 1 (parser must unwind)", n)
+	}
 }
 
 // TestParseContext_ConcurrentCalls verifies thread safety with concurrent context-aware calls
@@ -288,7 +274,7 @@ func TestParseContext_ConcurrentCalls(t *testing.T) {
 
 	done := make(chan bool, numGoroutines)
 
-	for i := 0; i < numGoroutines; i++ {
+	for i := range numGoroutines {
 		go func(id int) {
 			p := NewParser()
 			defer p.Release()
@@ -307,7 +293,7 @@ func TestParseContext_ConcurrentCalls(t *testing.T) {
 	}
 
 	// Wait for all goroutines to complete
-	for i := 0; i < numGoroutines; i++ {
+	for range numGoroutines {
 		<-done
 	}
 }

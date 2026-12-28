@@ -34,6 +34,7 @@ import (
 	"testing"
 	"unicode/utf8"
 
+	"github.com/ajitpratap0/GoSQLX/internal/racedetect"
 	gerrors "github.com/ajitpratap0/GoSQLX/pkg/errors"
 	"github.com/ajitpratap0/GoSQLX/pkg/models"
 	"github.com/ajitpratap0/GoSQLX/pkg/sql/keywords"
@@ -208,11 +209,17 @@ type literalGoldenFile struct {
 	Entries  []literalGoldenEntry `json:"entries"`
 }
 
+// literalGoldenRaceStride is the corpus-file stride of TestLiteralGolden
+// under the race detector (see internal/racedetect); the literal and edge
+// entries are always all checked.
+const literalGoldenRaceStride = 4
+
 // TestLiteralGolden is a differential test of quoted-literal scanning against
 // the reference tree that generated the golden file. Each input is tokenized
 // under every dialect through Tokenize and TokenizeString, and a digest of
-// the full result (tokens, words, spans, comments, structured errors) must
-// match the stored one.
+// the semantic result (tokens, words, spans, comments, structured errors) must
+// match the stored one. Optional U& identifier spelling metadata is tested
+// separately and excluded, preserving the reference's decoded-name contract.
 func TestLiteralGolden(t *testing.T) {
 	if *updateLiteralGolden {
 		writeLiteralGolden(t)
@@ -238,14 +245,20 @@ func TestLiteralGolden(t *testing.T) {
 		}
 	}
 	tkzs := literalGoldenTokenizers(t)
-	checked := 0
+	checked, files := 0, 0
 	for _, e := range golden.Entries {
 		input := e.Input
 		if e.InputBytes != nil {
 			input = string(e.InputBytes)
 		}
-		if strings.HasPrefix(e.ID, "file:") {
-			data, err := readCorpusFile(filepath.FromSlash(strings.TrimPrefix(e.ID, "file:")))
+		if after, ok := strings.CutPrefix(e.ID, "file:"); ok {
+			// Whole corpus files dominate this test's cost; under -race check
+			// every literalGoldenRaceStride-th one (all of them without it).
+			files++
+			if !racedetect.Keep(files-1, literalGoldenRaceStride) {
+				continue
+			}
+			data, err := readCorpusFile(filepath.FromSlash(after))
 			if err != nil {
 				t.Errorf("%s: cannot read corpus file: %v; regenerate the golden on the reference tree with -args -update-literal-golden", e.ID, err)
 				continue
@@ -308,8 +321,7 @@ func literalGoldenDigest(t *testing.T, tkz *Tokenizer, input string) string {
 func serializeLiteralResult(sb *strings.Builder, tokens []models.TokenWithSpan, comments []models.Comment, err error) {
 	if err != nil {
 		fmt.Fprintf(sb, "err=%q", err.Error())
-		var se *gerrors.Error
-		if errors.As(err, &se) {
+		if se, ok := errors.AsType[*gerrors.Error](err); ok {
 			fmt.Fprintf(sb, " code=%s loc=%d:%d", se.Code, se.Location.Line, se.Location.Column)
 		}
 		sb.WriteByte('\n')
@@ -317,6 +329,13 @@ func serializeLiteralResult(sb *strings.Builder, tokens []models.TokenWithSpan, 
 	}
 	for _, tw := range tokens {
 		tok := tw.Token
+		// U& identifiers gained optional source spelling without changing the
+		// reference token's decoded value, delimiter, kind or span. Normalize
+		// only that new metadata; all ordinary Word metadata remains pinned.
+		if tok.Type == models.TokenTypeIdentifier && tok.Quote == '"' &&
+			tok.Word != nil && tok.Word.QuoteStyle == 'U' && tok.Word.Keyword == nil {
+			tok.Word = nil
+		}
 		fmt.Fprintf(sb, "%d|%q|%d|%t|", tok.Type, tok.Value, tok.Quote, tok.Long)
 		if tok.Word == nil {
 			sb.WriteString("nil")
